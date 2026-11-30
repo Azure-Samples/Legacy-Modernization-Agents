@@ -15,6 +15,7 @@ namespace CobolToQuarkusMigration.Helpers;
 
 using System.Text;
 using System.Text.RegularExpressions;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 
 /// <summary>
 /// One area the called program receives, in USING order. <see cref="TypeName"/> is the copybook type
@@ -313,8 +314,9 @@ public sealed class CallTargetRegistry
         .ToList();
 
     /// <summary>One Java source per generated interface, keyed by file name (Java allows one public type per file).</summary>
-    public IReadOnlyDictionary<string, string> RenderJavaInterfaces(string sharedPackage) =>
-        GeneratedInterfaces("Java").ToDictionary(
+    public IReadOnlyDictionary<string, string> RenderJavaInterfaces(string sharedPackage)
+    {
+        var files = GeneratedInterfaces("Java").ToDictionary(
             contract => contract.InterfaceName + ".java",
             contract =>
                 "// Generated from the COBOL: the entry point of " + contract.Target + ".\n" +
@@ -324,6 +326,14 @@ public sealed class CallTargetRegistry
                 $"    {Signature(contract, "Java")};\n" +
                 "}\n",
             StringComparer.Ordinal);
+        // Assisted runs add one boundary interface per program with platform operations of unknown behaviour.
+        foreach (var boundary in AssistedConversionScope.Boundaries())
+            files[boundary.InterfaceName + ".java"] = boundary.RenderJava(sharedPackage);
+        return files;
+    }
+
+    public IReadOnlyList<string> GeneratedInterfaceNames(string targetLanguage) => GeneratedInterfaces(targetLanguage)
+        .Select(c => c.InterfaceName).Concat(AssistedConversionScope.Boundaries().Select(b => b.InterfaceName)).ToList();
 
     public string RenderCSharpInterfaces(string sharedNamespace)
     {
@@ -342,6 +352,8 @@ public sealed class CallTargetRegistry
             sb.AppendLine($"        {Signature(contract, "C#")};");
             sb.AppendLine("    }");
         }
+        foreach (var boundary in AssistedConversionScope.Boundaries())
+            boundary.RenderCSharp(sb);
         sb.AppendLine("}");
         return sb.ToString();
     }

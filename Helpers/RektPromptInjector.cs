@@ -296,6 +296,15 @@ public static class RektPromptInjector
                     fileName, ex.Message);
             }
 
+            // Assisted runs: the program's explicit assumptions and boundary methods. Not optional,
+            // so a failure stops this conversion instead of letting the model guess the behaviour.
+            var assumptionBlock = AssistedConversionScope.PromptBlock(fileName, targetLanguage);
+            if (assumptionBlock.Length > 0)
+            {
+                sb.Append(assumptionBlock);
+                logger?.LogInformation("[RektPromptInjector] Injected assisted assumptions for {File}", fileName);
+            }
+
             // JCL runs programs, so a copybook sharing a program's name must not be handed its
             // batch contract.
             if (JclBatchProgramsHolder.Enabled && !SourceTypeRegistry.IsCopybook(Path.GetFileName(fileName)))

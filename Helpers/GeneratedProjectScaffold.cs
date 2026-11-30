@@ -127,7 +127,7 @@ public static class GeneratedProjectScaffold
     private static void WriteCallTargetContracts(string runFolder, CallTargetRegistry callTargets, string sharedNamespace)
     {
         var path = Path.Join(runFolder, CallTargetContractsFile);
-        var names = callTargets.GeneratedInterfaces("C#").Select(c => c.InterfaceName).ToList();
+        var names = callTargets.GeneratedInterfaceNames("C#");
         if (names.Count == 0)
         {
             File.Delete(path);

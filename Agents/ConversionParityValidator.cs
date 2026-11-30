@@ -113,6 +113,11 @@ internal static class ConversionParityValidator
             [SqlTablesAxis] = structuralContext.Context.IsCopybook ? [] : CollectSqlTables(structuralContext.Context, facts),
         };
 
+        // Assisted runs: a platform call whose behaviour is an explicit assumption is reached through
+        // the generated boundary, so its name is not expected in the code. Everything else is still scored.
+        var assumedCalls = AssumedCallTargets(program);
+        var assumedExcluded = expectedByAxis[CallTargetsAxis].RemoveAll(e => assumedCalls.Contains(e.Original));
+
         var weights = new Dictionary<string, double>
         {
             [ProceduresAxis] = ProceduresWeight,
@@ -145,6 +150,13 @@ internal static class ConversionParityValidator
                 + ". The real copybooks were not found, so field-level parity is measured against "
                 + "incomplete evidence.",
             };
+
+        if (assumedExcluded > 0)
+            evidenceNotes = [.. evidenceNotes, $"{assumedExcluded} call target(s) not scored: they are platform operations "
+                + "converted as boundary calls with an explicit assumption (// ASSUMPTION:)."];
+        if (AssistedConversionScope.For(program) is { Label: AssistedLabels.Assumptions } assisted)
+            evidenceNotes = [.. evidenceNotes, $"Converted with {assisted.Assumptions.Count} assumption(s); "
+                + "this score does not make the program Verified."];
 
         if (structuralContext.Provenance == StructuralProvenance.SourceDeclared)
             evidenceNotes = [.. evidenceNotes, structuralContext.Notes
@@ -413,6 +425,18 @@ internal static class ConversionParityValidator
         string.Equals(item.SourceSection, "PROCEDURE_DIVISION", StringComparison.OrdinalIgnoreCase);
 
     private static readonly string[] CobolSourceExtensions = { ".cbl", ".cob", ".cpy", ".ccp", ".cobol" };
+
+    private static HashSet<string> AssumedCallTargets(string program)
+    {
+        var assumed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (AssistedConversionScope.For(program) is not { } plan) return assumed;
+        foreach (var assumption in plan.Assumptions.Where(a => a.Kind is AssumptionKinds.PlatformOperation or AssumptionKinds.DynamicCall))
+        {
+            var parts = assumption.Key.Split(':');
+            if (parts[0] is "mq" or "dynamic" or "platform" && parts.Length > 1) assumed.Add(parts[^1]);
+        }
+        return assumed;
+    }
 
     private static List<ExpectedSymbol> CollectCallTargets(RektContext ctx, ProgramFacts? facts)
     {

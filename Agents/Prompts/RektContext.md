@@ -275,7 +275,34 @@ REFERENCE these and do NOT declare them (another program declares them):
     the point where the COBOL CALL or EXEC CICS LINK appears.
   • Do NOT inline the called program's logic.
 
-## SECTION: ConversionRefusalRetry
+## SECTION: AssistedAssumptions
+
+
+---
+ASSUMPTIONS (assisted conversion — this program is converted with assumptions):
+
+The parser could not confirm everything this program depends on. Each item below is an
+explicit assumption. Convert everything else normally and exactly.
+
+{{Boundary}}
+{{Callees}}
+{{Tables}}
+{{Other}}
+
+Rules:
+  • Never invent the behaviour of a platform operation listed above. Call the boundary method
+    at the point where the COBOL command appears, pass the command's data items as operands,
+    and treat the return value as the CICS response code (0 = NORMAL). Keep the program's
+    own handling of that response.
+  • Put a comment `{{Tag}}` on the line before every boundary call, every call to a program
+    that is not converted yet, and every use of an inferred Db2 column, in this exact form:
+      {{Tag}} <what is assumed>
+    Use `//` comments in both Java and C#. Do not use the tag anywhere else.
+  • Inject the boundary interface like a call-target interface. It is already generated in
+    the shared namespace: do NOT declare it, and do not add methods to it.
+  • Keep the SQL for inferred tables as written; do not add columns that the program does
+    not use.
+
 
 
 ---
