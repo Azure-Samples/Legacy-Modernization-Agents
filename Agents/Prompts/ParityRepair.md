@@ -43,8 +43,9 @@ bodies show as `{ /* body omitted */ }`. Return a JSON object whose keys are som
 keys. Each value is Java code to merge into that file: any new import lines first, then
 complete declarations of the fields, methods, constructors or nested types you add or change
 in the primary class. A declaration with the same name (and, for methods, the same parameter
-types) replaces the existing one; any other is added. Leave out unchanged members and never
-return an omitted body.
+types) replaces the existing one; any other is added. A field declaration with several variables
+(`int a, b;`) is replaced only by a declaration of the same variables. Leave out unchanged members,
+never return an omitted body, and do not return initializer blocks (`static { }` or `{ }`).
 
 ## SECTION: User
 

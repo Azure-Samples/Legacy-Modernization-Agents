@@ -13,6 +13,7 @@ internal static class ParityRepairFocus
 {
     internal const int DefaultMinimumPromptTokens = 15_000;
     internal const string OmittedBody = "{ /* body omitted */ }";
+    internal const string InitializerReply = "the reply contains an initializer block";
     private const string OmittedInitializer = "/* initializer omitted */";
     private const int SourceBudgetChars = 40_000;
     private const int MethodBudgetChars = 60_000;
@@ -269,7 +270,10 @@ internal static class ParityRepairFocus
     // Start is the first code character (annotations included); TriviaStart is where the gap
     // before it, which can hold comments, begins.
     internal sealed record JavaMember(MemberKind Kind, string Name, string Parameters, int Arity,
-        int TriviaStart, int Start, int HeaderEnd, int End);
+        int TriviaStart, int Start, int HeaderEnd, int End)
+    {
+        public IReadOnlyList<string> Variables { get; init; } = [];
+    }
 
     internal sealed record JavaType(string Name, int DeclarationStart, int BodyOpen, int BodyClose,
         IReadOnlyList<JavaMember> Members);
@@ -379,12 +383,14 @@ internal static class ParityRepairFocus
             if (hasBody)
                 return new(MemberKind.Initializer, "", "", 0, trivia, start, headerEnd, end);
         }
-        var declarator = withoutAnnotations;
-        var assign = FindAssignment(declarator);
-        if (assign >= 0) declarator = declarator[..assign];
-        declarator = SplitTopLevel(declarator).FirstOrDefault() ?? declarator;
-        var field = Identifier.Matches(Regex.Replace(declarator, @"\[\s*\]", "")).LastOrDefault()?.Value ?? "";
-        return new(MemberKind.Field, field, "", 0, trivia, start, headerEnd, end);
+        // "int a, b = 2;" declares a and b; a reply for one of them must not drop the other.
+        var variables = SplitTopLevel(withoutAnnotations)
+            .Select(part => FindAssignment(part) is var assign and >= 0 ? part[..assign] : part)
+            .Select(part => Identifier.Matches(Regex.Replace(part, @"\[\s*\]", "")).LastOrDefault()?.Value ?? "")
+            .Where(name => name.Length > 0)
+            .ToList();
+        return new(MemberKind.Field, variables.FirstOrDefault() ?? "", "", 0, trivia, start, headerEnd, end)
+            { Variables = variables };
     }
 
     private static int FindAssignment(string text)
@@ -599,8 +605,15 @@ internal static class ParityRepairFocus
             : Indent(original, target.BodyClose) + "    ";
         var replaced = new HashSet<JavaMember>();
         var additions = new List<string>();
+        // An initializer block has no name to match, so merging it could only duplicate or drop code.
+        if (members.Any(member => member.Kind == MemberKind.Initializer))
+            return Reject(InitializerReply, out reason);
         foreach (var member in members)
         {
+            if (member.Kind == MemberKind.Field && target.Members.Any(existing => existing.Kind == MemberKind.Field
+                    && existing.Variables.Intersect(member.Variables).Any()
+                    && !existing.Variables.ToHashSet().SetEquals(member.Variables)))
+                return Reject($"the reply redeclares only part of the field declaration with {member.Name}", out reason);
             var leadingStart = FirstNonWhitespace(patch, member.TriviaStart, member.Start);
             var text = Reindent(patch[LineStart(patch, leadingStart)..member.End], memberIndent);
             if (member.Kind == MemberKind.Type && member.Name == target.Name)
@@ -660,6 +673,8 @@ internal static class ParityRepairFocus
         switch (member.Kind)
         {
             case MemberKind.Field:
+                return member.Variables.Count == 0 ? null : target.Members.FirstOrDefault(m =>
+                    m.Kind == MemberKind.Field && m.Variables.ToHashSet().SetEquals(member.Variables));
             case MemberKind.Type:
                 return target.Members.FirstOrDefault(m => m.Kind == member.Kind && m.Name == member.Name);
             case MemberKind.Method:

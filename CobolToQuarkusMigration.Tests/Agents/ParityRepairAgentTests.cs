@@ -168,6 +168,49 @@ public sealed class ParityRepairAgentTests : IDisposable
     }
 
     [Fact]
+    public void Focus_MergeKeysFieldsByAllTheirVariables()
+    {
+        var files = new Dictionary<string, string>
+        {
+            ["/out/Pair.java"] = "package demo;\n\npublic class Pair {\n    private int a, b;\n}\n"
+        };
+
+        ParityRepairFocus.Merge(files, new Dictionary<string, string> { ["/out/Pair.java"] = "private int a = 5;" },
+            out var reason).Should().BeNull("replacing the declaration would drop b");
+        reason.Should().Contain("part of the field declaration");
+        var merged = ParityRepairFocus.Merge(files, new Dictionary<string, string>
+            { ["/out/Pair.java"] = "private int a = 5, b = 6;" }, out _)!["/out/Pair.java"];
+        merged.Should().Contain("private int a = 5, b = 6;").And.NotContain("private int a, b;");
+        ParityRepairFocus.ParsePrimaryType(merged)!.Members.Should().ContainSingle()
+            .Which.Variables.Should().Equal("a", "b");
+    }
+
+    [Fact]
+    public async Task Repair_AFocusedReplyWithAnInitializerBlockIsAskedAgainForWholeFiles()
+    {
+        Environment.SetEnvironmentVariable("REPO_ROOT", _root);
+        var path = Path.Combine(_root, "Ledger.java");
+        var request = LedgerRequest(path);
+        var whole = request.Files[path].Replace("grandTotal = 0;", "grandTotal = 0;\n        applyFees();");
+        using var client = new ScriptedClient(
+            JsonSerializer.Serialize(new Dictionary<string, string> { [path] = "static {\n    System.loadLibrary(\"x\");\n}" }),
+            JsonSerializer.Serialize(new Dictionary<string, string> { [path] = whole }));
+        var settings = new AppSettings { ParityRepair = new ParityRepairSettings { FocusedPromptMinTokens = 0 } };
+        var agent = ParityRepairAgent.Create(null, client, NullLogger.Instance, "isolated-parity-model", settings);
+
+        var result = await agent.RepairAsync(request);
+
+        ParityRepairFocus.Merge(request.Files, new Dictionary<string, string> { [path] = "{ x(); }" }, out var reason)
+            .Should().BeNull();
+        reason.Should().Be(ParityRepairFocus.InitializerReply);
+        client.UserPrompts.Should().HaveCount(2);
+        JsonDocument.Parse(client.UserPrompts[0]).RootElement.GetProperty("Mode").GetString().Should().Be("focused");
+        JsonDocument.Parse(client.UserPrompts[1]).RootElement.GetProperty("Source").GetString().Should().Be(request.Source);
+        client.SystemPrompts[1].Should().NotContain("This request is focused");
+        result.Should().ContainKey(path).WhoseValue.Should().Be(whole);
+    }
+
+    [Fact]
     public async Task Repair_SendsFocusedPromptForLargeProgramsAndReturnsMergedWholeFiles()
     {
         Environment.SetEnvironmentVariable("REPO_ROOT", _root);
@@ -273,6 +316,32 @@ public sealed class ParityRepairAgentTests : IDisposable
                 ? effort?.ToString() : null;
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, response))
                 { FinishReason = normalEnd ? ChatFinishReason.Stop : ChatFinishReason.Length });
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    // Answers each call with the next scripted reply and records every prompt it was sent.
+    private sealed class ScriptedClient(params string[] responses) : IChatClient
+    {
+        private int _next;
+        public List<string> SystemPrompts { get; } = [];
+        public List<string> UserPrompts { get; } = [];
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            lock (UserPrompts)
+            {
+                SystemPrompts.Add(messages.First().Text);
+                UserPrompts.Add(messages.Last().Text);
+                var reply = responses[Math.Min(_next++, responses.Length - 1)];
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, reply))
+                    { FinishReason = ChatFinishReason.Stop });
+            }
         }
 
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,

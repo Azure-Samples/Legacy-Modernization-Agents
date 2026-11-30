@@ -37,6 +37,7 @@ public sealed class ParityRepairAgent : AgentBase
             {
                 ["Framework"] = JavaGeneration.Framework(Settings?.ConversionSettings)
             });
+        var baseSystem = system;
         var full = JsonSerializer.Serialize(request);
         var minimumTokens = Settings?.ParityRepair?.FocusedPromptMinTokens ?? ParityRepairFocus.DefaultMinimumPromptTokens;
         var focus = ParityRepairFocus.TryBuild(request, full, minimumTokens, out var wholeFileReason);
@@ -62,37 +63,44 @@ public sealed class ParityRepairAgent : AgentBase
             FullTokens = focus?.FullTokens ?? TokenHelper.EstimateTokens(full),
             SentTokens = focus?.FocusedTokens ?? TokenHelper.EstimateTokens(full),
         });
-        var user = PromptLoader.LoadSectionValidated("ParityRepair", "User", new Dictionary<string, string>
-        {
-            ["Request"] = focus?.Request ?? full
-        });
         // Compile repair shares this agent but keeps the complexity-based tier.
         var tier = request.CompilerDiagnostics is { Count: > 0 } ? null : ReasoningTier(Settings?.ParityRepair?.ReasoningEffort);
-        // A prompt too large for the model ends repair for this program instead of failing the same way next round.
-        var (response, fallback, reason) = await ExecuteWithFallbackAsync(system, user, request.Program, reasoningTier: tier,
-            throwIfPromptTooLarge: true);
-        if (fallback || string.IsNullOrWhiteSpace(response)
-            || (!UseResponsesApi && !ProviderReportedNormalEnd(request.Program)))
-        {
-            Logger.LogWarning("Parity repair produced no complete candidate for {Program}: {Reason}", request.Program, reason);
-            return null;
-        }
-        Dictionary<string, string>? reply;
-        try
-        {
-            reply = JsonSerializer.Deserialize<Dictionary<string, string>>(
-                ConversionOutputGuard.ExtractFencedCode(response, "```json"));
-        }
-        catch (JsonException ex)
-        {
-            Logger.LogWarning(ex, "Parity repair returned invalid JSON for {Program}", request.Program);
-            return null;
-        }
+        var reply = await AskAsync(request.Program, system, focus?.Request ?? full, tier);
         if (focus is null || reply is null) return reply;
         var merged = ParityRepairFocus.Merge(request.Files, reply, out var mergeReason);
         if (merged is null)
             Logger.LogWarning("Parity repair reply for {Program} could not be merged: {Reason}", request.Program, mergeReason);
+        // An initializer block can only be placed by the model, so it is asked once for whole files.
+        if (merged is null && mergeReason == ParityRepairFocus.InitializerReply)
+            return await AskAsync(request.Program, baseSystem, full, tier);
         return merged;
+    }
+
+    // A prompt too large for the model ends repair for this program instead of failing the same way next round.
+    private async Task<Dictionary<string, string>?> AskAsync(string program, string system, string request, string? tier)
+    {
+        var user = PromptLoader.LoadSectionValidated("ParityRepair", "User", new Dictionary<string, string>
+        {
+            ["Request"] = request
+        });
+        var (response, fallback, reason) = await ExecuteWithFallbackAsync(system, user, program, reasoningTier: tier,
+            throwIfPromptTooLarge: true);
+        if (fallback || string.IsNullOrWhiteSpace(response)
+            || (!UseResponsesApi && !ProviderReportedNormalEnd(program)))
+        {
+            Logger.LogWarning("Parity repair produced no complete candidate for {Program}: {Reason}", program, reason);
+            return null;
+        }
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(
+                ConversionOutputGuard.ExtractFencedCode(response, "```json"));
+        }
+        catch (JsonException ex)
+        {
+            Logger.LogWarning(ex, "Parity repair returned invalid JSON for {Program}", program);
+            return null;
+        }
     }
 
     // Null means "auto": the tier follows source complexity. Unknown values fall back to medium.
