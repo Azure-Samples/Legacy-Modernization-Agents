@@ -8,6 +8,9 @@ namespace Starforge.Cobol.Native;
 internal sealed record CicsDefinition(string Type, string Name, IReadOnlyDictionary<string, string> Attributes, string Path, string Sha256)
 {
     public string? this[string key] => Attributes.TryGetValue(key, out var value) ? value : null;
+
+    // DFHCSDUP folds option values such as LANGUAGE(Cobol) to upper case; compare keyword values through this.
+    public string? Keyword(string key) => this[key]?.ToUpperInvariant();
 }
 
 // The estate's CICS resource definitions. A name defined more than once with different attributes is

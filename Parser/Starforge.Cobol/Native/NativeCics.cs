@@ -616,7 +616,7 @@ internal sealed partial class NativeCics
             var services = new JsonObject();
             foreach (var key in new[] { "ADD", "BROWSE", "DELETE", "READ", "UPDATE" })
             {
-                services[key.ToLowerInvariant()] = definition[key] is "YES" or "NO" ? definition[key] : throw new Problem("file-services:" + name);
+                services[key.ToLowerInvariant()] = definition.Keyword(key) is "YES" or "NO" ? definition.Keyword(key) : throw new Problem("file-services:" + name);
             }
 
             if ((string?)services[service.ToLowerInvariant()] != "YES")
@@ -737,7 +737,7 @@ internal sealed partial class NativeCics
 
         var (name, proof) = Name(command, command.Single("QUEUE"), 1, 4);
         var definition = _catalog.Find("TDQUEUE", name) ?? throw new Problem("queue-definition:" + name);
-        if (definition["TYPE"] != "EXTRA" || definition["TYPEFILE"] != "OUTPUT" || definition["RECORDFORMAT"] != "FIXED"
+        if (definition.Keyword("TYPE") != "EXTRA" || definition.Keyword("TYPEFILE") != "OUTPUT" || definition.Keyword("RECORDFORMAT") != "FIXED"
             || definition["DDNAME"] is not { } ddname || Int(definition["RECORDSIZE"]) is not { } size)
         {
             throw new Problem("queue-attributes:" + name);
@@ -765,8 +765,8 @@ internal sealed partial class NativeCics
     private JsonObject Program(string name)
     {
         var definition = _catalog.Find("PROGRAM", name) ?? throw new Problem("program-definition:" + name);
-        var language = definition["LANGUAGE"];
-        var dynamic = definition["DYNAMIC"];
+        var language = definition.Keyword("LANGUAGE");
+        var dynamic = definition.Keyword("DYNAMIC");
         if (language is not (null or "COBOL") || dynamic is not (null or "NO") || language is null && dynamic is null)
         {
             throw new Problem("program-attributes:" + name);
@@ -868,8 +868,8 @@ internal sealed partial class NativeCics
     private JsonObject Transaction(string name, JsonObject proof)
     {
         var definition = _catalog.Find("TRANSACTION", name) ?? throw new Problem("transaction-definition:" + name);
-        if (definition["PROGRAM"] is not { } program || definition["DYNAMIC"] != "NO" || definition["ROUTABLE"] != "NO"
-            || definition["STATUS"] != "ENABLED")
+        if (definition["PROGRAM"] is not { } program || definition.Keyword("DYNAMIC") != "NO" || definition.Keyword("ROUTABLE") != "NO"
+            || definition.Keyword("STATUS") != "ENABLED")
         {
             throw new Problem("transaction-attributes:" + name);
         }

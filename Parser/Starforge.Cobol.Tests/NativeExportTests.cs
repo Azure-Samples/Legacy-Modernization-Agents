@@ -230,6 +230,20 @@ public sealed class NativeExportTests : IDisposable
     }
 
     [Fact]
+    public void CicsLink_MixedCaseCsdValues_BindLikeUpperCase()
+    {
+        _estate.Write("defs.csd", "Define Program(SUB) Group(G)\n       Language(Cobol)   DataLocation(Any)   Dynamic(No)\n");
+        Main([Fixed.A("01 WS-A PIC X(4).")], ["EXEC CICS LINK PROGRAM('SUB') COMMAREA(WS-A) END-EXEC.", "EXEC CICS RETURN END-EXEC."]);
+
+        var document = Export();
+
+        Diagnostics(document).Should().BeEmpty();
+        var program = Bindings(Statement(document, "LINK"), "CICS_PROGRAM").Single();
+        ((string)program["attributes"]!["language"]!).Should().Be("COBOL");
+        ((string)program["programSourcePath"]!).Should().Be(Path.Join(_estate.Root, "src", "SUB.cbl"));
+    }
+
+    [Fact]
     public void CicsLink_WithSysid_IsRefused()
     {
         Main([], ["EXEC CICS LINK PROGRAM('SUB') SYSID('X') END-EXEC.", "EXEC CICS RETURN END-EXEC."]);
