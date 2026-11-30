@@ -335,7 +335,7 @@ public static class AssistedConversionPlanner
             foreach (var child in Children(node)) Callee(child, owner);
         }
         Own(root);
-        foreach (var child in Children(root).Where(c => CalleeKinds.Contains(Kind(c))))
+        foreach (var child in Children(root).Where(c => CalleeKinds.Contains(Kind(c) ?? "")))
         {
             var name = child?["callTarget"]?["name"]?.GetValue<string>();
             if (string.IsNullOrWhiteSpace(name)) continue;
