@@ -1,8 +1,10 @@
 using System.CommandLine.Parsing;
 using System.Text.Json.Nodes;
+using CobolToQuarkusMigration.Agents;
 using CobolToQuarkusMigration.Cli;
 using FluentAssertions;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
 using Starforge.Cobol.Dialect;
 using Xunit;
 
@@ -43,13 +45,21 @@ public sealed class TeachParserTests : IDisposable
             A("++INCLUDE CUSTREC"), A("PROCEDURE DIVISION."), B("MOVE 0 TO CUST-BALANCE."), B("GOBACK."));
     }
 
-    private sealed class FakeClient(string answer) : IChatClient
+    private sealed class FakeClient(string answer, int failures = 0) : IChatClient
     {
         public List<string> Prompts { get; } = [];
+
+        public CancellationToken Token { get; private set; }
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             Prompts.Add(messages.Last().Text);
+            Token = cancellationToken;
+            if (Prompts.Count <= failures)
+            {
+                throw new HttpRequestException("service unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable);
+            }
+
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, answer)));
         }
 
@@ -71,9 +81,9 @@ public sealed class TeachParserTests : IDisposable
         => new(Automatic: true, Consent: new TeachConsent(ConsentPath), CanAsk: canAsk, JournalRoot: journalRoot, Notes: new TeachNotes(NotesDir), SensitiveTermsPath: null);
 
     private async Task<(string Output, FakeClient Client, bool Created)> Run(string answers, string aiAnswer, string? journalRoot = null,
-        TeachRunOptions? options = null, int exitCode = 0)
+        TeachRunOptions? options = null, int exitCode = 0, int failures = 0)
     {
-        var client = new FakeClient(aiAnswer);
+        var client = new FakeClient(aiAnswer, failures);
         var created = false;
         var output = new StringWriter();
         var exit = await new TeachParser(new StringReader(answers), output).RunAsync([_estate], _rulesPath, TeachParserCommand.LoadRules(_rulesPath),
@@ -98,6 +108,48 @@ public sealed class TeachParserTests : IDisposable
         output.Should().Contain("Fixes 1 of 1 place(s).").And.Contain("Nothing else changed.").And.Contain("It read every place in every program.");
         var rule = TeachParserCommand.LoadRules(_rulesPath).Rules.Should().ContainSingle().Subject;
         rule.Should().Match<DialectRule>(r => r.Kind == DialectRuleKind.CopyAlias && r.Word == "++INCLUDE" && r.Id == "copy-include");
+    }
+
+    [Fact]
+    public async Task AnUnavailableEndpointIsRetriedWithTheSamePromptAndTheRuleIsSaved()
+    {
+        IncludeProgram();
+
+        var (output, client, _) = await Run("y\ny\n", IncludeAnswer, failures: 1);
+
+        client.Prompts.Should().HaveCount(2);
+        client.Prompts[1].Should().Be(client.Prompts[0]);
+        output.Should().NotContain("could not be used").And.Contain("Fixes 1 of 1 place(s).");
+        TeachParserCommand.LoadRules(_rulesPath).Rules.Should().ContainSingle().Which.Id.Should().Be("copy-include");
+    }
+
+    [Fact]
+    public async Task AnEndpointThatStaysUnavailableSavesNothingAndRecordsTheFailure()
+    {
+        IncludeProgram();
+        var journalRoot = Path.Combine(_root, "journal");
+
+        var (output, client, _) = await Run("y\n", IncludeAnswer, journalRoot, failures: 3);
+
+        client.Prompts.Should().HaveCount(3);
+        output.Should().Contain("The AI answer could not be used (service unavailable). Nothing saved.");
+        File.Exists(_rulesPath).Should().BeFalse();
+        var group = Journal(journalRoot)["groups"]!.AsArray().Should().ContainSingle().Subject!;
+        group["answerError"]!.GetValue<string>().Should().Be("service unavailable");
+        group["saved"]!.GetValue<bool>().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task TheCallersCancellationTokenReachesTheEndpoint()
+    {
+        var client = new FakeClient(IncludeAnswer);
+        using var cancellation = new CancellationTokenSource();
+
+        var reply = await new ParserTeachAgent(client, NullLogger<ParserTeachAgent>.Instance, "test-model")
+            .AskAsync(TeachParser.SystemPrompt, "excerpt", cancellation.Token);
+
+        reply.Should().Be(IncludeAnswer);
+        client.Token.Should().Be(cancellation.Token);
     }
 
     [Fact]

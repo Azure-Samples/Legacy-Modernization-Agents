@@ -40,6 +40,15 @@ public static class AiLoopEvents
         });
     }
 
+    // Commands outside a conversion run (teach-parser) hand their token to AgentBase calls; inside a run the run's token stays.
+    public static IDisposable UseCancellation(CancellationToken cancellationToken)
+    {
+        var previous = CurrentAttempt.Value;
+        if (previous is not null || !cancellationToken.CanBeCanceled) return new RunScope(() => { });
+        CurrentAttempt.Value = new AttemptState { CancellationToken = cancellationToken };
+        return new RunScope(() => CurrentAttempt.Value = previous);
+    }
+
     private sealed class RunScope(Action restore) : IDisposable
     {
         public void Dispose() => restore();

@@ -30,6 +30,9 @@ public abstract class AgentBase
 
     protected abstract string AgentName { get; }
 
+    // Re-chunking splits the COBOL in the prompt and stitches two code halves; agents whose answer is not code opt out.
+    protected virtual bool AllowsAdaptiveRechunk => true;
+
     // Keyed by context identifier because one agent instance converts several files concurrently.
     private readonly ConcurrentDictionary<string, bool> _endedNormally = new(StringComparer.Ordinal);
 
@@ -655,6 +658,12 @@ public abstract class AgentBase
         int maxOutputTokens,
         string reasoningEffort)
     {
+        if (!AllowsAdaptiveRechunk)
+        {
+            Logger.LogWarning("[{Agent}] Adaptive re-chunking skipped: this agent's answer is not code.", AgentName);
+            return null;
+        }
+
         // Step 1 — Extract COBOL source from user prompt
         var (cobolContent, beforeCobol, afterCobol) = ExtractCobolFromPrompt(userPrompt);
 

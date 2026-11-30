@@ -1,6 +1,6 @@
 # Architecture
 
-**Last updated**: 2026-11-18
+**Last updated**: 2026-11-30
 
 > For the overview of what runs where and the Docker containers, see [How it fits together](../README.md#how-it-fits-together) in the README. This page goes deeper into the scan, the conversion loop, storage, agents and concurrency.
 
@@ -269,6 +269,8 @@ sequenceDiagram
   Portal-->>User: portal UI (chat, graph, reports)
 ```
 
+Every agent that calls the model derives from `AgentBase` (`Agents/Infrastructure/AgentBase.cs`), including `CobolAnalyzerAgent` and the teach-parser's `ParserTeachAgent`. The base sends the call, sets output tokens and reasoning effort, retries rate limits and transient errors, reports content-filter blocks and other failures as a fallback reason, and records each call for the AI Loop view. Adaptive re-chunking splits the COBOL and joins two code halves, so the two agents whose answer is not code (`CobolAnalyzerAgent`, `ParserTeachAgent`) turn it off.
+
 ### CobolAnalyzerAgent
 - **Purpose:** Deep structural analysis of COBOL files (divisions, paragraphs, copybooks, metrics).
 - **Inputs:** COBOL text from `FileHelper` or cached content.
@@ -319,6 +321,11 @@ sequenceDiagram
 - **Purpose:** Close gaps the deterministic parity check found between the COBOL and the generated code.
 - **Inputs:** The COBOL source, the generated files, the measured gaps and read-only compiler context.
 - **Outputs:** Replacement files, accepted only when rescoring shows higher coverage without loss on another axis. Limited by `PARITY_REPAIR_MAX_ROUNDS` (`0` measures only); a rejected or empty answer uses up one attempt and the next attempt is told why (`PreviousAttempt`). See [Conversion parity](conversion-parity-validation.md#bounded-repair-and-final-measurement).
+
+### ParserTeachAgent
+- **Purpose:** Sends one pseudonymised excerpt per group from `./doctor.sh teach-parser run` to the person's own endpoint and returns the answer.
+- **Inputs:** The system and user prompts built by `TeachParser`; nothing else is added. The agent is created only after consent, on the first group that is sent.
+- **Outputs:** The answer text. A call that still fails after the base retries is reported as "The AI answer could not be used (…)" and recorded in the run's `teach.json`; the loop continues with the next group.
 
 ## ⚡ Concurrency Notes
 - **Pipeline concurrency (`--max-parallel`)** controls how many files/chunks run simultaneously (e.g., 8).
