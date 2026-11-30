@@ -1403,6 +1403,14 @@ internal static class Program
             && int.TryParse(repairRounds, out var rrVal) && rrVal >= 0)
             compileGate.MaxRepairRounds = rrVal;
 
+        // The parity post-pass is static and reads the environment, so the effective value is published there.
+        var parityRepair = settings.ParityRepair ??= new ParityRepairSettings();
+        if (Environment.GetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable) is { Length: > 0 } parityParallel
+            && int.TryParse(parityParallel, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ppVal) && ppVal >= 1)
+            parityRepair.MaxConcurrentRepairs = ppVal;
+        Environment.SetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable,
+            Math.Max(1, parityRepair.MaxConcurrentRepairs).ToString(CultureInfo.InvariantCulture));
+
         // ── Speed-profile overrides for ChunkingSettings ────────────────────
         var chunkingSettings = settings.ChunkingSettings ??= new ChunkingSettings();
 

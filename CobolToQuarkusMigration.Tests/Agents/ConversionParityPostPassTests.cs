@@ -12,6 +12,7 @@ public class ConversionParityPostPassTests : IDisposable
     private readonly string? _originalGate = Environment.GetEnvironmentVariable("ON_LOW_SCORE");
     private readonly int _originalExitCode = Environment.ExitCode;
     private readonly string? _originalRepairRounds = Environment.GetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS");
+    private readonly string? _originalRepairParallel = Environment.GetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable);
 
     public void Dispose()
     {
@@ -19,6 +20,57 @@ public class ConversionParityPostPassTests : IDisposable
         Environment.SetEnvironmentVariable("ON_LOW_SCORE", _originalGate);
         Environment.ExitCode = _originalExitCode;
         Environment.SetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS", _originalRepairRounds);
+        Environment.SetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable, _originalRepairParallel);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task RunAsync_RepairsProgramsConcurrentlyUpToTheLimitAndKeepsProgramOrder(int limit)
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"parity-parallel-{Guid.NewGuid():N}");
+        var sourceRoot = Path.Combine(root, "source");
+        Directory.CreateDirectory(sourceRoot);
+        Environment.SetEnvironmentVariable("ON_LOW_SCORE", "warn");
+        Environment.SetEnvironmentVariable("MIN_PROGRAM_SCORE", "0.75");
+        Environment.SetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS", "1");
+        Environment.SetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable, limit.ToString(CultureInfo.InvariantCulture));
+        string[] names = ["ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO"];
+        try
+        {
+            var files = new List<CobolToQuarkusMigration.Models.CodeFile>();
+            foreach (var name in names)
+            {
+                var source = Path.Combine(sourceRoot, name + ".cpy");
+                await File.WriteAllTextAsync(source, $"       01 RECORD.\n          05 {name}-AMOUNT PIC 9(4).\n");
+                var output = Path.Combine(root, name + ".java");
+                await File.WriteAllTextAsync(output, "package example; class Record { int unrelated; }");
+                files.Add(new() { FilePath = output, OriginalSourcePath = source });
+            }
+            var inFlight = 0;
+            var maxInFlight = 0;
+            await ConversionParityPostPass.RunAsync(files, root, "Java",
+                sourcePrograms: files.Select(file => file.OriginalSourcePath), repositoryRoot: root,
+                sourceDirectory: sourceRoot, repair: async request =>
+                {
+                    var now = Interlocked.Increment(ref inFlight);
+                    lock (names) maxInFlight = Math.Max(maxInFlight, now);
+                    var name = Path.GetFileNameWithoutExtension(request.Program);
+                    // Earlier programs finish last, so completion order differs from program order.
+                    await Task.Delay(40 * (names.Length - Array.IndexOf(names, name)));
+                    Interlocked.Decrement(ref inFlight);
+                    var field = char.ToLowerInvariant(name[0]) + name[1..].ToLowerInvariant() + "Amount";
+                    return request.Files.ToDictionary(pair => pair.Key,
+                        _ => $"package example; class Record {{ int unrelated; int {field}; }}");
+                });
+
+            maxInFlight.Should().Be(limit);
+            var report = await ReadReportAsync(root);
+            report.Programs.Select(program => program.Program).Should().Equal(names.Select(name => name + ".cpy"));
+            report.Programs.Should().OnlyContain(program => program.AcceptedRepairs == 1 && program.Score == 1);
+            files.Should().OnlyContain(file => file.Content.Contains("Amount;"));
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Theory]

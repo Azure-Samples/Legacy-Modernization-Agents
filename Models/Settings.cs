@@ -67,6 +67,11 @@ public class AppSettings
     public CompileGateSettings CompileGate { get; set; } = new CompileGateSettings();
 
     /// <summary>
+    /// Gets or sets how programs that fail conversion parity are repaired.
+    /// </summary>
+    public ParityRepairSettings ParityRepair { get; set; } = new ParityRepairSettings();
+
+    /// <summary>
     /// Gets or sets how jobs are generated from the JCL in the source: .NET jobs for C#, Spring Batch for Java.
     /// </summary>
     public JclJobsSettings JclJobs { get; set; } = new JclJobsSettings();
@@ -452,6 +457,15 @@ public class CompileGateSettings
 
     /// <summary>Remaining compiler errors listed in the migration report.</summary>
     public int MaxErrorsInReport { get; set; } = 50;
+}
+
+/// <summary>
+/// Controls the repair of programs that score below the conversion parity threshold.
+/// </summary>
+public class ParityRepairSettings
+{
+    /// <summary>Programs repaired at the same time; 1 repairs one at a time. Override: PARITY_REPAIR_MAX_PARALLEL.</summary>
+    public int MaxConcurrentRepairs { get; set; } = 4;
 }
 
 /// <summary>

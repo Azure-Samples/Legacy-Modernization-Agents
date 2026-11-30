@@ -181,6 +181,18 @@ The SafetyFactor reserves headroom below your quota limit to handle:
 
 > 💡 **Rule of thumb:** With 1M TPM, use `MaxParallelChunks: 6` for safe operation. Scale proportionally with your quota.
 
+Parity repair (programs below the parity threshold) has its own limit:
+
+```json
+{
+  "ParityRepair": {
+    "MaxConcurrentRepairs": 4      // Programs repaired at the same time; 1 = one at a time
+  }
+}
+```
+
+`PARITY_REPAIR_MAX_PARALLEL` overrides it. Repair calls share the same rate limiter as conversion, so a higher value only helps when the quota has room. See [Conversion parity](conversion-parity-validation.md#configuration).
+
 ## Smart Chunking (Large Files)
 
 See [Parallel Jobs Formula](#parallel-jobs-formula) for chunking configuration details.

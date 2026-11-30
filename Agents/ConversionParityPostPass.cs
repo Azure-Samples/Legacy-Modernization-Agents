@@ -16,7 +16,10 @@ public static class ConversionParityPostPass
     public const string ArtifactName = "conversion-parity.json";
     public const int LowScoreExitCode = 4;
 
+    public const string MaxParallelRepairsVariable = "PARITY_REPAIR_MAX_PARALLEL";
+
     private const double DefaultThreshold = 0.75;
+    private const int DefaultMaxParallelRepairs = 4;
 
     public static async Task<string> RunAsync(
         IEnumerable<CodeFile> generatedFiles,
@@ -108,90 +111,144 @@ public static class ConversionParityPostPass
 
         var converted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var checkedPrograms = 0;
-        foreach (var group in byProgram)
+        // Checking is fast and stays in order; repairs run in the background, at most
+        // maxParallel at a time, and each one touches only its own program's files.
+        var maxParallel = repair is null ? 1 : ReadMaxParallelRepairs(logger);
+        using var repairSlots = new SemaphoreSlim(maxParallel);
+        using var repairCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var programResults = new List<Task<ProgramParityResult>>();
+        var finished = 0;
+        void Finish() => Interlocked.Increment(ref finished);
+
+        async Task<ProgramParityResult> RepairInBackgroundAsync(
+            ProgramParityResult measured, IGrouping<string, CodeFile> group, int position, string sourcePath,
+            string generatedFile, StructuralContext? context, ProgramFacts? facts)
         {
             var program = group.Key;
-            converted.Add(program);
-            AiLoopEvents.ProgressUpdate(checkedPrograms++, byProgram.Count, $"Checking {Path.GetFileName(program)} ({checkedPrograms} of {byProgram.Count})");
-            cancellationToken.ThrowIfCancellationRequested();
-            if (group.Any(file => conflictingOutputs.Contains(Path.GetFullPath(file.FilePath))))
+            var token = repairCancellation.Token;
+            await repairSlots.WaitAsync(token);
+            try
             {
-                var reason = "The same generated output path is assigned to multiple source identities; " +
-                    "the overwritten output cannot be attributed or repaired safely.";
-                logger?.LogError("Parity not evaluated for {Program}: {Reason}", program, reason);
-                results.Add(NotEvaluated(program, DescribeFiles(group), reason));
-                continue;
+                var source = await File.ReadAllTextAsync(sourcePath, token);
+                var current = new Dictionary<string, string>();
+                foreach (var file in group) current[file.FilePath] = await File.ReadAllTextAsync(file.FilePath, token);
+                AiLoopEvents.ProgressUpdate(Volatile.Read(ref finished), byProgram.Count,
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"Repairing {Path.GetFileName(program)} ({position} of {byProgram.Count}, score {measured.Score:0.00} below {threshold:0.00})"));
+                var repaired = await RepairAsync(measured, source, current, targetLanguage, threshold,
+                    repair!, candidate => ConversionParityValidator.Evaluate(
+                        program, generatedFile, string.Join("\n", candidate.Values), context, facts, stubCopybooks),
+                    logger, token);
+                foreach (var file in group) file.Content = await File.ReadAllTextAsync(file.FilePath, token);
+                Finish();
+                AiLoopEvents.ProgressUpdate(Volatile.Read(ref finished), byProgram.Count,
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"Repaired {Path.GetFileName(program)} ({position} of {byProgram.Count}, score {measured.Score:0.00} -> {repaired.Score:0.00})"));
+                return repaired;
             }
-
-            if (ambiguousPrograms.TryGetValue(program, out var shareCount))
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                results.Add(NotEvaluated(
-                    program, DescribeFiles(group),
-                    $"{shareCount} source programs share the file name '{program}'. Generated files " +
-                    "record only the source file name, so their output cannot be told apart and " +
-                    "parity would be measured against the wrong program."));
-                continue;
+                // One failed repair ends the pass, as it did when repairs ran one at a time.
+                repairCancellation.Cancel();
+                throw;
             }
+            finally { repairSlots.Release(); }
+        }
 
-            var parts = new List<string>();
-            var readFailures = new List<string>();
-            foreach (var file in group)
+        var checkedPrograms = 0;
+        try
+        {
+            foreach (var group in byProgram)
             {
+                var program = group.Key;
+                converted.Add(program);
+                checkedPrograms++;
+                AiLoopEvents.ProgressUpdate(Volatile.Read(ref finished), byProgram.Count, $"Checking {Path.GetFileName(program)} ({checkedPrograms} of {byProgram.Count})");
+                cancellationToken.ThrowIfCancellationRequested();
+                if (group.Any(file => conflictingOutputs.Contains(Path.GetFullPath(file.FilePath))))
+                {
+                    var reason = "The same generated output path is assigned to multiple source identities; " +
+                        "the overwritten output cannot be attributed or repaired safely.";
+                    logger?.LogError("Parity not evaluated for {Program}: {Reason}", program, reason);
+                    programResults.Add(Task.FromResult(NotEvaluated(program, DescribeFiles(group), reason)));
+                    Finish();
+                    continue;
+                }
+
+                if (ambiguousPrograms.TryGetValue(program, out var shareCount))
+                {
+                    programResults.Add(Task.FromResult(NotEvaluated(
+                        program, DescribeFiles(group),
+                        $"{shareCount} source programs share the file name '{program}'. Generated files " +
+                        "record only the source file name, so their output cannot be told apart and " +
+                        "parity would be measured against the wrong program.")));
+                    Finish();
+                    continue;
+                }
+
+                var parts = new List<string>();
+                var readFailures = new List<string>();
+                foreach (var file in group)
+                {
+                    try
+                    {
+                        parts.Add(await File.ReadAllTextAsync(file.FilePath!));
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.LogDebug(ex, "[ConversionParity] Could not read {File}", file.FilePath);
+                        readFailures.Add($"{Path.GetFileName(file.FilePath)}: {ex.Message}");
+                    }
+                }
+
+                var generatedFile = DescribeFiles(group);
+                if (parts.Count == 0)
+                {
+                    programResults.Add(Task.FromResult(NotEvaluated(
+                        program, generatedFile,
+                        $"No generated file could be read ({string.Join("; ", readFailures)}).")));
+                    Finish();
+                    continue;
+                }
+
+                StructuralContext? context = null;
                 try
                 {
-                    parts.Add(await File.ReadAllTextAsync(file.FilePath!));
+                    context = await provider.GetAsync(program);
                 }
                 catch (Exception ex)
                 {
-                    logger?.LogDebug(ex, "[ConversionParity] Could not read {File}", file.FilePath);
-                    readFailures.Add($"{Path.GetFileName(file.FilePath)}: {ex.Message}");
+                    logger?.LogDebug(ex, "[ConversionParity] No structural context for {Program}", program);
                 }
-            }
 
-            var generatedFile = DescribeFiles(group);
-            if (parts.Count == 0)
-            {
-                results.Add(NotEvaluated(
-                    program, generatedFile,
-                    $"No generated file could be read ({string.Join("; ", readFailures)})."));
-                continue;
-            }
-
-            StructuralContext? context = null;
-            try
-            {
-                context = await provider.GetAsync(program);
-            }
-            catch (Exception ex)
-            {
-                logger?.LogDebug(ex, "[ConversionParity] No structural context for {Program}", program);
-            }
-
-            var facts = ProgramFactsArtifactLocator.TryLoad(factsDir, program);
-            var code = string.Join("\n", parts);
-            var result = ConversionParityValidator.Evaluate(
-                program, generatedFile, code, context, facts, stubCopybooks);
-            if (repair is not null && readFailures.Count == 0 && Fails(result, threshold))
-            {
-                var sourcePath = Path.GetFullPath(Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(program)));
-                if (File.Exists(sourcePath))
+                var facts = ProgramFactsArtifactLocator.TryLoad(factsDir, program);
+                var code = string.Join("\n", parts);
+                var result = ConversionParityValidator.Evaluate(
+                    program, generatedFile, code, context, facts, stubCopybooks);
+                if (repair is not null && readFailures.Count == 0 && Fails(result, threshold))
                 {
-                    var source = await File.ReadAllTextAsync(sourcePath, cancellationToken);
-                    var current = group.ToDictionary(f => f.FilePath, f => File.ReadAllText(f.FilePath));
-                    AiLoopEvents.ProgressUpdate(checkedPrograms - 1, byProgram.Count,
-                        string.Create(CultureInfo.InvariantCulture,
-                            $"Repairing {Path.GetFileName(program)} ({checkedPrograms} of {byProgram.Count}, score {result.Score:0.00} below {threshold:0.00})"));
-                    result = await RepairAsync(result, source, current, targetLanguage, threshold,
-                        repair, candidate => ConversionParityValidator.Evaluate(
-                            program, generatedFile, string.Join("\n", candidate.Values), context, facts, stubCopybooks),
-                        logger, cancellationToken);
-                    foreach (var file in group) file.Content = await File.ReadAllTextAsync(file.FilePath, cancellationToken);
+                    var sourcePath = Path.GetFullPath(Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(program)));
+                    if (File.Exists(sourcePath))
+                    {
+                        programResults.Add(RepairInBackgroundAsync(
+                            result, group, checkedPrograms, sourcePath, generatedFile, context, facts));
+                        continue;
+                    }
+                    logger?.LogWarning("Parity repair skipped: authoritative source not found for {Program}", program);
                 }
-                else logger?.LogWarning("Parity repair skipped: authoritative source not found for {Program}", program);
+                programResults.Add(Task.FromResult(result));
+                Finish();
             }
-            results.Add(result);
         }
+        catch
+        {
+            // Do not leave repairs writing files after this pass has given up.
+            repairCancellation.Cancel();
+            try { await Task.WhenAll(programResults); } catch { }
+            throw;
+        }
+
+        results.AddRange(await Task.WhenAll(programResults));
 
         // A source that produced no output at all is the worst parity failure there is, and it
         // is invisible if the report only walks generated files.
@@ -504,6 +561,17 @@ public static class ConversionParityPostPass
         }
 
         return Math.Clamp(value, 0.0, 1.0);
+    }
+
+    internal static int ReadMaxParallelRepairs(ILogger? logger = null)
+    {
+        var raw = Environment.GetEnvironmentVariable(MaxParallelRepairsVariable);
+        if (string.IsNullOrWhiteSpace(raw)) return DefaultMaxParallelRepairs;
+        if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value >= 1)
+            return value;
+        logger?.LogWarning("[ConversionParity] {Variable}='{Raw}' is not a positive integer; using {Default}.",
+            MaxParallelRepairsVariable, raw, DefaultMaxParallelRepairs);
+        return DefaultMaxParallelRepairs;
     }
 
     internal static ParityGate ReadGate(ILogger? logger = null)
