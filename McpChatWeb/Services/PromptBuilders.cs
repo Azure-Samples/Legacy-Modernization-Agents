@@ -125,7 +125,7 @@ public static class PromptBuilders
 		if (features.Contains("BATCH_LOOP"))
 		{
 			sb.AppendLine("## Batch Processing (PERFORM UNTIL loops detected)");
-			sb.AppendLine("- Main batch PERFORM UNTIL → Quarkus @Scheduled method or a CommandLineRunner.");
+			sb.AppendLine("- Main batch PERFORM UNTIL → Quarkus @Scheduled method or a QuarkusApplication main class.");
 			sb.AppendLine("- File-driven batch → reactive Mutiny stream: read → transform → write.");
 			sb.AppendLine("- Commit-point logic (EXEC SQL COMMIT) → @Transactional with batch-size chunking.");
 			sb.AppendLine();

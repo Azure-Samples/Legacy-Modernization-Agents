@@ -2,7 +2,7 @@
 //
 // The jobs generated from JCL are Spring Batch jobs, so the build is a Spring Boot application
 // whose main class is the generated JclBatchApplication. The converted programs beside them
-// import Jakarta APIs and Quarkus Panache; as with the C# scaffold, a dependency is declared only
+// import Jakarta, MicroProfile and Quarkus APIs; as with the C# scaffold, a dependency is declared only
 // when the generated code imports it.
 
 namespace CobolToQuarkusMigration.Helpers;
@@ -18,6 +18,7 @@ public static class JavaProjectScaffold
     public const string PomFile = "pom.xml";
     public const string PropertiesFile = "application.properties";
     public const string SpringBootVersion = "3.5.16";
+    public const string QuarkusVersion = "3.40.1";
     private const string Marker = "Generated beside the code in this run folder";
 
     public static readonly JavaDependency[] Known =
@@ -36,8 +37,15 @@ public static class JavaProjectScaffold
         new("jakarta.inject", "jakarta.inject", "jakarta.inject-api", "2.0.1"),
         new("jakarta.annotation", "jakarta.annotation", "jakarta.annotation-api", "2.1.1"),
         new("jakarta.ws.rs", "jakarta.ws.rs", "jakarta.ws.rs-api", "3.1.0"),
-        // Compile only: Panache's runtime is Quarkus, not the Spring Boot application the jobs run in.
-        new("io.quarkus.hibernate.orm.panache", "io.quarkus", "quarkus-hibernate-orm-panache", "3.40.1", "provided"),
+        // Standard Quarkus APIs the converter prompts ask for, such as @ConfigProperty; versions match QuarkusVersion.
+        new("org.eclipse.microprofile.config", "org.eclipse.microprofile.config", "microprofile-config-api", "3.1.1"),
+        new("org.eclipse.microprofile.rest.client", "org.eclipse.microprofile.rest.client", "microprofile-rest-client-api", "4.0"),
+        new("org.eclipse.microprofile.faulttolerance", "org.eclipse.microprofile.fault-tolerance", "microprofile-fault-tolerance-api", "4.1.2"),
+        new("io.smallrye.mutiny", "io.smallrye.reactive", "mutiny", "3.3.0"),
+        // Compile only: Quarkus APIs run in Quarkus, not the Spring Boot application the jobs run in.
+        new("io.quarkus.hibernate.orm.panache", "io.quarkus", "quarkus-hibernate-orm-panache", QuarkusVersion, "provided"),
+        new("io.quarkus.scheduler", "io.quarkus", "quarkus-scheduler-api", QuarkusVersion, "provided"),
+        new("io.quarkus.runtime", "io.quarkus", "quarkus-core", QuarkusVersion, "provided"),
     ];
 
     /// <summary>

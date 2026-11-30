@@ -1,4 +1,4 @@
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-30
 
 # Jobs generated from JCL
 
@@ -63,7 +63,7 @@ var result = await runner.RunAsync(JclJobs.Find("PAYJOB")!);
 
 `programs` is every `IBatchProgram` in the application, for example from the DI container.
 
-Java: the run folder is a Spring Boot 3 application. `pom.xml` declares Spring Batch, an in-memory H2 job repository, and only the Jakarta and Panache APIs the converted programs import. Build it and run a job by its JCL name:
+Java: the run folder is a Spring Boot 3 application. `pom.xml` declares Spring Batch, an in-memory H2 job repository, and only the Jakarta, MicroProfile and Quarkus APIs (Panache, scheduler, core) the converted programs import. Build it and run a job by its JCL name:
 
 ```bash
 cd output/java/<run>

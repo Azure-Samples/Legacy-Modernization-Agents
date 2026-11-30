@@ -68,6 +68,45 @@ public sealed class JavaProjectScaffoldTests : IDisposable
         File.ReadAllText(Path.Join(_run, "application.properties")).Should().Contain("jcl.datasets.root=");
     }
 
+    // Without these the first compile fails on @ConfigProperty and the gate spends an AI repair round.
+    [Fact]
+    public void QuarkusConversionDeclaresTheStandardQuarkusApisItImports()
+    {
+        Write("com/x/SynrptService.java", """
+            package com.x;
+            import jakarta.enterprise.context.ApplicationScoped;
+            import jakarta.inject.Inject;
+            import jakarta.transaction.Transactional;
+            import jakarta.ws.rs.GET;
+            import org.eclipse.microprofile.config.inject.ConfigProperty;
+            import org.eclipse.microprofile.rest.client.inject.RestClient;
+            import org.eclipse.microprofile.faulttolerance.Retry;
+            import io.smallrye.mutiny.Uni;
+            import io.quarkus.scheduler.Scheduled;
+            import io.quarkus.runtime.QuarkusApplication;
+            public class SynrptService {}
+            """);
+
+        JavaProjectScaffold.Write(_run, "com.x");
+
+        var document = System.Xml.Linq.XDocument.Parse(File.ReadAllText(Path.Join(_run, "pom.xml")));
+        var ns = document.Root!.Name.Namespace;
+        document.Descendants(ns + "dependency")
+            .Select(d => $"{d.Element(ns + "groupId")!.Value}:{d.Element(ns + "artifactId")!.Value}:{d.Element(ns + "scope")?.Value}")
+            .Should().BeEquivalentTo(
+                "jakarta.enterprise:jakarta.enterprise.cdi-api:",
+                "jakarta.inject:jakarta.inject-api:",
+                "jakarta.transaction:jakarta.transaction-api:",
+                "jakarta.ws.rs:jakarta.ws.rs-api:",
+                "org.eclipse.microprofile.config:microprofile-config-api:",
+                "org.eclipse.microprofile.rest.client:microprofile-rest-client-api:",
+                "org.eclipse.microprofile.fault-tolerance:microprofile-fault-tolerance-api:",
+                "io.smallrye.reactive:mutiny:",
+                "io.quarkus:quarkus-scheduler-api:provided",
+                "io.quarkus:quarkus-core:provided");
+        document.Root.Element(ns + "parent").Should().BeNull();
+    }
+
     [Fact]
     public void LeavesAHandWrittenBuildAlone()
     {
