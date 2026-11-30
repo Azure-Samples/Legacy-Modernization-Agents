@@ -2,8 +2,9 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
-# Copy solution and project files
-COPY Legacy-Modernization-Agents.sln ./
+# Copy solution and project files. NuGet.Config is optional (the [g] glob may match
+# nothing): put one in the checkout root to restore from a private feed or proxy.
+COPY Legacy-Modernization-Agents.sln NuGet.Confi[g] ./
 COPY CobolToQuarkusMigration.csproj ./
 COPY McpChatWeb/McpChatWeb.csproj McpChatWeb/
 COPY CobolToQuarkusMigration.Tests/CobolToQuarkusMigration.Tests.csproj CobolToQuarkusMigration.Tests/
@@ -14,17 +15,21 @@ COPY Parser/Starforge.Cobol.Tests/Starforge.Cobol.Tests.csproj Parser/Starforge.
 COPY Parser/Starforge.Cobol.ModelDiff/Starforge.Cobol.ModelDiff.csproj Parser/Starforge.Cobol.ModelDiff/
 COPY Parser/Starforge.Cobol.Contract.Tests/Starforge.Cobol.Contract.Tests.csproj Parser/Starforge.Cobol.Contract.Tests/
 
-# Restore dependencies
-RUN dotnet restore Legacy-Modernization-Agents.sln
+# Restore dependencies; with a NuGet.Config only its feeds are used
+RUN if [ -f NuGet.Config ]; then \
+        dotnet restore Legacy-Modernization-Agents.sln --configfile NuGet.Config; \
+    else \
+        dotnet restore Legacy-Modernization-Agents.sln; \
+    fi
 
 # Copy all source code
 COPY . .
 
 # Publish CLI tool
-RUN dotnet publish CobolToQuarkusMigration.csproj -c Release -o /app/cli
+RUN dotnet publish CobolToQuarkusMigration.csproj -c Release --no-restore -o /app/cli
 
 # Publish Web Portal
-RUN dotnet publish McpChatWeb/McpChatWeb.csproj -c Release -o /app/web
+RUN dotnet publish McpChatWeb/McpChatWeb.csproj -c Release --no-restore -o /app/web
 
 # Runtime stage
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
@@ -39,7 +44,9 @@ COPY --from=build /app/web /app/web
 # Note: We don't copy Config/Data/Logs/source/output here because we mount them for persistence & live updates
 
 # Setup environment variables
-ENV ASPNETCORE_URLS=http://+:5028
+# The aspnet base image sets ASPNETCORE_HTTP_PORTS=8080, and the portal listens on that
+# variable when MCP_WEB_PORT is unset; compose publishes 5028.
+ENV ASPNETCORE_HTTP_PORTS=5028
 ENV Mcp__DotnetExecutable=dotnet
 ENV Mcp__AssemblyPath=/app/cli/CobolToQuarkusMigration.dll
 # The image has no doctor.sh to find the repository by: /app holds the mounted source/, output/,

@@ -37,6 +37,9 @@ project.fragment.lock.json
 artifacts/
 
 # NuGet
+# Site-local feed settings (proxy or private feed) used by local restores and the image build
+/NuGet.Config
+/nuget.config
 *.nupkg
 *.snupkg
 **/[Pp]ackages/*
