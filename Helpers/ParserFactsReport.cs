@@ -329,6 +329,8 @@ public static class ParserFactsReport
         {
             if (warning.StartsWith("missing-copybook:", StringComparison.OrdinalIgnoreCase))
                 program.Gaps.Add($"Missing copybook {warning["missing-copybook:".Length..]}.");
+            else if (warning.StartsWith("parser-warning:", StringComparison.Ordinal))
+                program.Gaps.Add($"Parser warning: {warning["parser-warning:".Length..]}.");
         }
         foreach (var issue in issues.Take(3))
             program.Gaps.Add(Shorten(issue.StartsWith(identity + ": ", StringComparison.Ordinal) ? issue[(identity.Length + 2)..] : issue));

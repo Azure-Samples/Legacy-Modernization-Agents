@@ -54,6 +54,23 @@ public class ParserFactsReportTests : IDisposable
     }
 
     [Fact]
+    public void ParserWarningsAreShownAsGaps()
+    {
+        var main = WriteVerifiedMain();
+        var facts = new ProgramFacts
+        {
+            Basename = "MAIN.cbl", Stem = "MAIN", RelativePath = "MAIN.cbl", SourceHash = "", Confidence = FactConfidence.High,
+            Summary = new ProgramSummary(),
+            Warnings = ["parser-warning:Period assumed after PROGRAM-ID MAIN at MAIN.cbl line 2"],
+        };
+        File.WriteAllText(ProgramFactsArtifactLocator.GetFactsFilePath(Facts, "MAIN.cbl"), JsonSerializer.Serialize(facts));
+
+        var program = ParserFactsReport.Load(SourceRoot, [main], Facts).Programs.Should().ContainSingle().Subject;
+
+        program.Gaps.Should().Contain("Parser warning: Period assumed after PROGRAM-ID MAIN at MAIN.cbl line 2.");
+    }
+
+    [Fact]
     public void FallbackMapKeepsParserEdgesAndAddsAiEdgesOnlyForUnverifiedPrograms()
     {
         var main = WriteVerifiedMain();

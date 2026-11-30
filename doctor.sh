@@ -4222,6 +4222,13 @@ run_rekt_parse_impl() {
                 echo -e "    ${YELLOW}↳ unresolved copybooks; recovered nodes are partial evidence${NC}"
             fi
         fi
+        # Parser warnings do not change the outcome; they are shown so the source can be fixed.
+        local warnings_path="$REPO_ROOT/output/rekt/${rel_program}.report/parse-warnings.json"
+        if [[ -f "$warnings_path" ]]; then
+            local parser_warnings
+            parser_warnings=$(lma_cli rekt-diagnostics parser-warnings "$warnings_path") || return 1
+            [[ -z "$parser_warnings" ]] || echo -e "    ${YELLOW}↳ parser warning: $parser_warnings${NC}"
+        fi
         if [[ -n "$stub_warnings" ]]; then
             if [[ "$parse_outcome" == "Full" || "$parse_outcome" == "NoDialect" ]]; then
                 parse_outcome="Partial"

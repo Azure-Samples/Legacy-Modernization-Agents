@@ -252,7 +252,7 @@ public sealed class GraphIngestion(IGraphTarget target, TextWriter log)
             var nameLower = name.ToLowerInvariant();
             // Facts and diagnostics describe evidence; they are not structural graph artifacts.
             if (JclGraphBuilder.IsJclArtifact(name) || nameLower.EndsWith(".facts.json", StringComparison.Ordinal)
-                || nameLower is "parse-diagnostics.json" or "dependency-evidence.json")
+                || nameLower is "parse-diagnostics.json" or "parse-warnings.json" or "dependency-evidence.json")
             {
                 continue;
             }

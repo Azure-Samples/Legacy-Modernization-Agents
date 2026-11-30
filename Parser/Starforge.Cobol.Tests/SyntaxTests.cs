@@ -1,4 +1,6 @@
+using System.Text;
 using Starforge.Cobol.Coverage;
+using Starforge.Cobol.Emit;
 using Starforge.Cobol.Lexing;
 using Starforge.Cobol.Syntax;
 using static Starforge.Cobol.Tests.Fixed;
@@ -266,6 +268,38 @@ public sealed class SyntaxTests
         r.Programs[2].Symbols.Resolve("SHARED").Status.Should().Be(Semantics.LookupStatus.NotFound);
         r.Diagnostics.Where(d => d.Severity != DiagnosticSeverity.Info).Should().BeEmpty();
         r.Coverage.Count(CoverageClass.Lexed).Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("ENVIRONMENT DIVISION.")]
+    [InlineData("DATA DIVISION.")]
+    [InlineData("PROCEDURE DIVISION.")]
+    public void MissingPeriodAfterProgramIdIsAssumedWithAWarning(string next)
+    {
+        using var estate = new TestEstate();
+        string[] tail = next.StartsWith("PROCEDURE", StringComparison.Ordinal) ? [] : [A("PROCEDURE DIVISION.")];
+        var r = estate.Program([A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. PAYROLL"), A(next), .. tail, B("GOBACK.")]);
+
+        r.Syntax.AllPrograms().First().Identification!.ProgramName.Should().Be("PAYROLL");
+        r.UnreadableSource().Should().BeEmpty();
+        var warning = r.Diagnostics.Where(d => d.Severity != DiagnosticSeverity.Info).Should().ContainSingle().Subject;
+        warning.Code.Should().Be("program-id-period-assumed");
+        warning.Severity.Should().Be(DiagnosticSeverity.Warning);
+        warning.Range!.Value.StartLine.Should().Be(2);
+        var report = RektEmitter.Render(r, "est/src/MAIN.cbl");
+        report.Should().NotContain(f => f.RelativePath.EndsWith("parse-diagnostics.json", StringComparison.Ordinal));
+        Encoding.UTF8.GetString(report.Single(f => f.RelativePath.EndsWith("parse-warnings.json", StringComparison.Ordinal)).ToBytes())
+            .Should().Contain("Period assumed after PROGRAM-ID PAYROLL at MAIN.cbl line 2");
+    }
+
+    [Fact]
+    public void OtherTextAfterTheProgramIdIsStillAnError()
+    {
+        using var estate = new TestEstate();
+        var r = estate.Program(A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. PAYROLL EXTRA."), A("PROCEDURE DIVISION."), B("GOBACK."));
+
+        r.UnreadableSource().Select(d => d.Code).Should().Equal("invalid-program-id");
+        r.Diagnostics.Should().NotContain(d => d.Code == "program-id-period-assumed");
     }
 
     [Fact]

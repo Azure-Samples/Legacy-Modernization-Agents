@@ -75,6 +75,19 @@ public sealed class RektDiagnosticsCommandTests : IDisposable
     }
 
     [Fact]
+    public void ParserWarnings_KeepTheirOrderAndAreSeparatorSafe()
+    {
+        var path = WriteDiagnostics("""
+            [{"code":"program-id-period-assumed","message":"Period assumed after PROGRAM-ID B at B.cbl line 2"},
+             {"code":"program-id-period-assumed","message":"A|B"}]
+            """);
+
+        RektParseDiagnostics.ParserWarnings(path).Should().Equal("Period assumed after PROGRAM-ID B at B.cbl line 2", "A/B");
+        var act = () => RektParseDiagnostics.ParserWarnings(WriteDiagnostics("""[{"code":"program-id-period-assumed"}]"""));
+        act.Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
     public void StructureCommand_ExitCodesDistinguishPresentAbsentAndUnreadable()
     {
         Run("structure", _root).ExitCode.Should().Be(1);

@@ -26,7 +26,9 @@ public sealed record RektEmitOptions(CicsDefinitions? Cics = null, string? Platf
 // Writes the files downstream readers load from a REKT report tree, in the same layout and JSON vocabulary:
 // <rel>-deps.json and <rel>.report/{flow_ast,cfg,data_structures}/..., plus parse-diagnostics.json when copybooks are
 // missing, source text could not be read or a taught statement's effects are unknown; the evidence gate treats every
-// entry there as incomplete evidence. taught-rules.json records which taught rules (and ruleset hash) read the program.
+// entry there as incomplete evidence. parse-warnings.json lists source read by an assumption IBM's compiler also
+// makes (a missing period after PROGRAM-ID); it never blocks. taught-rules.json records which taught rules (and
+// ruleset hash) read the program.
 public static class RektEmitter
 {
     public static IReadOnlyList<EmittedFile> Render(CompilationResult result, string relativePath, RektEmitOptions? options = null)
@@ -86,6 +88,26 @@ public static class RektEmitter
                     w.WriteString("code", "taught statement");
                     w.WriteString("severity", "WARNING");
                     w.WriteString("message", $"{u.Word} (rule {u.RuleId}, effects unknown) at {Path.GetFileName(u.Range.File)} line {u.Range.StartLine}");
+                    w.WriteEndObject();
+                }
+
+                w.WriteEndArray();
+            })));
+        }
+
+        // Source the parser read by assuming what IBM Enterprise COBOL assumes; shown to people but never blocking.
+        var assumed = result.Diagnostics.Where(d => d.Code == "program-id-period-assumed" && d.Range is not null).ToList();
+        if (assumed.Count > 0)
+        {
+            files.Add(new(report + "parse-warnings.json", Json(w =>
+            {
+                w.WriteStartArray();
+                foreach (var d in assumed)
+                {
+                    w.WriteStartObject();
+                    w.WriteString("code", d.Code);
+                    w.WriteString("severity", "WARNING");
+                    w.WriteString("message", $"{d.Message} at {Path.GetFileName(d.Range!.Value.File)} line {d.Range.Value.StartLine}");
                     w.WriteEndObject();
                 }
 

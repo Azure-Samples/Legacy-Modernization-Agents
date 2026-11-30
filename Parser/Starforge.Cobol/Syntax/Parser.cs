@@ -211,7 +211,18 @@ internal sealed partial class Parser
                     }
 
                     AcceptWord("PROGRAM");
-                    if (!AcceptPeriod() && !AtEnd && !IsParagraphStart(_pos))
+                    if (AcceptPeriod())
+                    {
+                        continue;
+                    }
+
+                    if (AtEnd || IsParagraphStart(_pos) || IsDivisionHeader(_pos) || IsEndProgram(_pos))
+                    {
+                        // IBM Enterprise COBOL assumes the period when the next paragraph or division starts.
+                        AddDiagnostic("program-id-period-assumed", DiagnosticSeverity.Warning, $"Period assumed after PROGRAM-ID {programName}",
+                            _pos - 1, _pos, "PROGRAM-ID");
+                    }
+                    else
                     {
                         errors.Add(SkipError("invalid-program-id", "Unexpected text in PROGRAM-ID paragraph", IdentificationBoundary));
                         AcceptPeriod();

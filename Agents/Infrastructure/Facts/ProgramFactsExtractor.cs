@@ -131,6 +131,10 @@ public sealed class ProgramFactsExtractor
             }
         }
 
+        var warningPath = Path.Combine(Path.GetDirectoryName(diagnosticPath)!, "parse-warnings.json");
+        if (File.Exists(warningPath))
+            warnings.AddRange(RektParseDiagnostics.ParserWarnings(warningPath).Select(warning => $"parser-warning:{warning}"));
+
         RektScanEntry? cacheEntry = null;
         if (_scanCache is not null && catalog.HasUniqueBasename(basename, out var uniqueProgramPath)
             && string.Equals(uniqueProgramPath, programRelativePath, StringComparison.OrdinalIgnoreCase))
