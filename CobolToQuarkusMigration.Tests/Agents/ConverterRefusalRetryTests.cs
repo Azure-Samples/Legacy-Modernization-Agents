@@ -1,5 +1,6 @@
 using CobolToQuarkusMigration.Agents;
 using CobolToQuarkusMigration.Agents.Interfaces;
+using CobolToQuarkusMigration.Chunking.Interfaces;
 using CobolToQuarkusMigration.Models;
 using FluentAssertions;
 using Microsoft.Extensions.AI;
@@ -81,5 +82,61 @@ public sealed class ConverterRefusalRetryTests
         await Convert(client);
 
         client.Prompts.Should().ContainSingle();
+    }
+
+    private const string ChunkRefusal =
+        "/*\n * Conversion is blocked: the CICS invocation contract for this paragraph is missing.\n */\n";
+
+    private const string MethodsOnly =
+        "    private void validateOrder() {\n        total = total + 1;\n    }\n";
+
+    private static Task<ChunkConversionResult> ConvertMiddleChunk(IChatClient client, bool java = true)
+    {
+        IChunkAwareConverter converter = java
+            ? new ChunkAwareJavaConverter(client, NullLogger<ChunkAwareJavaConverter>.Instance, "model", new ConversionSettings())
+            : new ChunkAwareCSharpConverter(client, NullLogger<ChunkAwareCSharpConverter>.Instance, "model", new ConversionSettings());
+        return converter.ConvertChunkAsync(
+            new ChunkResult { ChunkIndex = 1, SourceFile = "ORDVALID.cbl", Content = "           ADD 1 TO TOTAL.", StartLine = 40, EndLine = 40 },
+            new ChunkContext { TotalChunks = 3 });
+    }
+
+    [Fact]
+    public async Task ARefusedChunkIsAskedOnceMoreForItsFragment()
+    {
+        var client = new ScriptedChatClient(ChunkRefusal, MethodsOnly);
+
+        var result = await ConvertMiddleChunk(client);
+
+        client.Prompts.Should().HaveCount(2);
+        client.Prompts[1].Should().Contain("DECLINED TO CONVERT THIS CHUNK").And.Contain("CICS invocation contract")
+            .And.NotContain("complete Java compilation unit");
+        result.Success.Should().BeTrue();
+        result.ConvertedCode.Should().Contain("validateOrder").And.NotContain("blocked");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AChunkRefusedTwiceFailsAsModelDeclined(bool java)
+    {
+        var client = new ScriptedChatClient(ChunkRefusal, ChunkRefusal);
+
+        var result = await ConvertMiddleChunk(client, java);
+
+        client.Prompts.Should().HaveCount(2);
+        result.Success.Should().BeFalse();
+        result.ErrorMessage.Should().StartWith("MODEL_DECLINED");
+        result.ConvertedCode.Should().Contain("CICS invocation contract");
+    }
+
+    [Fact]
+    public async Task AMethodsOnlyChunkIsNotAskedAgain()
+    {
+        var client = new ScriptedChatClient(MethodsOnly);
+
+        var result = await ConvertMiddleChunk(client);
+
+        client.Prompts.Should().ContainSingle();
+        result.Success.Should().BeTrue();
     }
 }

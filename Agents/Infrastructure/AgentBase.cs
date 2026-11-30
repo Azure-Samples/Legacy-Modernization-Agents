@@ -288,25 +288,46 @@ public abstract class AgentBase
     /// original reply, which then becomes the visible diagnostic stub.
     /// </summary>
     protected async Task<string> RetryIfModelDeclinedAsync(
-        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier)
+        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier) =>
+        (await RetryOnceIfDeclinedAsync(systemPrompt, userPrompt, reply, language, contextIdentifier,
+            chunk: false, retryUnusable: true, ConversionOutputGuard.DeclaresType)).Reply;
+
+    /// <summary>
+    /// The chunk form of <see cref="RetryIfModelDeclinedAsync"/>. Only the chunk that opens the type
+    /// (the first or only one) is asked again for a reply that <paramref name="isUsable"/> rejects; a
+    /// later chunk legitimately holds only members, so it is asked again only when it states a refusal.
+    /// The retry is accepted only when it states no refusal and passes <paramref name="isUsable"/>, the
+    /// check the original reply faces. <c>DeclinedAgain</c> is true when a retry was not accepted.
+    /// </summary>
+    protected Task<(string Reply, bool DeclinedAgain)> RetryChunkIfModelDeclinedAsync(
+        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier,
+        bool opensType, Func<string, bool> isUsable) =>
+        RetryOnceIfDeclinedAsync(systemPrompt, userPrompt, reply, language, contextIdentifier,
+            chunk: true, retryUnusable: opensType, isUsable);
+
+    private async Task<(string Reply, bool DeclinedAgain)> RetryOnceIfDeclinedAsync(
+        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier,
+        bool chunk, bool retryUnusable, Func<string, bool> isUsable)
     {
         // A reply cut off before its type declaration is truncated, not declined; continuation handles it.
+        // An empty reply is a budget or provider failure, which the fallback path handles.
         if (!ConversionOutputGuard.StatesRefusal(reply)
-            && !(ConversionOutputGuard.LooksLikeRefusal(reply) && ProviderReportedNormalEnd(contextIdentifier)))
-            return reply;
+            && !(retryUnusable && !string.IsNullOrWhiteSpace(reply) && !isUsable(reply)
+                 && ProviderReportedNormalEnd(contextIdentifier)))
+            return (reply, false);
 
         Logger.LogWarning("[{Agent}] {File}: the model declined to convert; asking once more", AgentName, contextIdentifier);
         var (retry, usedFallback, _) = await ExecuteWithFallbackAsync(
-            systemPrompt, userPrompt + ConversionOutputGuard.RefusalRetryPrompt(language, reply), contextIdentifier);
-        if (!usedFallback && ConversionOutputGuard.DeclaresType(retry) && !ConversionOutputGuard.StatesRefusal(retry))
+            systemPrompt, userPrompt + ConversionOutputGuard.RefusalRetryPrompt(language, reply, chunk), contextIdentifier);
+        if (!usedFallback && !string.IsNullOrWhiteSpace(retry) && !ConversionOutputGuard.StatesRefusal(retry) && isUsable(retry))
         {
             Logger.LogInformation("[{Agent}] {File}: converted on the second request", AgentName, contextIdentifier);
-            return retry;
+            return (retry, false);
         }
 
         Logger.LogWarning("[{Agent}] {File}: the model declined again; keeping its reasons as a diagnostic stub",
             AgentName, contextIdentifier);
-        return reply;
+        return (reply, true);
     }
 
     /// <summary>

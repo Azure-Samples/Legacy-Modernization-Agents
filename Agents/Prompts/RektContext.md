@@ -275,11 +275,11 @@ REFERENCE these and do NOT declare them (another program declares them):
 
 
 ---
-YOUR PREVIOUS REPLY DECLINED TO CONVERT THIS PROGRAM:
+YOUR PREVIOUS REPLY DECLINED TO CONVERT {{Subject}}:
 
 {{Reply}}
 
-That is not an accepted answer. Return the complete {{Language}} compilation unit now, with every
+That is not an accepted answer. Return {{Deliverable}} now, with every
 paragraph converted.
   • Standard IBM platform behavior is known, not missing: CICS commands, EIB fields, DFHRESP and
     DFHAID values, SQLCA and SQLCODE, Language Environment services and file status codes follow
@@ -289,7 +289,7 @@ paragraph converted.
   • A copybook listed with its members is supplied: use the members, conditions and accessors as
     listed.
   • Anything still truly absent: reference it by name, never invent its fields, and list it with
-    your assumptions in one /* OPEN QUESTIONS: ... */ comment directly above the class declaration.
+    your assumptions in one /* OPEN QUESTIONS: ... */ comment {{OpenQuestionsPlacement}}.
   • Do not answer with comments, an explanation or a refusal.
 
 ## SECTION: NamespacePolicy
