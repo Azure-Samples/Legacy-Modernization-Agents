@@ -190,6 +190,8 @@ public static class ParserFactsReport
         info.Environment["_REKT_PROGRAM_FILTER"] = string.Join(",", programs);
         // The parse always reads source/; a run-level COBOL_SOURCE_FOLDER naming one estate would make doctor.sh refuse.
         info.Environment["COBOL_SOURCE_FOLDER"] = "source";
+        // Teaching would call the user's AI endpoint; this parse only refreshes evidence, so it never teaches.
+        info.Environment["STARFORGE_TEACH"] = "off";
         var self = typeof(ParserFactsReport).Assembly.Location;
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MIGRATION_CLI_ASSEMBLY")) && File.Exists(self))
             info.Environment["MIGRATION_CLI_ASSEMBLY"] = self;

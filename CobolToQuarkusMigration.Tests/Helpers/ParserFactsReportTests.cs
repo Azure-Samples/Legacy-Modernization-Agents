@@ -154,6 +154,28 @@ public class ParserFactsReportTests : IDisposable
     }
 
     [Fact]
+    public async Task TheDoctorParseRunsWithTeachingOffAndNoInput()
+    {
+        Directory.CreateDirectory(_root);
+        File.WriteAllText(Path.Combine(_root, "doctor.sh"),
+            "printf '%s|%s|%s|' \"$1\" \"$STARFORGE_TEACH\" \"$_REKT_PROGRAM_FILTER\" > seen.txt\n" +
+            "if read -r line; then echo input >> seen.txt; else echo eof >> seen.txt; fi\n");
+        var previous = Environment.GetEnvironmentVariable("STARFORGE_TEACH");
+        Environment.SetEnvironmentVariable("STARFORGE_TEACH", "auto");
+        try
+        {
+            var failure = await ParserFactsReport.RunDoctorParseAsync(_root, ["est/A.cbl", "est/B.cbl"], CancellationToken.None);
+
+            failure.Should().BeNull();
+            File.ReadAllText(Path.Combine(_root, "seen.txt")).Trim().Should().Be("rekt-parse|off|est/A.cbl,est/B.cbl|eof");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("STARFORGE_TEACH", previous);
+        }
+    }
+
+    [Fact]
     public void PromptBlockIsBoundedAndListsVerifiedFacts()
     {
         var main = WriteVerifiedMain();

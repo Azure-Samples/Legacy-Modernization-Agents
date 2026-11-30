@@ -24,7 +24,7 @@ The `BusinessLogicExtractorAgent` analyzes COBOL source code and produces human-
 
 ### Parser facts (Starforge)
 
-Step 2 of a reverse-engineering run reads the Starforge parser evidence for the selected programs (`output/rekt/`, or `REKT_FACTS_FOLDER`). Evidence is reused when its recorded source hash matches the current file. Programs with missing or out-of-date evidence are parsed with `./doctor.sh rekt-parse`, limited to those programs, when they are under `source/`; set `RE_PARSER_STEP=off` to skip the parse. The step shows in the progress output and in the AI Loop (sub-stage **Starforge parse**; a fallback is recorded when no facts are available).
+Step 2 of a reverse-engineering run reads the Starforge parser evidence for the selected programs (`output/rekt/`, or `REKT_FACTS_FOLDER`). Evidence is reused when its recorded source hash matches the current file. Programs with missing or out-of-date evidence are parsed with `./doctor.sh rekt-parse`, limited to those programs, when they are under `source/`; set `RE_PARSER_STEP=off` to skip the parse. This parse runs with `STARFORGE_TEACH=off` and no input, so it never asks a question or calls your AI endpoint to teach the parser; run `./doctor.sh teach-parser` yourself for that. The step shows in the progress output and in the AI Loop (sub-stage **Starforge parse**; a fallback is recorded when no facts are available).
 
 The report gets a **Parser Facts (Starforge)** section with no model call:
 
