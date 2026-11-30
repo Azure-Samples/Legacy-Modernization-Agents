@@ -114,23 +114,22 @@ The wizard asks for the provider, credentials, models and the Neo4j password, an
 cp -r /path/to/your/cobol/* source/
 ```
 
-#### 3. Scan the source with REKT
+#### 3. Scan the source
 
 ```bash
 ./doctor.sh rekt-full                 # parse every program, then load the graph into Neo4j
 ./doctor.sh rekt-full --parallel 4    # parse 4 programs at once (large estates)
 ```
 
-`rekt-full` calls no model and needs no sign-in. It parses COBOL with the REKT parser in the `cobol-rekt` container, extracts JCL facts, records each program's parse fidelity, lists copybooks that are referenced but missing (`output/rekt/missing-copybooks.txt`), and loads everything into Neo4j. Each program prints one progress line with stage times and an estimate of the time left.
+`rekt-full` calls no model and needs no sign-in. It parses COBOL with Starforge, the .NET parser in `Parser/` (no Docker for the parse), extracts JCL facts, records each program's parse fidelity, lists copybooks that are referenced but missing (`output/rekt/missing-copybooks.txt`), and loads everything into Neo4j. Each program prints one progress line with stage times and an estimate of the time left.
 
 No settings are needed to understand an estate. Each estate's CICS definitions (`*.csd`, or YAML with `resourceDefinitions:`), Db2 table declarations and IDCAMS VSAM definitions are found automatically, and the documented IBM services (Language Environment, IMS, Db2) and screen-key/BMS meanings are built in. The parse prints one `Found:` line per estate showing what it used. The `REKT_*` settings only override this; see [Configuration](docs/configuration.md) and [Explicit platform replacement contracts](docs/platform-replacement-contracts.md).
 
 | Option | Effect |
 |---|---|
-| `--parallel N` (or `REKT_PARSE_JOBS=N`) | Parse 1–16 programs at once. 2–4 is a good choice; allow about 1 GB of Docker memory per job. Results are identical to a sequential scan |
+| `--parallel N` (or `REKT_PARSE_JOBS=N`) | Parse 1–16 programs at once. 2–4 is a good choice. Results are identical to a sequential scan |
 | `./doctor.sh rekt-parse` / `rekt-ingest` | Run only the parse half or only the Neo4j load |
 | `./doctor.sh rekt-status` | Container, graph and export status |
-| `PARSER_ENGINE=starforge` / `both` | Parse with Starforge, the local .NET parser (no Docker for the parse), or run both parsers and compare them. Default `rekt`. See [Parser engine](docs/doctor-commands.md#parser-engine-parser_engine) |
 | `REKT_VERBOSE=true` | Also stream the parser's own output (normally kept in `output/rekt/**/*.parse.log`) |
 | `./doctor.sh teach-parser` | Teach Starforge your site's own COBOL words with your own AI endpoint; asks once per estate before sending, then saves only rules that pass their check (`--review` to decide each step). See [Teach the parser](docs/teach-the-parser.md) |
 | `REKT_NO_BMS_MAPS=true` | Do not generate symbolic map copybooks from BMS mapsets |
@@ -229,7 +228,7 @@ flowchart TD
 |---|---|---|
 | `./doctor.sh` | Health check: verifies prerequisites and configuration | No |
 | `./doctor.sh setup` | Interactive setup wizard: AI provider, credentials, models and local services | No (only lists models) |
-| `./doctor.sh rekt-full` | Parses COBOL with REKT, extracts JCL facts and loads both into Neo4j. Run before converting | No |
+| `./doctor.sh rekt-full` | Parses COBOL with Starforge, extracts JCL facts and loads both into Neo4j. Run before converting | No |
 | `./doctor.sh portal` | Launches the web portal only (http://localhost:5028) | Only for chat |
 | `./doctor.sh estate [C01]` | Slices and migration waves from the source alone; with a cluster ID, its `convert-only` command | No |
 | `./doctor.sh jcl` | Jobs from the JCL alone: what each job still needs | No |
@@ -254,7 +253,7 @@ flowchart LR
         HELPERS["Scan helpers (same .NET CLI)<br/>rekt-preprocess · rekt-evidence<br/>rekt-diagnostics · doctor-report<br/>ai-loop-check · rekt-activity"]
         GUARD["Helper guard<br/>tools/lib/lma-cli.sh"]
         WEB["Portal · McpChatWeb<br/>localhost:5028<br/>+ MCP server child process"]
-        PRE["Preprocess<br/>(bash, .NET)"]
+        PRE["Preprocess + Starforge parse<br/>(bash, .NET)"]
         FILES[("source/ · output/<br/>Data/migration.db")]
         LOGS[("Logs/doctor-helpers.log<br/>scan helper-crashes.log")]
         DOCTOR --> PRE
@@ -268,7 +267,6 @@ flowchart LR
 
     subgraph DOCKER["Docker"]
         direction TB
-        REKT["cobol-rekt<br/>REKT parser (Java)"]
         NEO[("cobol-migration-neo4j<br/>REKT + dependency graph · :7687")]
     end
 
@@ -278,7 +276,6 @@ flowchart LR
         GHCP["GitHub Copilot SDK"]
     end
 
-    PRE -->|docker exec| REKT
     CLI <--> FILES
     CLI -->|parse graph, REKT facts, dependencies| NEO
     WEB <--> FILES
@@ -349,18 +346,17 @@ See [Architecture](docs/architecture.md) for agent inputs and outputs, storage a
 
 ### Docker containers
 
-`docker-compose.yml` defines three services. `doctor.sh` starts the ones a command needs; you rarely run `docker compose` yourself.
+`docker-compose.yml` defines two services. `doctor.sh` starts the ones a command needs; you rarely run `docker compose` yourself.
 
 | Service (default container name) | Image | Job | Started by | Ports | Data |
 |---|---|---|---|---|---|
 | `neo4j` (`cobol-migration-neo4j`) | `neo4j:5.15.0` with APOC and Graph Data Science | The single graph database. Holds the REKT graph (parse trees, control flow, data layout, JCL facts) written by `graph-ingest`, and the dependency graph (CALL, COPY, file and SQL edges) written during a conversion. The portal's graph tabs, the AST Explorer and the conversion's REKT context read from it. | `setup` (pull), `rekt-full`, `run`, `convert-only`, `reverse-eng` | `127.0.0.1:7474` (browser), `127.0.0.1:7687` (Bolt) | Volumes `graph_data`, `graph_logs`, `graph_import` |
-| `cobol-rekt` (`cobol-rekt`) | `rekt-oss-mma`, built locally from `tools/cobol-rekt/` | The COBOL parser: a patched build of [cobol-rekt](https://github.com/avishek-sen-gupta/cobol-rekt) (Java 21). It idles and `doctor.sh` runs the parser in it with `docker exec`, one JVM per program, producing AST, control-flow and data JSON. It makes no model calls and has no network port. | `rekt-full` / `rekt-parse`, only when COBOL is present | None | Reads `source/` (read-only); writes `output/rekt/` |
 | `portal` (`cobol-migration-portal`) | Built from the root `Dockerfile` (.NET 10 CLI + `McpChatWeb`) | Optional containerized portal. By default the portal runs on the host instead (`./doctor.sh portal`); use this service only to run it in Docker. | `docker compose up -d portal` | `5028` | Mounts `Data/`, `Logs/` and `Config/` |
 
 - **The model is never in a container.** Prompts go from the host CLI (or the portal) to the configured provider.
-- **Passwords and names** come from `Config/ai-config.local.env`: `NEO4J_PASSWORD` is required, and container names and host ports can be overridden (`NEO4J_CONTAINER`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `REKT_CONTAINER`, `MCP_WEB_PORT`) to run two checkouts side by side.
-- **Rebuilds:** `doctor.sh` tags the parser image with a digest of its Dockerfile and patches, so changing either rebuilds it automatically.
-- **Status:** `./doctor.sh rekt-status` shows container, graph and export status; `docker compose ps` lists them.
+- **Passwords and names** come from `Config/ai-config.local.env`: `NEO4J_PASSWORD` is required, and container names and host ports can be overridden (`NEO4J_CONTAINER`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `PORTAL_CONTAINER`, `MCP_WEB_PORT`) to run two checkouts side by side.
+- **No parser container.** COBOL is parsed by Starforge (`Parser/`), a .NET project that runs on the host; there is no Java and no parser image.
+- **Status:** `./doctor.sh rekt-status` shows Neo4j, graph and parse output status; `docker compose ps` lists them.
 - **Dev container:** `.devcontainer/` is a separate VS Code development environment (.NET 10, Node, Azure CLI, GitHub CLI, Docker-in-Docker) that runs the services above inside it. See [.devcontainer/README.md](.devcontainer/README.md).
 
 How `rekt-full` and a conversion work inside, storage and the agents: see [Architecture](docs/architecture.md).
@@ -408,7 +404,7 @@ Values load in the order `appsettings.json` → `ai-config.local.env` → enviro
 | Portal won't start, or opens on another port | The portal uses port 5028 unless `MCP_WEB_PORT` is set in `Config/ai-config.local.env`; remove that line so every checkout uses 5028. `./doctor.sh portal` stops whatever listens on that port before it starts |
 | A scan or command reports *Internal helper crashed* | A .NET helper threw an unhandled exception. The stack trace is in `Logs/doctor-helpers.log` and, for scans, in `helper-crashes.log` beside `scan.json`. Run `./doctor.sh` to check prerequisites, then rerun |
 | Build fails with `MSB3923 Failed to download file … github-copilot-…tgz`, or setup says *Could not fetch user-specific models* | The network blocks the GitHub release the Copilot SDK downloads its CLI from. `doctor.sh` falls back to your installed Copilot CLI automatically; for plain `dotnet` commands, see [Building behind a download block](docs/building-behind-an-npm-registry-block.md) |
-| `rekt-full` stops with *Source identity collisions prevent safe REKT staging* | REKT reads copybooks by name from one folder, so it stops only when two copybooks share a name, differ, and a `COPY` or `INCLUDE` uses that name. The message lists the copies and the files that use them. Rename one copy, or move the estate you are not parsing out of `source/`. Copies with the same text, or that nothing uses, are staged and reported as a note |
+| `rekt-full` stops with *Source identity collisions prevent safe staging* | The parse reads copybooks by name from one folder, so it stops only when two copybooks share a name, differ, and a `COPY` or `INCLUDE` uses that name. The message lists the copies and the files that use them. Rename one copy, or move the estate you are not parsing out of `source/`. Copies with the same text, or that nothing uses, are staged and reported as a note |
 
 ---
 

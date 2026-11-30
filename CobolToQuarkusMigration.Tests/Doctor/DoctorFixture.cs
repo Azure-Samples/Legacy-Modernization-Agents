@@ -44,6 +44,8 @@ public sealed class DoctorFixture : IDisposable
     public static string RepoRoot { get; } = FindRepoRoot();
     public static string Bash { get; } = ResolveBash();
     public static string RealDotnet { get; } = ResolveDotnet();
+    public static string StarforgeAssembly { get; } = Path.Join(AppContext.BaseDirectory, "starforge.dll");
+
     public static string CliAssembly { get; } =
         Environment.GetEnvironmentVariable("JCL_TEST_DLL") is { Length: > 0 } dll
             ? dll
@@ -78,6 +80,9 @@ public sealed class DoctorFixture : IDisposable
 
         File.Exists(CliAssembly).Should().BeTrue("the doctor tests forward parser checks to the built CLI at {0}", CliAssembly);
         Env["LMA_TEST_DLL"] = CliAssembly;
+        // rekt-parse runs the real Starforge parser built beside the tests; the fake dotnet forwards to it.
+        Env["STARFORGE_CLI_ASSEMBLY"] = StarforgeAssembly;
+        Env["STARFORGE_TEST_DLL"] = StarforgeAssembly;
         Env["LMA_REAL_DOTNET"] = Posix(RealDotnet);
         WriteExecutable("docker", $"#!/bin/bash\nkind=docker\n{BoundaryScript}");
         WriteExecutable("dotnet", $"#!/bin/bash\nkind=dotnet\n{BoundaryScript}");
@@ -104,13 +109,6 @@ public sealed class DoctorFixture : IDisposable
         var target = Path.Join(Root, relative);
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         File.Copy(Path.Join(RepoRoot, relative), target);
-    }
-
-    // docker exec calls are handed to this script (arguments after "exec") instead of the canned answers.
-    public void UseParserContainer(string script)
-    {
-        WriteExecutable("parser-container", script);
-        Env["LMA_TEST_PARSER"] = Posix(Path.Join(Bin, "parser-container"));
     }
 
     public void WriteExecutable(string name, string script)
@@ -311,17 +309,8 @@ public sealed class DoctorFixture : IDisposable
             if [[ "${1:-}" == version ]]; then
                 echo "1.45"
             elif [[ "${1:-}" == exec ]]; then
-                [[ -n "${LMA_TEST_PARSER:-}" ]] && exec "$LMA_TEST_PARSER" "${args[@]:1}"
                 if [[ -n "${JCL_TEST_AUTH_FAIL:-}" ]] && has "RETURN 1"; then exit 3; fi
-                if has run && has java; then
-                    report="$root/output/rekt/$(after run).report"
-                    for folder in flow_ast cfg; do
-                        mkdir -p "$report/$folder"
-                        printf '{}' > "$report/$folder/$folder.json"
-                    done
-                else
-                    echo "5"
-                fi
+                echo "5"
             fi
         elif [[ "$kind" == dotnet ]]; then
             if has run && has --source; then

@@ -81,7 +81,7 @@ public sealed class DoctorJclCliIngestTests : IDisposable
         Consume().Should().Be(0);
         FilesUnder(Path.Join(Root, "output/rekt"), "*.job.json").Should().BeEmpty();
         _nodes.Should().Contain(n => n.Label == "CobolFile");
-        _doctor.Calls("docker").Should().Contain(args => args.Contains("run") && args.Contains("java"));
+        _doctor.Calls("dotnet").Should().Contain(args => args.Count > 1 && args[0] == DoctorFixture.StarforgeAssembly && args[1] == "emit");
     }
 
     [Fact]

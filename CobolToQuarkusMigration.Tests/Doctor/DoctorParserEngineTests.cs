@@ -4,7 +4,7 @@ using Xunit;
 
 namespace CobolToQuarkusMigration.Tests.Doctor;
 
-// Drives doctor.sh rekt-parse with each PARSER_ENGINE; Starforge and the evidence writer are the real CLIs.
+// Drives doctor.sh rekt-parse; Starforge and the evidence writer are the real CLIs.
 public sealed class DoctorParserEngineTests : IDisposable
 {
     private const string Program = """
@@ -45,10 +45,8 @@ public sealed class DoctorParserEngineTests : IDisposable
     [Fact]
     public void Starforge_ParsesWithoutDocker_IntoTheRektOutputLayout()
     {
-        var starforge = Path.Join(AppContext.BaseDirectory, "starforge.dll");
+        var starforge = DoctorFixture.StarforgeAssembly;
         _doctor.Env["PARSER_ENGINE"] = "starforge";
-        _doctor.Env["STARFORGE_CLI_ASSEMBLY"] = starforge;
-        _doctor.Env["STARFORGE_TEST_DLL"] = starforge;
 
         var result = _doctor.Run("rekt-parse");
 
@@ -83,21 +81,28 @@ public sealed class DoctorParserEngineTests : IDisposable
         var result = _doctor.Run("rekt-parse");
 
         result.ExitCode.Should().Be(1);
-        result.StdErr.Should().Contain("PARSER_ENGINE must be rekt, starforge or both (got 'java').");
+        result.StdErr.Should().Contain("PARSER_ENGINE must be starforge (got 'java').");
         _doctor.Calls("docker").Should().BeEmpty();
         Directory.Exists(RektOutput).Should().BeFalse();
     }
 
-    [Fact]
-    public void UnsetEngine_ParsesWithTheRektContainer()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("rekt")]
+    [InlineData("both")]
+    public void UnsetOrRemovedEngine_ParsesWithStarforge(string? engine)
     {
-        _doctor.UseParserContainer("#!/bin/bash\nexit 0\n");
+        var starforge = DoctorFixture.StarforgeAssembly;
+        if (engine is not null) _doctor.Env["PARSER_ENGINE"] = engine;
 
         var result = _doctor.Run("rekt-parse");
 
-        result.StdOut.Should().Contain("Parser engine: rekt (PARSER_ENGINE)");
-        _doctor.Calls("docker").Should().Contain(call => call.Count > 0 && call[0] == "exec" && call.Contains("java"));
-        _doctor.Calls("dotnet").Should().NotContain(call => call.Contains("emit"));
+        result.ShouldSucceed();
+        if (engine is null) result.StdOut.Should().NotContain("Java REKT parser was removed");
+        else result.StdOut.Should().Contain("the Java REKT parser was removed; parsing with Starforge");
+        _doctor.Calls("docker").Should().NotContain(call => call.Count > 0 && call[0] == "exec");
+        _doctor.Calls("dotnet").Count(call => call[0] == starforge && call[1] == "emit").Should().Be(1);
+        File.ReadAllText(Path.Join(RektOutput, ".work/parser-engine")).Should().Be("starforge\n");
     }
 
     private void Write(string relative, string text)

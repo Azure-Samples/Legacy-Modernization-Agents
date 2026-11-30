@@ -1,6 +1,6 @@
 # Explicit platform replacement contracts
 
-**Last updated**: 2026-10-27
+**Last updated**: 2026-11-30
 
 An application can replace a platform service without redistributing its SDK
 copybooks. That choice must be explicit, preserve the application's uses, and
@@ -8,7 +8,7 @@ remain distinct from recovering the original platform implementation.
 
 ## Terminal input events
 
-`tools/cobol-rekt/contracts/cics-terminal-events-v1.json` declares a bounded
+`contracts/cics-terminal-events-v1.json` declares a bounded
 DFHAID modernization recipe: EIBAID comparisons against DFHENTER, DFHCLEAR,
 DFHPA1–3 and DFHPF1–24 become comparisons against named target input events.
 It supplies no IBM byte values, binary layout or banking-action mapping.
@@ -18,12 +18,11 @@ that a particular application's behavior or target adapter has been verified.
 Doctor uses `contracts/cics-terminal-and-bms-v1.json` (DFHAID screen keys and
 DFHBMSCA attributes) by default, so every estate gets the same IBM platform
 knowledge without a setting. `REKT_PLATFORM_CONTRACTS` only overrides it: point it
-at another contract (an absolute path visible at the same location on the host and
-inside the parser container; REKT needs native patch 0027), or set it to `none` to
+at another contract (an absolute path on the host), or set it to `none` to
 switch platform contracts off:
 
 ```bash
-export REKT_PLATFORM_CONTRACTS="$PWD/tools/cobol-rekt/contracts/cics-terminal-events-v1.json"
+export REKT_PLATFORM_CONTRACTS="$PWD/contracts/cics-terminal-events-v1.json"
 ./doctor.sh rekt-full
 ```
 
@@ -53,7 +52,7 @@ dependency evidence is not runtime or behavioral-equivalence verification.
 
 ## BMS output attributes
 
-With native patch 0029, `tools/cobol-rekt/contracts/cics-terminal-and-bms-v1.json`
+With native patch 0029, `contracts/cics-terminal-and-bms-v1.json`
 adds an independently checked DFHBMSCA recipe. Select that profile explicitly
 instead of the event-only profile to enable both recipes. Supplied genuine
 copybooks still take precedence over projections; historical generated files

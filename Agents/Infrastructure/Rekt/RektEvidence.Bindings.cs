@@ -67,7 +67,7 @@ public static partial class RektEvidence
             Norm(!string.IsNullOrEmpty(parserSourceRoot) ? parserSourceRoot : staged ? "/source" : sourceRoot), dependencyProfile);
         var source = scope.Source;
         var sourceName = Path.GetFileName(source);
-        var parsedSource = staged ? Path.Join(stagingRoot, ".parser-input", relativePath, sourceName) : source;
+        var parsedSource = staged ? Path.Join(stagingRoot, relativePath) : source;
         var searchView = staged ? Path.Join(stagingRoot, ".dependency-input", relativePath) : null;
         JsonNode? searchRecord;
         JsonNode? ambiguous;
@@ -77,8 +77,7 @@ public static partial class RektEvidence
             var expectedSource = searchView is not null && Directory.Exists(searchView) ? Path.Join(searchView, sourceName) : parsedSource;
             if (nativeSource != PyCompat.Resolve(expectedSource)
                 || DigestMismatch(Subscript(document, "sourceSha256"), parsedSource)
-                || PyCompat.Digest(nativeSource) != PyCompat.Digest(parsedSource)
-                || (staged && PyCompat.Digest(nativeSource) != PyCompat.Digest(Path.Join(stagingRoot, relativePath))))
+                || PyCompat.Digest(nativeSource) != PyCompat.Digest(parsedSource))
                 throw PyError.Value("native parser source identity/hash mismatch");
             searchRecord = searchView is not null && Directory.Exists(searchView) ? ReadJson(Path.Join(searchView, ".rekt-search.json")) : new JsonObject();
             ambiguous = GetOr(searchRecord, "ambiguousPrograms", new JsonObject());

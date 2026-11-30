@@ -1,6 +1,6 @@
 # doctor.sh command reference
 
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-30
 
 **Always use `./doctor.sh run` to run migrations, not `dotnet run` directly.**
 
@@ -24,7 +24,7 @@ flowchart LR
 | Step | Calls a model? | Needs Docker? | Writes to |
 |---|---|---|---|
 | `setup` | No (only lists models) | Pulls the Neo4j image | `Config/ai-config.local.env` |
-| `rekt-full` | No | Neo4j; REKT parser only when COBOL is present | `source/.preprocessed/` (COBOL), `output/rekt/`, Neo4j |
+| `rekt-full` | No | Neo4j (for the graph load) | `source/.preprocessed/` (COBOL), `output/rekt/`, Neo4j |
 | `portal` | Only for chat | No for Estate Mission Control; Neo4j for the graph tabs | Nothing (reads) |
 | `estate` / Estate Mission Control | No | No (built from `source/` alone) | `output/estate/` |
 | `convert-only` / `run` | Yes | Migration Neo4j (started for you) for the dependency graph | `output/<language>/<run>/`, `Data/migration.db`, migration Neo4j |
@@ -101,7 +101,7 @@ cat output/rekt/missing-copybooks.txt # add these to source/ and run rekt-full a
 ```
 
 > [!TIP]
-> **Parallel parsing for large estates.** By default, programs are parsed one at a time (about 2 minutes each on a laptop, because called programs are parsed with their callers). Add `--parallel N` to parse up to N programs at once in the REKT container:
+> **Parallel parsing for large estates.** By default, programs are parsed one at a time Add `--parallel N` to parse up to N programs at once:
 >
 > ```bash
 > ./doctor.sh rekt-full --parallel 4            # parse 4 programs at once, then ingest
@@ -112,7 +112,7 @@ cat output/rekt/missing-copybooks.txt # add these to source/ and run rekt-full a
 > | Setting | Meaning |
 > |---|---|
 > | `--parallel N` / `REKT_PARSE_JOBS=N` | 1–16 programs at once. Defaults to `1` (sequential). The flag overrides the variable. |
-> | Recommended N | 2–4. Each job runs its own parser JVM next to Neo4j, so allow about 1 GB of Docker memory per job. Too many jobs causes swapping and slows the scan. |
+> | Recommended N | 2–4, up to the number of CPU cores. Each job is its own Starforge process. |
 > | Incremental | Unchanged programs with valid evidence are skipped as `(cached)` before any job starts. A rerun after a small change takes minutes. |
 >
 > The results are identical to a sequential scan. Each program has its own work folders. The scan cache and the Mission Control activity journal are merged in program order (the journal uses a file lock). Each program's console output is printed as one block when it finishes. If any program stops with an internal error, the scan waits for the running jobs and then fails; nothing is ingested.
@@ -124,31 +124,20 @@ cat output/rekt/missing-copybooks.txt # add these to source/ and run rekt-full a
 >
 > In Estate Mission Control, a JCL job in a folder without programs (such as `source/jcl/`) is shown in the estate of the programs it runs.
 
-### Parser engine: PARSER_ENGINE
+### Parser: Starforge
 
-`PARSER_ENGINE` selects the parser that `rekt-parse` and `rekt-full` run. Set it in the shell or in `Config/ai-config.local.env`; the shell value wins.
+`rekt-parse` and `rekt-full` parse with Starforge, the .NET parser in `Parser/`. It runs on the host: no Docker and no Java for the parse; `rekt-full` still needs Docker for the Neo4j load. Output goes to `output/rekt/` with the same layout and file names as before, so later stages run unchanged. The Java REKT parser and its `cobol-rekt` container were removed; `PARSER_ENGINE=rekt` or `both` from an older configuration prints a notice and parses with Starforge, and any other value except `starforge` stops the command with exit code 1. Evidence an older REKT parse wrote is still read.
 
-| Value | Parse step | Output |
-|---|---|---|
-| `rekt` (default) | REKT parser in the `cobol-rekt` container (Docker, Java) | `output/rekt/` |
-| `starforge` | Starforge, the .NET parser in `Parser/`, runs locally. No Docker and no Java for the parse; `rekt-full` still needs Docker for the Neo4j load. | `output/rekt/`, same layout and file names, so later stages run unchanged |
-| `both` | REKT as above, then Starforge for the same programs | REKT output in `output/rekt/`; Starforge output in `output/starforge/`; the comparison in `output/starforge-diff/model-diff.md` |
-
-Any other value stops the command with exit code 1. With `starforge`, each `*-deps.json` names `"dependencyProducer": "starforge"` and holds Starforge's own syntax nodes. Each node gives the file, line and column range it was parsed from and the SHA-256 of that text. The dependency evidence gate checks these against the source, using the same rules it applies to REKT output: source hashes, COPY and CALL resolution, presence and absence evidence, file bindings and runtime contracts. Strict and `draft` conversion therefore work with `starforge` for every program whose dependencies Starforge can prove:
+Each `*-deps.json` names `"dependencyProducer": "starforge"` and holds Starforge's own syntax nodes. Each node gives the file, line and column range it was parsed from and the SHA-256 of that text. The dependency evidence gate checks these against the source: source hashes, COPY and CALL resolution, presence and absence evidence, file bindings and runtime contracts. Strict and `draft` conversion work for every program whose dependencies Starforge can prove:
 
 - COPY (including `COPY ... REPLACING`), static CALL and CALL targets documented in the target-port profile, also when the CALL names a data item that holds a single unchanged literal
 - batch file I/O (OPEN, READ, WRITE, REWRITE, DELETE, START, CLOSE) bound to its SELECT and FD
-- `EXEC SQL` statements, host variables and cursors, with tables bound to `REKT_SQL_DECLARATIONS`
-- `EXEC CICS` file, queue, time, container, LINK, XCTL, RETURN, RUN TRANSID and BMS map commands, with files, programs and transactions bound to `REKT_CICS_RESOURCE_DEFINITIONS` and map layouts to the BMS mapsets
+- `EXEC SQL` statements, host variables and cursors, with tables bound to the estate's Db2 declarations (`REKT_SQL_DECLARATIONS` overrides)
+- `EXEC CICS` file, queue, time, container, LINK, XCTL, RETURN, RUN TRANSID and BMS map commands, with files, programs and transactions bound to the estate's CICS definitions (`REKT_CICS_RESOURCE_DEFINITIONS` overrides) and map layouts to the BMS mapsets
 - program names that reach an XCTL or LINK through data items or the COMMAREA, proved from the assignments that can reach the command or from the estate's COMMAREA closure, which `rekt-parse` computes in a second pass
 - CA IDMS programs: `COPY IDMS`, the IDMS sections, DML statements, and `TRANSFER CONTROL` targets exported as `IDMS_TRANSFER`; see [CA IDMS programs](idms-dialect.md)
 
-Starforge reads the same inputs as REKT: `REKT_DEPENDENCY_PROFILE`, `REKT_CICS_RESOURCE_DEFINITIONS`, `REKT_SQL_DECLARATIONS` and `REKT_PLATFORM_CONTRACTS`. A construct it cannot prove gets a `starforge-unsupported:*`, `dynamic-call-unsupported:*` or `cics-commarea-closure-pending:*` diagnostic, and the program stays blocked; Starforge never guesses a target. In the sample estates all 73 programs are eligible with `starforge`, as with `rekt`. The comparison in `both` is informational; a failed comparison does not fail the parse.
-
-```bash
-PARSER_ENGINE=starforge ./doctor.sh rekt-parse   # parse without Docker
-PARSER_ENGINE=both ./doctor.sh rekt-full         # REKT parse + Starforge comparison, then ingest
-```
+A construct Starforge cannot prove gets a `starforge-unsupported:*`, `dynamic-call-unsupported:*` or `cics-commarea-closure-pending:*` diagnostic, and the program stays blocked; Starforge never guesses a target. Site-specific words it cannot read can be taught with `./doctor.sh teach-parser` ([Teach the parser](teach-the-parser.md)).
 
 Read the summary at the end before converting:
 

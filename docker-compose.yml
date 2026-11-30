@@ -36,7 +36,7 @@ services:
     depends_on:
       - neo4j
 
-  # One graph for everything: the migration dependency graph the CLI writes and the REKT
+  # One graph for everything: the migration dependency graph the CLI writes and the parser's
   # AST/CFG/data graph that graph-ingest writes share a schema (nodes keyed by run-scoped uid).
   # Names and host ports can be overridden (see Config/ai-config.env.example) to run two
   # checkouts side by side.
@@ -75,40 +75,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-
-  # Cobol-REKT Java CLI — parses COBOL into AST/CFG/Data JSON exports.
-  # Stays alive as a sidecar; doctor.sh runs the parser in it via docker exec.
-  # Image: rekt-oss-mma — our patched, MIT-licensed re-distribution of
-  # smojol's COBOL toolkit (https://github.com/avishek-sen-gupta/cobol-rekt).
-  # See tools/cobol-rekt/LICENSE and tools/cobol-rekt/NOTICE for attribution.
-  cobol-rekt:
-    # doctor.sh sets REKT_IMAGE to a digest of the Dockerfile and patches, forcing a rebuild when they change.
-    image: ${REKT_IMAGE:-rekt-oss-mma:latest}
-    user: "${REKT_UID:-1000}:${REKT_GID:-1000}"
-    build:
-      context: ./tools/cobol-rekt
-      dockerfile: Dockerfile
-    container_name: ${REKT_CONTAINER:-cobol-rekt}
-    restart: unless-stopped
-    volumes:
-      - type: bind
-        source: ./source
-        target: /source
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./output/rekt
-        target: /output
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./tools/cobol-rekt/contracts
-        target: ${REKT_CONTRACTS_DIR:-/contracts}
-        read_only: true
-        bind:
-          create_host_path: false
-    entrypoint: ["tail", "-f", "/dev/null"]
 
 volumes:
   graph_data:

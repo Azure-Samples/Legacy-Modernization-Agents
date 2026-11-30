@@ -1,6 +1,6 @@
 # Architecture
 
-**Last updated**: 2026-11-18
+**Last updated**: 2026-11-30
 
 > For the overview of what runs where and the Docker containers, see [How it fits together](../README.md#how-it-fits-together) in the README. This page goes deeper into the scan, the conversion loop, storage, agents and concurrency.
 
@@ -10,7 +10,7 @@
 flowchart TB
     SRC["📁 source/<br/>COBOL · copybooks · BMS · JCL"] --> ID["rekt-source-identity<br/>name collisions, shadowed copybooks"]
     ID --> STAGE["rekt-evidence stage<br/>+ rekt-preprocess<br/>BMS symbolic maps, platform copybook contracts"]
-    STAGE --> PARSE["cobol-rekt container<br/>REKT parser (Java), one AST per program"]
+    STAGE --> PARSE["Starforge (.NET, in-process)<br/>one AST, CFG and data model per program"]
     PARSE --> EVID["rekt-evidence validate · quarantine · write<br/>rekt-diagnostics · doctor-report<br/>missing copybooks, call and COMMAREA closure"]
     EVID --> INGEST["graph-ingest<br/>ASTs + JCL facts → Neo4j"]
     INGEST --> DONE["output/rekt/&lt;scan&gt;/scan.json<br/>Full · Partial · Failed per program"]
@@ -24,7 +24,7 @@ Every helper runs through `lma_cli_run` in `tools/lib/lma-cli.sh`. A helper that
 
 ```mermaid
 flowchart TB
-    S["Selected programs<br/>(--program, --job, or a staged slice)"] --> FACTS["Program facts from the REKT parse,<br/>copybooks and call contracts<br/>(deterministic, no model)"]
+    S["Selected programs<br/>(--program, --job, or a staged slice)"] --> FACTS["Program facts from the parse,<br/>copybooks and call contracts<br/>(deterministic, no model)"]
     FACTS --> ANALYZE["CobolAnalyzerAgent<br/>structure and logic"]
     ANALYZE --> DEPS["DependencyMapper<br/>CALL / COPY / file / SQL edges → migration Neo4j"]
     DEPS --> CONV["Java or C# converter agent<br/>(chunked for large programs)"]

@@ -1,6 +1,6 @@
 # Getting started
 
-**Last updated**: 2026-11-19
+**Last updated**: 2026-11-30
 
 Reference for the [Quick Start](../README.md#quick-start) in the README: prerequisites, Windows, AI providers and sign-in, manual setup, the folder layout and what a run generates.
 
@@ -96,9 +96,9 @@ This project uses **Microsoft Agent Framework** (`Microsoft.Agents.AI.*`), **not
 ## Setup details
 
 Setup first prepares the Docker bind folders: it creates missing runtime folders
-(`Logs`, `output`, `output/rekt`) and asks before repairing a folder you do not own
+(`Logs`) and asks before repairing a folder you do not own
 (`sudo` only when ownership must change; files inside are not touched). Tracked
-folders (`Data`, `Config`, `source`, `tools/cobol-rekt/contracts`) must already exist.
+folders (`Data`, `Config`) must already exist.
 
 <details>
 <summary>Manual setup without the setup wizard</summary>

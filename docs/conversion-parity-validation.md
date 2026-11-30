@@ -1,4 +1,4 @@
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-30
 
 # Conversion Parity Validation
 
@@ -90,7 +90,7 @@ The source-relative sidecar is
 
 | Field | Required evidence |
 |---|---|
-| `schemaVersion`, `producer` | Sidecar schema `1`, producer `cobol-rekt/dependency`; not an inferred parser version |
+| `schemaVersion`, `producer` | Sidecar schema `1`, producer `starforge/dependency` (`cobol-rekt/dependency` in scans from the removed Java parser); not an inferred parser version |
 | `relativePath`, `originalSourcePath`, `originalSourceSha256` | Exact selected-source-relative identity, absolute original path, SHA256 of original file bytes |
 | `exportPath`, `exportSha256`, `exportExitCode` | Absolute active REKT dependency export, its raw-byte SHA256 and successful export exit |
 | `coverage` | Explicit parser-backed `complete` for each of `COPY`, `CALL`, `EXEC_SQL`, `EXEC_CICS`, `FILE_IO`; missing, `partial` and `unavailable` block |

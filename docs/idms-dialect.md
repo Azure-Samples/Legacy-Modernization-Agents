@@ -22,7 +22,7 @@ A program is treated as an IDMS program when it contains a `COPY IDMS` statement
 
 - **Flow (`flow_ast`)**: `BIND RUN-UNIT` and `FINISH` appear as transaction start and end, other DML as dialect nodes. `TRANSFER CONTROL` has a `TRANSFER` child with its target. An ON clause is a branch. `DC RETURN`, and a `TRANSFER … NORETURN|XCTL` without an ON clause, end the path, so code after them is not reached by fall-through.
 - **Dependencies (`*-deps.json`)**: `TRANSFER CONTROL TO program` is a program dependency of kind `IDMS_TRANSFER` (for `RETURN`/`LINK` and `NORETURN`/`XCTL`). A target held in a data item is resolved when one constant value reaches it. Every `TRANSFER` and `DC RETURN` is also listed in `dependencyControlTransfers` with kind `IDMS_DC`, the mode (`link-and-return`, `transfer-no-return`, `return-to-idms-dc`) and, for `DC RETURN NEXT TASK CODE`, the next task code.
-- **Native export** (`PARSER_ENGINE=starforge`): a literal `TRANSFER` target that exists in the estate is linked as `IDMS_TRANSFER`. A target held in a data item is reported as `dynamic-transfer-unsupported:<name>` instead of being guessed, as for a dynamic `CALL`.
+- **Native export**: a literal `TRANSFER` target that exists in the estate is linked as `IDMS_TRANSFER`. A target held in a data item is reported as `dynamic-transfer-unsupported:<name>` instead of being guessed, as for a dynamic `CALL`.
 
 ## What you must provide
 

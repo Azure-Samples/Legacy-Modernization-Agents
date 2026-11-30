@@ -8,7 +8,7 @@ endpoint. It runs automatically once you have agreed for an estate, and saves a 
 when the rule passes its check. `--review` lets you decide every step yourself. Rules stay
 on your machine; sharing anything with the Starforge team is your choice.
 
-Teaching only works with Starforge (`PARSER_ENGINE=starforge`).
+Starforge is the only parser, so teaching applies to every parse.
 
 ## Commands
 

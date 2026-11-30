@@ -6,7 +6,7 @@ using Xunit;
 
 namespace CobolToQuarkusMigration.Tests.Doctor;
 
-// Drives doctor.sh rekt-parse with a mocked parser container; the genuine CLI judges the parser artifacts.
+// Drives doctor.sh rekt-parse with the real Starforge parser and evidence writer.
 public sealed class DoctorRektDependencyExportTests : IDisposable
 {
     private static readonly string[] Kinds = ["COPY", "CALL", "EXEC_CICS", "EXEC_SQL", "FILE_IO"];
@@ -17,7 +17,9 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
 
     public DoctorRektDependencyExportTests()
     {
-        _program = Write(Relative, "       COPY REAL.\n           CALL 'SUBPROG'.\n");
+        _program = Write(Relative, "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n"
+            + "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       COPY REAL.\n"
+            + "       PROCEDURE DIVISION.\n           CALL 'SUBPROG'.\n           GOBACK.\n");
         Write("estate/copy/REAL.cpy", "       01 REAL-FIELD PIC X.\n");
         var staleExport = Path.Join(Root, "output", Relative + "-deps.json");
         Directory.CreateDirectory(Path.GetDirectoryName(staleExport)!);
@@ -61,11 +63,12 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     public void EstateProfile_ReplacesConfiguredProfileOnlyForThatEstate()
     {
         var function = Between("rekt_dependency_profile_for() {", "\nrekt_source_programs() {");
-        var profile = Path.Join(Root, "tools/cobol-rekt/contracts/estates/carddemo.json");
+        var profile = Path.Join(Root, "contracts/estates/carddemo.json");
         Directory.CreateDirectory(Path.GetDirectoryName(profile)!);
         File.WriteAllText(profile, "{}");
         var env = DoctorFixture.ScrubbedEnvironment();
         env["REPO_ROOT"] = DoctorFixture.Posix(Root);
+        env["REKT_CONTRACTS_DIR"] = DoctorFixture.Posix(Path.Join(Root, "contracts"));
         env["REKT_DEPENDENCY_PROFILE"] = "/configured.json";
 
         var output = Bash(env, function + "\nfor estate in carddemo bank-of-z .all; do rekt_dependency_profile_for \"$estate\"; done");
@@ -181,7 +184,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     [Fact]
     public void EstateProfiles_CarryEveryBuiltInIbmService_BecauseTheyReplaceTheBuiltInProfile()
     {
-        var contracts = Path.Join(DoctorFixture.RepoRoot, "tools", "cobol-rekt", "contracts");
+        var contracts = Path.Join(DoctorFixture.RepoRoot, "contracts");
         var builtIn = JsonNode.Parse(File.ReadAllText(Path.Join(contracts, "ibm-platform-services-v1.json")))!["runtimeContracts"]!.AsObject();
         builtIn.Select(entry => entry.Value!["kind"]!.GetValue<string>()).Should().AllBe("documented-platform-service");
         var estates = Directory.GetFiles(Path.Join(contracts, "estates"), "*.json");
@@ -208,14 +211,15 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
             File.WriteAllText(Path.Join(Root, path), text);
         }
 
-        var contracts = Path.Join(Root, "tools/cobol-rekt/contracts");
-        Write("tools/cobol-rekt/contracts/estates/bank-of-z.json", "{}");
+        var contracts = Path.Join(Root, "contracts");
+        Write("contracts/estates/bank-of-z.json", "{}");
         Write("source/bank-of-z/cics/defs.yaml", "resourceDefinitions:\n");
         Write("source/bank-of-z/copy/ACCDB2.cpy", "           EXEC SQL DECLARE ACCOUNT TABLE ( ID CHAR(8) ) END-EXEC.\n");
         Write("source/bank-of-z/jcl/DEFVSAM.jcl", "//S1 EXEC PGM=IDCAMS\n");
         Directory.CreateDirectory(Path.Join(Root, "source/plain"));
         var env = DoctorFixture.ScrubbedEnvironment();
         env["REPO_ROOT"] = DoctorFixture.Posix(Root);
+        env["REKT_CONTRACTS_DIR"] = DoctorFixture.Posix(contracts);
         env["REKT_DEPENDENCY_PROFILE"] = DoctorFixture.Posix(Path.Join(contracts, "ibm-platform-services-v1.json"));
         env["REKT_PLATFORM_CONTRACTS"] = DoctorFixture.Posix(Path.Join(contracts, "cics-terminal-and-bms-v1.json"));
 
@@ -231,13 +235,15 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     }
 
     [Fact]
-    public void Doctor_ExportsAfterSuccessfulStructuralParse()
+    public void Doctor_ExportsDependenciesWithStarforge_AndKeepsTheOldReportAsPrevious()
     {
-        var (current, calls) = RunDoctor(structuralSuccess: true);
+        var (current, exports) = RunDoctor();
 
+        exports.Should().ContainSingle();
         current["exportExitCode"]!.GetValue<int>().Should().Be(0);
-        calls.Count(call => call.Contains("run")).Should().Be(1);
-        current["coverage"]!["COPY"]!.GetValue<string>().Should().Be("partial");
+        current["unresolvedDiagnostics"]!.AsArray().Should().BeEmpty();
+        Coverage(current).Should().Equal(Kinds.ToDictionary(kind => kind, _ => "complete"));
+        _doctor.Calls("docker").Should().NotContain(call => call.Count > 0 && call[0] == "exec");
     }
 
     [Fact]
@@ -245,7 +251,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     {
         var assembly = Path.Join(Root, "build output/CobolToQuarkusMigration.dll");
 
-        RunDoctor(structuralSuccess: true, factsCli: assembly);
+        RunDoctor(factsCli: assembly);
 
         var dotnetCalls = _doctor.Calls("dotnet");
         var facts = dotnetCalls.Where(call => call.Contains("program-facts")).ToList();
@@ -255,22 +261,22 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     }
 
     [Fact]
-    public void Doctor_ForwardsExplicitCicsResourcePathsOnlyToDependencyExport()
+    public void Doctor_ForwardsExplicitCicsResourcePathsAsHostPathsToTheDependencyExport()
     {
-        const string paths = "/source/region one/resources.yaml:/source/region-two/resources.yaml";
+        Write("region one/resources.yaml", "resourceDefinitions:\n");
+        Write("region-two/resources.yaml", "resourceDefinitions:\n");
 
-        var (_, calls) = RunDoctor(structuralSuccess: true, cicsDefinitions: paths);
+        var (_, exports) = RunDoctor(cicsDefinitions: "/source/region one/resources.yaml:/source/region-two/resources.yaml");
 
-        var export = calls.Should().ContainSingle(call => call.Contains("dependency")).Which;
-        export.Should().Contain("-e");
-        DoctorFixture.After(export, "-e").Should().Be("REKT_CICS_RESOURCE_DEFINITIONS=" + paths);
-        calls.Where(call => call.Contains("run")).Should().NotContain(call => call.Contains("-e"));
+        DoctorFixture.After(exports.Should().ContainSingle().Which, "--cics-definitions").Should().Be(
+            DoctorFixture.Posix(Path.Join(Source, "region one/resources.yaml")) + ":"
+            + DoctorFixture.Posix(Path.Join(Source, "region-two/resources.yaml")));
     }
 
     [Fact]
     public void FilteredNativeProgress_CountsSelectedProgramsNotDependencySearchContext()
     {
-        RunDoctor(structuralSuccess: true, native: true);
+        RunDoctor(callee: true);
 
         var manifest = Directory.GetDirectories(Path.Join(Root, "output/rekt-scans"))
             .Select(dir => Path.Join(dir, "scan.json")).Where(File.Exists).Should().ContainSingle().Which;
@@ -288,44 +294,24 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         Directory.Delete(Path.Join(Source, "estate/copy"), recursive: true);
         Write("cpy/REAL.cpy", "       01 REAL-FIELD PIC X.\n");
 
-        var (current, _) = RunDoctor(structuralSuccess: true, native: true, otherEstate: false, expectedEstate: ".all");
+        var (current, _) = RunDoctor(callee: true, otherEstate: false);
 
         current["unresolvedDiagnostics"]!.AsArray().Should().BeEmpty();
         Coverage(current).Should().Equal(Kinds.ToDictionary(kind => kind, _ => "complete"));
-        // The fixture leaves a parse log and a .previous backup; neither is a degraded parse.
+        // The fixture leaves a .previous backup; that is not a degraded parse.
         _lastStdOut.Should().NotContain("reduced fidelity");
     }
 
     [Fact]
-    public void Doctor_RetainsDependencyEvidenceWhenEveryStructuralAttemptFails()
+    public void Doctor_PrintsOneResultLinePerProgramWithStages()
     {
-        var (current, calls) = RunDoctor(structuralSuccess: false);
-
-        current["exportExitCode"]!.GetValue<int>().Should().Be(0);
-        calls.Count(call => call.Contains("run")).Should().Be(3);
-        _lastStdOut.Should().Contain("1 program(s) parsed with reduced fidelity").And.Contain(Relative + "(DepsOnly)");
-    }
-
-    [Fact]
-    public void Doctor_ProgramWithNoEvidence_ShowsParserErrorsAndLogPath()
-    {
-        RunDoctor(structuralSuccess: false, exportSuccess: false);
-
-        _lastStdOut.Should().Contain("[SEVERE] structural parse unavailable").And.Contain("Full log: output/rekt/" + Relative + ".parse.log");
-    }
-
-    [Fact]
-    public void Doctor_PrintsOneResultLinePerProgramWithStagesAndGroupedParserWarnings()
-    {
-        RunDoctor(structuralSuccess: true);
+        RunDoctor();
 
         var output = Regex.Replace(_lastStdOut, @"\x1b\[[0-9;]*m", "");
         output.Should().NotContain("Parsing " + Relative);
-        output.Should().MatchRegex(@"\n  (✅ Full|⚠️  Partial)  estate/PROG\.cbl  \d+s · AST ✓ CFG ✓ data ✗  \[1/1\]\n");
+        output.Should().MatchRegex(@"\n  ✅ Full  estate/PROG\.cbl  \d+s · AST ✓ CFG ✓ data ✓  \[1/1\]\n");
         output.Should().Contain("⋯ parsing " + Relative);
         output.Should().Contain("▶ Parse programs (1)").And.MatchRegex(@"✓ Parse programs \(1\) · \d+s");
-        Regex.Matches(output, "⚠ parser: Could not convert ' ' to a number").Should().ContainSingle();
-        output.Should().Contain("⚠ parser: Could not convert ' ' to a number (×2)");
     }
 
     [Fact]
@@ -349,27 +335,17 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     }
 
     [Fact]
-    public void Doctor_RektVerbose_StreamsParserOutput()
+    public void Doctor_RektVerbose_SaysWhichProgramIsExported()
     {
-        RunDoctor(structuralSuccess: true, verbose: true);
+        RunDoctor(verbose: true);
 
-        _lastStdOut.Should().Contain("export diagnostic retained");
-    }
-
-    [Fact]
-    public void Doctor_FailedExport_StillWritesFailureSidecarAndRetainsErrors()
-    {
-        var (current, _) = RunDoctor(structuralSuccess: true, exportSuccess: false);
-
-        current["exportExitCode"]!.GetValue<int>().Should().Be(23);
-        Strings(current["unresolvedDiagnostics"]).Should().Contain("dependency-export-failed:23");
-        current["coverage"]!["COPY"]!.GetValue<string>().Should().Be("unavailable");
+        _lastStdOut.Should().Contain("Exporting dependencies (Starforge): " + Relative);
     }
 
     [Fact]
     public void Doctor_DependencyView_ResolvesGenuineSiblingWithoutChangingRootIdentity()
     {
-        var (current, _) = RunDoctor(structuralSuccess: true, native: true);
+        var (current, _) = RunDoctor(callee: true);
 
         current["unresolvedDiagnostics"]!.AsArray().Should().BeEmpty(
             File.ReadAllText(Path.Join(RektOutput, Relative + ".parse.log")));
@@ -386,18 +362,17 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     [Fact]
     public void Doctor_DependencyView_WithholdsDuplicateCalleeStemsAcrossExtensions()
     {
-        var (current, _) = RunDoctor(structuralSuccess: true, native: true, duplicateCallee: "estate/dup/SUBPROG.cob");
+        var (current, _) = RunDoctor(callee: true, duplicateCallee: "estate/dup/SUBPROG.cob");
 
-        current["exportExitCode"]!.GetValue<int>().Should().Be(1);
-        current["coverage"]!["CALL"]!.GetValue<string>().Should().Be("partial");
-        Strings(current["unresolvedDiagnostics"]).Should().Contain("ambiguous-call-target:SUBPROG");
+        current["coverage"]!["CALL"]!.GetValue<string>().Should().NotBe("complete");
+        Strings(current["unresolvedDiagnostics"]).Should().Contain(diagnostic => diagnostic.Contains("SUBPROG"));
         CallDefinitions(current).Should().BeEmpty();
     }
 
     [Fact]
     public void Doctor_OtherEstateCannotShadowOrStageIntoThisEstate()
     {
-        var (current, _) = RunDoctor(structuralSuccess: true, native: true, duplicateCallee: "other/SUBPROG.cob");
+        var (current, _) = RunDoctor(callee: true, duplicateCallee: "other/SUBPROG.cob");
 
         current["unresolvedDiagnostics"]!.AsArray().Should().BeEmpty();
         var call = CallDefinitions(current).Should().ContainSingle().Which;
@@ -405,30 +380,9 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         Directory.Exists(Path.Join(Source, "other/.preprocessed")).Should().BeFalse();
     }
 
-    [Fact]
-    public void Doctor_BothEngines_KeepRektOutputAndCompareAgainstStarforge()
-    {
-        var starforge = Path.Join(AppContext.BaseDirectory, "starforge.dll");
-        _doctor.Env["PARSER_ENGINE"] = "both";
-        _doctor.Env["STARFORGE_CLI_ASSEMBLY"] = starforge;
-        _doctor.Env["STARFORGE_TEST_DLL"] = starforge;
-
-        var (current, _) = RunDoctor(structuralSuccess: true, otherEstate: false);
-
-        _lastStdOut.Should().Contain("Parser engine: both (PARSER_ENGINE)");
-        current["exportExitCode"]!.GetValue<int>().Should().Be(0);
-        File.ReadAllText(Path.Join(RektOutput, Relative + "-deps.json")).Should().NotContain("\"starforge\"");
-        var starforgeExport = JsonNode.Parse(File.ReadAllText(Path.Join(Root, "output/starforge", Relative + "-deps.json")))!;
-        starforgeExport["dependencyProducer"]!.GetValue<string>().Should().Be("starforge");
-        var diff = _doctor.Calls("dotnet").Should().ContainSingle(call => call.Contains("diff-rekt")).Which;
-        diff.SkipWhile(arg => arg != "--rekt").Skip(1).First().Should().Be(RektOutput);
-        diff.SkipWhile(arg => arg != "--starforge").Skip(1).First().Should().Be(Path.Join(Root, "output", "starforge"));
-        _lastStdOut.Should().Contain("Starforge comparison failed; REKT output is unaffected.");
-    }
-
-    private (JsonNode Current, List<IReadOnlyList<string>> Calls) RunDoctor(bool structuralSuccess,
-        bool exportSuccess = true, bool native = false, string? duplicateCallee = null, string? cicsDefinitions = null,
-        string? factsCli = null, bool otherEstate = true, string expectedEstate = "estate", bool verbose = false)
+    private (JsonNode Current, List<IReadOnlyList<string>> Exports) RunDoctor(bool callee = true,
+        string? duplicateCallee = null, string? cicsDefinitions = null, string? factsCli = null,
+        bool otherEstate = true, bool verbose = false)
     {
         _doctor.AddCheckoutFile("tools/preprocess-for-rekt.sh");
         var oldReport = Path.Join(RektOutput, Relative + ".report");
@@ -437,21 +391,17 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         var other = Path.Join(RektOutput, "other/PROG.cbl-deps.json");
         Directory.CreateDirectory(Path.GetDirectoryName(other)!);
         File.WriteAllText(other, "unrelated");
-        if (otherEstate) Write("other/PROG.cbl", "           DISPLAY 'OTHER'.\n");
-        if (native)
+        if (otherEstate) Write("other/PROG.cbl", Program("PROG", "           DISPLAY 'OTHER'.\n"));
+        if (callee)
         {
-            Write("estate/SUBPROG.cbl", "           GOBACK.\n");
-            if (duplicateCallee is not null) Write(duplicateCallee, "           DISPLAY 'NOT THE CALLEE'.\n");
+            Write("estate/SUBPROG.cbl", Program("SUBPROG", ""));
+            if (duplicateCallee is not null) Write(duplicateCallee, Program("SUBPROG", "           DISPLAY 'NOT THE CALLEE'.\n"));
         }
 
-        _doctor.UseParserContainer(ParserContainer);
+        var starforge = DoctorFixture.StarforgeAssembly;
         var env = _doctor.Env;
         env["_REKT_PROGRAM_FILTER"] = Relative;
         env["_PROGRAM_FACTS"] = "false";
-        env["STRUCTURAL_SUCCESS"] = structuralSuccess ? "true" : "false";
-        env["EXPORT_SUCCESS"] = exportSuccess ? "true" : "false";
-        env["NATIVE_EXPORT"] = native ? "true" : "false";
-        env["EXPECT_ESTATE"] = expectedEstate;
         if (verbose) env["REKT_VERBOSE"] = "true";
         if (cicsDefinitions is not null) env["REKT_CICS_RESOURCE_DEFINITIONS"] = cicsDefinitions;
         if (factsCli is not null)
@@ -467,24 +417,22 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         _lastStdOut = result.StdOut;
 
         result.ShouldSucceed();
-        var calls = _doctor.Calls("docker").Where(call => call.Count > 0 && call[0] == "exec")
-            .Select(call => (IReadOnlyList<string>)call.Skip(1).ToList()).ToList();
-        calls.Count(call => call.Contains("dependency")).Should().Be(1);
+        var exports = _doctor.Calls("dotnet").Where(call => call.Count > 1 && call[0] == starforge && call[1] == "native-export").ToList();
         File.ReadAllText(other).Should().Be("unrelated");
         Directory.GetFiles(Path.Join(RektOutput, ".previous"), "data.json", SearchOption.AllDirectories).Should().ContainSingle();
         var current = JsonNode.Parse(File.ReadAllText(Path.Join(RektOutput, Relative + ".report/dependency-evidence.json")))!;
         current["placeholderContaminated"]!.GetValue<bool>().Should().BeFalse();
         current["relativePath"]!.GetValue<string>().Should().Be(Relative);
         DoctorFixture.ShouldBeSamePath(current["originalSourcePath"]!.GetValue<string>(), DoctorFixture.RealPath(_program));
-        File.ReadAllText(Path.Join(RektOutput, Relative + ".parse.log")).Should().Contain("export diagnostic retained");
-        result.StdOut.Contains("export diagnostic retained").Should().Be(env.ContainsKey("REKT_VERBOSE"));
-        foreach (var call in calls.Where(call => call.Contains("run") || call.Contains("dependency")))
-        {
-            var scope = call.Contains("dependency") ? ".dependency-input" : ".parser-input";
-            call.Should().Contain(arg => arg.StartsWith("--srcDir=") && arg.Contains($"/{scope}/{Relative}"));
-        }
-        return (current, calls);
+        foreach (var export in exports)
+            DoctorFixture.After(export, "--program").Should().Contain($"/.dependency-input/{Relative}/");
+        return (current, exports);
     }
+
+    private static string Program(string name, string body) =>
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. " + name + ".\n"
+        + "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+        + "       PROCEDURE DIVISION.\n" + body + "           GOBACK.\n";
 
     private static string DoctorScript { get; } =
         File.ReadAllText(Path.Join(DoctorFixture.RepoRoot, "doctor.sh")).ReplaceLineEndings("\n");
@@ -521,85 +469,4 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     private static List<JsonObject> CallDefinitions(JsonNode current) =>
         current["definitions"]!.AsArray().Select(item => item!.AsObject())
             .Where(item => item["kind"]!.GetValue<string>() == "CALL").ToList();
-
-    // Stands in for the parser container: smojol dependency/run calls write what the real parser
-    // would, after checking that doctor staged exactly the inputs the parser may see.
-    private const string ParserContainer = """
-        #!/bin/bash
-        args=("$@")
-        root="$JCL_TEST_ROOT"
-        shopt -s nullglob
-        has() { local a; for a in "${args[@]}"; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
-        value_of() { local a; for a in "${args[@]}"; do [[ "$a" == "$1="* ]] && { printf '%s' "${a#*=}"; return 0; }; done; return 1; }
-        fail() { echo "parser container: $*" >&2; exit 97; }
-        # Stdin, because sha256sum prefixes the hash with \ for a name holding backslashes (Windows).
-        sha256() { { sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1"; } | cut -d' ' -f1; }
-        # name kind host-file container-path complete call-coverage diagnostics dependencies
-        node() {
-            printf '{"callTarget":{"name":"%s","programReferenceType":"STATIC"},"dependencyKind":"%s","sourcePath":"%s","sourceSha256":"%s",' \
-                "$1" "$2" "$4" "$(sha256 "$3")"
-            printf '"dependencyAnalysisComplete":%s,"dependencyCoverage":{"COPY":"complete","CALL":"%s","EXEC_CICS":"complete","EXEC_SQL":"complete","FILE_IO":"complete"},' \
-                "${5:-true}" "${6:-complete}"
-            printf '"dependencyAbsenceEvidence":{"EXEC_CICS":"antlr-tree:no-dialect-contexts","EXEC_SQL":"antlr-tree:no-dialect-contexts","FILE_IO":"antlr-tree:no-file-io-contexts"},'
-            printf '"dependencyDiagnostics":%s,"dependencies":[%s]' "${7:-[]}" "${8:-}"
-            [[ "$2" == PROGRAM ]] && printf ',"dependencyExportSchemaVersion":1'
-            printf '}'
-        }
-
-        if has sh; then
-            echo 10
-            exit 0
-        fi
-        if ! has /app/smojol-cli.jar; then
-            echo 5
-            exit 0
-        fi
-        if has dependency; then
-            echo "export diagnostic retained" >&2
-            [[ "$EXPORT_SUCCESS" == true ]] || exit 23
-            export_path="$(value_of --export)"
-            path="$root/output/rekt/${export_path#/output/}"
-            mkdir -p "$(dirname "$path")"
-            if [[ "$NATIVE_EXPORT" != true ]]; then
-                printf '{"callTarget":{"name":"PROG.cbl"},"dependencies":[{"name":"REAL.cpy"}]}' > "$path"
-                exit 0
-            fi
-            source_dir="$(value_of --srcDir)"
-            view="$root/source/${source_dir#/source/}"
-            cmp -s "$view/PROG.cbl" "$root/source/estate/PROG.cbl" || fail "dependency view does not hold the program"
-            # Each estate is staged separately; copybooks resolve only from the program's estate.
-            estate_staging="${source_dir%%/.dependency-input/*}"
-            [[ "$estate_staging" == "/source/.rekt-staging/$EXPECT_ESTATE" ]] || fail "staged in $estate_staging"
-            copybook="$root/source/${estate_staging#/source/}/REAL.cpy"
-            callees=()
-            for candidate in "$view"/SUBPROG.*; do
-                case "${candidate##*.}" in [cC][bB][lL]|[cC][oO][bB]) callees+=("$candidate") ;; esac
-            done
-            (( ${#callees[@]} <= 1 )) || fail "ambiguous program was exposed to native find-first lookup"
-            real="$(node REAL.cpy COPY "$copybook" "$estate_staging/REAL.cpy")"
-            if (( ${#callees[@]} == 1 )); then
-                callee="$(node SUBPROG CALL "${callees[0]}" "$source_dir/$(basename "${callees[0]}")")"
-                node PROG.cbl PROGRAM "$view/PROG.cbl" "$source_dir/PROG.cbl" true complete '[]' "$real,$callee" > "$path"
-                exit 0
-            fi
-            callee='{"callTarget":{"name":"SUBPROG","programReferenceType":"STATIC"},"dependencyKind":"CALL","dependencies":[],"dependencyAnalysisComplete":false,"dependencyDiagnostics":["source-not-found:SUBPROG"]}'
-            node PROG.cbl PROGRAM "$view/PROG.cbl" "$source_dir/PROG.cbl" false partial '["incomplete-callee:SUBPROG"]' "$real,$callee" > "$path"
-            exit 1
-        fi
-        if has run && [[ "$STRUCTURAL_SUCCESS" == true ]]; then
-            source_dir="$(value_of --srcDir)"
-            [[ "$(ls -A "$root/source/${source_dir#/source/}")" == PROG.cbl ]] || fail "structural root isolation changed"
-            report="$(value_of --reportDir)"
-            path="$root/output/rekt/${report#/output/}/PROG.cbl.report"
-            for kind in flow_ast cfg; do
-                mkdir -p "$path/$kind"
-                printf '{"id":"PROGRAM"}' > "$path/$kind/program.json"
-            done
-            echo "[2026-01-01 00:00:00] [WARNING] Could not convert ' ' to a number" >&2
-            echo "[2026-01-01 00:00:01] [WARNING] Could not convert ' ' to a number" >&2
-            exit 0
-        fi
-        echo "[SEVERE] structural parse unavailable" >&2
-        exit 1
-        """;
 }

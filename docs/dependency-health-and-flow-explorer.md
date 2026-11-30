@@ -1,10 +1,10 @@
-**Last updated**: 2026-10-23
+**Last updated**: 2026-11-30
 
 # Dependency Health and Semantic Flow Explorer
 
 This feature answers one question: **which programs can be converted safely right now?**
 
-Every other portal surface is model-assisted and therefore probabilistic. This one is not. It reports only what the REKT parser actually observed — parse fidelity, resolved CALL/COPY edges, JCL job chains and paragraph-level flow — so that conversion order can be decided from evidence rather than from an LLM's summary of the estate.
+Every other portal surface is model-assisted and therefore probabilistic. This one is not. It reports only what the parser actually observed — parse fidelity, resolved CALL/COPY edges, JCL job chains and paragraph-level flow — so that conversion order can be decided from evidence rather than from an LLM's summary of the estate.
 
 It is a **preview feature**, like the REKT scan it reads from. Five subviews are labelled placeholders whose endpoints ship with later features; see [Placeholders](#placeholders).
 

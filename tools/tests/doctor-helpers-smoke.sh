@@ -15,7 +15,7 @@ eval "$(sed -n \
     -e '/^read_local_config_value()/,/^}/p' \
     -e '/^SETUP_OWNED_KEYS=/p' \
     -e '/^restore_unowned_config_keys()/,/^}/p' \
-    -e '/^ensure_rekt_containers()/,/^}/p' \
+    -e '/^ensure_neo4j_container()/,/^}/p' \
     -e '/^prepare_bind_directories()/,/^}/p' \
     "$REPO_ROOT/doctor.sh")"
 # shellcheck source=../lib/ports.sh
@@ -111,87 +111,31 @@ if (
     REPO_ROOT="$mount_dir"
     NEO4J_PASSWORD="test-only"
     NEO4J_CONTAINER="test-neo4j"
-    REKT_CONTAINER="test-rekt"
     NEO4J_SERVICE="neo4j"
-    REKT_SERVICE="cobol-rekt"
     RED="" GREEN="" YELLOW="" BLUE="" NC=""
     detect_docker_api_version() { :; }
     ensure_neo4j_image() { :; }
     container_exec() { return 0; }
-    run_compose() {
-        [[ "$*" == "up -d neo4j cobol-rekt" ]] || return 1
-        [[ -d "$REPO_ROOT/source" ]] || return 1
-        printf 'host-owned output\n' >"$REPO_ROOT/output/rekt/compose-write"
-    }
-    ensure_rekt_containers >"$mount_dir/startup.log" 2>&1 &&
-        [[ "$(cat "$mount_dir/output/rekt/compose-write")" == "host-owned output" ]]
-); then
-    pass "REKT startup prepares writable bind sources before Compose"
-else
-    fail "REKT startup prepares writable bind sources before Compose"
-fi
-
-if (
-    REPO_ROOT="$mount_dir/blocked"
-    mkdir -p "$REPO_ROOT"
-    printf 'not a directory\n' >"$REPO_ROOT/output"
-    NEO4J_PASSWORD="test-only"
-    RED="" BLUE="" NC=""
-    detect_docker_api_version() { :; }
-    ensure_neo4j_image() { :; }
-    run_compose() { touch "$mount_dir/unexpected-compose"; }
-    if ensure_rekt_containers >"$mount_dir/blocked.log" 2>&1; then
-        exit 1
-    fi
-    [[ ! -e "$mount_dir/unexpected-compose" ]] &&
-        [[ "$(cat "$REPO_ROOT/output")" == "not a directory" ]]
-); then
-    pass "REKT startup rejects invalid bind sources before starting containers"
-else
-    fail "REKT startup rejects invalid bind sources before starting containers"
-fi
-
-if (
-    REPO_ROOT="$mount_dir/root-container"
-    mkdir -p "$REPO_ROOT/source"
-    NEO4J_PASSWORD="test-only"
-    NEO4J_CONTAINER="test-neo4j"
-    REKT_CONTAINER="test-rekt"
-    NEO4J_SERVICE="neo4j"
-    REKT_SERVICE="cobol-rekt"
-    REKT_IMAGE="rekt-test:1"
-    REKT_UID=4242 REKT_GID=4343
-    RED="" GREEN="" YELLOW="" BLUE="" NC=""
-    detect_docker_api_version() { :; }
-    ensure_neo4j_image() { :; }
-    container_exec() { return 0; }
-    docker() {
-        case "$*" in
-            *State.Running*) echo true ;;
-            *Config.Image*) echo "$REKT_IMAGE" ;;
-            *Config.User*) echo "" ;;
-        esac
-    }
+    docker() { echo false; }
     run_compose() { printf '%s\n' "$*" >>"$mount_dir/compose-calls"; }
-    ensure_rekt_containers >"$mount_dir/root-container.log" 2>&1
-    [[ "$(head -1 "$mount_dir/compose-calls")" == "up -d cobol-rekt" ]] &&
-        grep -q "uses 'root'; switching to host user 4242:4343" "$mount_dir/root-container.log"
+    ensure_neo4j_container >"$mount_dir/startup.log" 2>&1 &&
+        [[ "$(cat "$mount_dir/compose-calls")" == "up -d neo4j" ]]
 ); then
-    pass "REKT startup recreates a running parser container whose user is not the host user"
+    pass "graph startup starts only the Neo4j service"
 else
-    fail "REKT startup recreates a running parser container whose user is not the host user"
+    fail "graph startup starts only the Neo4j service"
 fi
 
 if (
     REPO_ROOT="$mount_dir/setup"
     GREEN="" NC=""
-    mkdir -p "$REPO_ROOT"/{Data,Config,tools/cobol-rekt/contracts}
+    mkdir -p "$REPO_ROOT/Data"
     prepare_bind_directories >"$mount_dir/setup-missing.log" 2>&1 && exit 1
-    grep -q "Repository-provided bind directory is missing: $REPO_ROOT/source" "$mount_dir/setup-missing.log" &&
-        [[ ! -e "$REPO_ROOT/source" ]] || exit 1
-    mkdir "$REPO_ROOT/source"
+    grep -q "Repository-provided bind directory is missing: $REPO_ROOT/Config" "$mount_dir/setup-missing.log" &&
+        [[ ! -e "$REPO_ROOT/Config" ]] || exit 1
+    mkdir "$REPO_ROOT/Config"
     prepare_bind_directories >"$mount_dir/setup.log" 2>&1 &&
-        [[ -d "$REPO_ROOT/Logs" && -d "$REPO_ROOT/output/rekt" ]]
+        [[ -d "$REPO_ROOT/Logs" ]]
 ); then
     pass "setup creates runtime bind directories but never replaces repository-provided ones"
 else

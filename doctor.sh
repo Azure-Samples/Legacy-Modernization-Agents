@@ -332,12 +332,11 @@ show_usage() {
     echo
     echo -e "${BOLD}Cobol-REKT (deterministic static analysis):${NC}"
     echo -e "  ${GREEN}rekt-parse${NC}      Parse COBOL into ASTs/flowcharts under output/rekt/"
-    echo -e "                  ${CYAN}PARSER_ENGINE=rekt|starforge|both${NC} picks the parser (default rekt, the Java container);"
-    echo -e "                  starforge parses in-process without Docker, both also diffs it into output/starforge-diff/"
+    echo -e "                  Starforge, the .NET parser, runs in-process: no Docker, no Java"
     echo -e "  ${GREEN}rekt-ingest${NC}     Load parsed artifacts into the REKT Neo4j graph"
     echo -e "  ${GREEN}rekt-full${NC}       Run parse then ingest"
     echo -e "                  ${CYAN}--parallel N${NC} parses N programs at once (1-16, default 1 or REKT_PARSE_JOBS)"
-    echo -e "  ${GREEN}rekt-status${NC}     Show REKT container, graph, and export status"
+    echo -e "  ${GREEN}rekt-status${NC}     Show Neo4j, graph, and parse output status"
     echo -e "  ${GREEN}teach-parser${NC}    Teach Starforge code it could not read, with your own AI endpoint (asks once per estate before sending)"
     echo -e "                  ${CYAN}run${NC} (default) | ${CYAN}report${NC} | ${CYAN}list${NC} | ${CYAN}remove <id>${NC} | ${CYAN}share <id>${NC}; rules stay in Config/starforge-dialect.local.json"
     echo -e "  ${GREEN}verify-ai-loop${NC}  Check the running portal's AI Loop catalogues native scans:"
@@ -1275,7 +1274,7 @@ prepare_bind_directories() {
     uid="$(id -u)" || return 1
     gid="$(id -g)" || return 1
 
-    for relative in Data Logs Config source output output/rekt tools/cobol-rekt/contracts; do
+    for relative in Data Logs Config; do
         path="$REPO_ROOT/$relative"
         ancestor="$path"
         # Privileged repairs must not follow bind paths outside this checkout.
@@ -1288,7 +1287,7 @@ prepare_bind_directories() {
         done
 
         case "$relative" in
-            Data|Config|source|tools/cobol-rekt/contracts)
+            Data|Config)
                 if [[ ! -d "$path" ]]; then
                     echo "Repository-provided bind directory is missing: $path. Restore it from the repository; setup will not create an empty replacement." >&2
                     return 1
@@ -2672,30 +2671,15 @@ resolve_runtime_setting() {
 NEO4J_CONTAINER="$(resolve_runtime_setting NEO4J_CONTAINER cobol-migration-neo4j)"
 NEO4J_HTTP_PORT="$(resolve_runtime_setting NEO4J_HTTP_PORT 7474)"
 NEO4J_BOLT_PORT="$(resolve_runtime_setting NEO4J_BOLT_PORT 7687)"
-REKT_CONTAINER="$(resolve_runtime_setting REKT_CONTAINER cobol-rekt)"
 PORTAL_CONTAINER="$(resolve_runtime_setting PORTAL_CONTAINER cobol-migration-portal)"
 REKT_GENERATED_COPYBOOK_DIRS="$(resolve_runtime_setting REKT_GENERATED_COPYBOOK_DIRS copy-generated)"
-# rekt-parse runs the Java sidecar (rekt), the in-process .NET Starforge parser (starforge, no Docker),
-# or both: REKT's tree stays the one every later stage reads, and Starforge's is diffed against it.
-PARSER_ENGINE="$(resolve_runtime_setting PARSER_ENGINE rekt)"
-# The parser image tag is a digest of everything the Dockerfile builds from, so adding or
-# changing a patch selects a new image instead of reusing a stale parser.
-rekt_image_digest() {
-    local dir="$REPO_ROOT/tools/cobol-rekt" hasher=(sha256sum)
-    # Evaluated at startup for every command; only parser commands need the build context.
-    [[ -d "$dir" ]] || { printf 'no-build-context'; return 0; }
-    command -v sha256sum >/dev/null 2>&1 || hasher=(shasum -a 256)
-    (cd "$dir" && for file in Dockerfile LICENSE LICENSE.cobol-rekt NOTICE README.md patches/*.patch; do
-        [[ -f "$file" ]] || continue
-        printf '%s\n' "$file"
-        tr -d '\r' < "$file" | "${hasher[@]}"
-    done) | "${hasher[@]}" | cut -c1-16
-}
-REKT_IMAGE="$(resolve_runtime_setting REKT_IMAGE "rekt-oss-mma:$(rekt_image_digest)")"
-# Contract profiles are bound into evidence by host path, so the parser sees them at that path.
-REKT_CONTRACTS_DIR="$REPO_ROOT/tools/cobol-rekt/contracts"
-export NEO4J_CONTAINER NEO4J_HTTP_PORT NEO4J_BOLT_PORT REKT_CONTAINER PORTAL_CONTAINER \
-    REKT_GENERATED_COPYBOOK_DIRS REKT_IMAGE REKT_CONTRACTS_DIR PARSER_ENGINE
+# rekt-parse runs Starforge, the in-process .NET parser. The Java REKT parser was removed;
+# PARSER_ENGINE=rekt or both is still accepted and parses with Starforge.
+PARSER_ENGINE="$(resolve_runtime_setting PARSER_ENGINE starforge)"
+# Platform contracts and dependency profiles shipped with the repository.
+REKT_CONTRACTS_DIR="$REPO_ROOT/contracts"
+export NEO4J_CONTAINER NEO4J_HTTP_PORT NEO4J_BOLT_PORT PORTAL_CONTAINER \
+    REKT_GENERATED_COPYBOOK_DIRS REKT_CONTRACTS_DIR PARSER_ENGINE
 # Optional dependency inputs preserve an explicitly empty shell override.
 if [[ "${REKT_CICS_RESOURCE_DEFINITIONS+x}" != x ]]; then
     configured_resources="$(read_local_config_value REKT_CICS_RESOURCE_DEFINITIONS)"
@@ -2818,7 +2802,6 @@ check_single_graph_migration() {
 
 # Compose commands take service names, which stay fixed while container names vary.
 NEO4J_SERVICE="neo4j"
-REKT_SERVICE="cobol-rekt"
 
 # Current Docker ships Compose as a plugin; older installs only have the standalone binary.
 # docker exec with container-side paths (/app, /source, /output). Git Bash rewrites any
@@ -2918,9 +2901,13 @@ lma_cli() {
 
 validate_parser_engine() {
     case "$PARSER_ENGINE" in
-        rekt|starforge|both) return 0 ;;
+        starforge) return 0 ;;
+        rekt|both)
+            echo -e "${YELLOW}ℹ️  PARSER_ENGINE=$PARSER_ENGINE: the Java REKT parser was removed; parsing with Starforge.${NC}"
+            PARSER_ENGINE=starforge
+            return 0 ;;
     esac
-    echo -e "${RED}❌ PARSER_ENGINE must be rekt, starforge or both (got '$PARSER_ENGINE').${NC}" >&2
+    echo -e "${RED}❌ PARSER_ENGINE must be starforge (got '$PARSER_ENGINE').${NC}" >&2
     return 1
 }
 
@@ -2981,9 +2968,10 @@ new_run_identity() {
     printf '%s\n' "$id"
 }
 
-ensure_rekt_containers() {
+# Starts the Neo4j graph container (graph ingest); a running one is reused.
+ensure_neo4j_container() {
     detect_docker_api_version
-    echo -e "${BLUE}🔧 Ensuring rekt containers are running...${NC}"
+    echo -e "${BLUE}🔧 Ensuring the Neo4j container is running...${NC}"
 
     if [[ -z "${NEO4J_PASSWORD:-}" ]]; then
         load_configuration >/dev/null 2>&1 || true
@@ -3012,62 +3000,23 @@ ensure_rekt_containers() {
 
     ensure_neo4j_image || return 1
 
-    # Docker creates missing bind sources as root, even when the container uses the host UID.
-    if ! mkdir -p "$REPO_ROOT/source" "$REPO_ROOT/output/rekt"; then
-        echo -e "${RED}❌ Cannot prepare the REKT bind-mount directories.${NC}"
-        return 1
-    fi
-    if [[ ! -w "$REPO_ROOT/output/rekt" ]]; then
-        echo -e "${RED}❌ REKT output directory is not writable by the host user.${NC}"
-        ls -ldn "$REPO_ROOT/output/rekt"
-        echo "Repair ownership, then retry:"
-        printf '  sudo chown -R %s:%s %q\n' "$(id -u)" "$(id -g)" "$REPO_ROOT/output/rekt"
-        return 1
-    fi
-
-    # Start only the rekt services (leave existing neo4j untouched).
-    local compose_output
-    local services=("$NEO4J_SERVICE" "$REKT_SERVICE")
-    local containers=("$NEO4J_CONTAINER" "$REKT_CONTAINER")
-    [[ "${1:-}" == "neo4j-only" ]] && services=("$NEO4J_SERVICE")
-    [[ "${1:-}" == "neo4j-only" ]] && containers=("$NEO4J_CONTAINER")
-    local already_running=true container
-    for container in "${containers[@]}"; do
-        if [[ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null)" != "true" ]]; then
-            already_running=false
-        fi
-    done
-    local rekt_image=""
-    [[ "${1:-}" == "neo4j-only" ]] || rekt_image="$(docker inspect --format '{{.Config.Image}}' "$REKT_CONTAINER" 2>/dev/null || true)"
-    if [[ "$already_running" == true && -n "$rekt_image" && "$rekt_image" != "$REKT_IMAGE" ]]; then
-        # Only the parser is recreated; a running Neo4j is left untouched.
-        echo "  Parser container $REKT_CONTAINER runs $rekt_image; switching to $REKT_IMAGE (built from tools/cobol-rekt patches, first build takes several minutes)."
-        services=("$REKT_SERVICE")
+    local compose_output already_running=true
+    if [[ "$(docker inspect --format '{{.State.Running}}' "$NEO4J_CONTAINER" 2>/dev/null)" != "true" ]]; then
         already_running=false
     fi
-    if [[ "$already_running" == true && "${1:-}" != "neo4j-only" ]]; then
-        local expected_user rekt_user
-        expected_user="${REKT_UID:-$(id -u)}:${REKT_GID:-$(id -g)}"
-        rekt_user="$(docker inspect --format '{{.Config.User}}' "$REKT_CONTAINER")" || return 1
-        if [[ "$rekt_user" != "$expected_user" ]]; then
-            echo "  Parser container $REKT_CONTAINER uses '${rekt_user:-root}'; switching to host user $expected_user."
-            services=("$REKT_SERVICE")
-            already_running=false
-        fi
-    fi
     if [[ "$already_running" == true ]]; then
-        echo "  Reusing running named services; checking health, credentials and output access."
-    elif ! compose_output=$(run_compose up -d "${services[@]}" 2>&1); then
-        echo -e "${RED}❌ Failed to start Cobol-REKT containers:${NC}"
+        echo "  Reusing the running Neo4j container; checking health and credentials."
+    elif ! compose_output=$(run_compose up -d "$NEO4J_SERVICE" 2>&1); then
+        echo -e "${RED}❌ Failed to start the Neo4j container:${NC}"
         printf '%s\n' "$compose_output" | sed 's/^/  /'
         echo ""
         echo -e "${YELLOW}Debug with:${NC}"
         echo "  docker compose ps"
-        echo "  docker compose logs --tail=100 $NEO4J_SERVICE $REKT_SERVICE"
+        echo "  docker compose logs --tail=100 $NEO4J_SERVICE"
         return 1
     fi
 
-    # Wait for rekt Neo4j to be healthy
+    # Wait for Neo4j to be healthy
     local max_wait=60
     local waited=0
     echo -ne "  Waiting for $NEO4J_CONTAINER"
@@ -3113,53 +3062,7 @@ ensure_rekt_containers() {
         echo "  docker volume rm $(compose_project_name)_graph_data"
         return 1
     fi
-    echo -e "  ${GREEN}✅ REKT graph credentials accepted${NC}"
-    [[ "${1:-}" == "neo4j-only" ]] && return 0
-
-    # Verify rekt CLI is available
-    if container_exec "$REKT_CONTAINER" java -jar /app/smojol-cli.jar --version >/dev/null 2>&1; then
-        echo -e "  ${GREEN}✅ Cobol-REKT CLI available${NC}"
-    else
-        echo -e "  ${YELLOW}⚠️  Cobol-REKT CLI not responding (container may still be building)${NC}"
-    fi
-
-    # Replacing a bind source on the host leaves the container attached to the old inode.
-    if ! container_exec "$REKT_CONTAINER" bash -c \
-        "touch /output/.write_probe && rm -f /output/.write_probe" >/dev/null 2>&1; then
-        echo -e "  ${YELLOW}⚠️  /output write failed — restarting $REKT_CONTAINER to refresh the mount...${NC}"
-        docker restart "$REKT_CONTAINER" >/dev/null || return 1
-        sleep 3
-        if ! container_exec "$REKT_CONTAINER" bash -c \
-            "touch /output/.write_probe && rm -f /output/.write_probe" >/dev/null 2>&1; then
-            echo -e "  ${RED}❌ /output still not writable; check mount ownership and container UID/GID.${NC}"
-            ls -ldn "$REPO_ROOT/output/rekt"
-            container_exec "$REKT_CONTAINER" sh -c 'id; ls -ldn /output' >&2
-            return 1
-        fi
-        echo -e "  ${GREEN}✅ Bind mount restored${NC}"
-    fi
-}
-
-run_rekt_logged() {
-    local log="$1"
-    shift
-    if ! : >> "$log"; then
-        echo "Native parser log could not be persisted: $log" >&2
-        return 1
-    fi
-    # The parser logs every flow node (~40k lines per large program), so the terminal
-    # shows outcomes only; REKT_VERBOSE=true streams it as well.
-    if [[ "${REKT_VERBOSE:-false}" != "true" ]]; then
-        "$@" >> "$log" 2>&1
-        return
-    fi
-    "$@" 2>&1 | tee -a "$log"
-    local statuses=("${PIPESTATUS[@]}")
-    if [[ "${statuses[1]}" -ne 0 ]]; then
-        echo "Native parser log could not be persisted: $log" >&2
-        return 1
-    fi
-    return "${statuses[0]}"
+    echo -e "  ${GREEN}✅ Graph credentials accepted${NC}"
 }
 
 rekt_log_excerpt() {
@@ -3321,10 +3224,10 @@ rekt_platform_contracts_for() {
     fi
 }
 
-# An estate-specific target profile (tools/cobol-rekt/contracts/estates/<estate>.json) replaces
+# An estate-specific target profile (contracts/estates/<estate>.json) replaces
 # the configured REKT_DEPENDENCY_PROFILE for that estate only, so estates never share contracts.
 rekt_dependency_profile_for() {
-    local estate_profile="$REPO_ROOT/tools/cobol-rekt/contracts/estates/$1.json"
+    local estate_profile="$REKT_CONTRACTS_DIR/estates/$1.json"
     if [[ "$1" != .* && -f "$estate_profile" ]]; then
         printf '%s\n' "$estate_profile"
     else
@@ -3395,7 +3298,7 @@ rekt_vsam_definitions_for() {
 
 # One line per estate: which dependency inputs were found or configured, so a gap is visible up front.
 rekt_print_estate_inputs() {
-    local estate="$1" contracts_dir="$REPO_ROOT/tools/cobol-rekt/contracts" list profile platform
+    local estate="$1" contracts_dir="$REPO_ROOT/contracts" list profile platform
     _rekt_input_files() { [[ -z "$1" ]] && printf 'none' || printf '%s file(s)' "$(tr ':' '\n' <<<"$1" | grep -c .)"; }
     list="CICS definitions: $(_rekt_input_files "$(rekt_cics_resources_for "$estate")")"
     [[ -z "${REKT_CICS_RESOURCE_DEFINITIONS:-}" ]] || list+=" (setting)"
@@ -3429,77 +3332,6 @@ rekt_programs_in_estate() {
         [[ -n "$rel" && "$(rekt_estate_of "$rel")" == "$2" ]] && printf '%s\n' "$rel"
     done < "$1"
     return 0
-}
-
-# REKT only parses IDMS DML when told the dialect; COPY IDMS or an IDMS-CONTROL section marks an IDMS program.
-rekt_dialect_for() {
-    if grep -Ev '^.{6}[*/]' "$1" 2>/dev/null \
-        | grep -Eiq '(^|[[:space:]])COPY[[:space:]]+IDMS[[:space:].]|IDMS-CONTROL[[:space:]]+SECTION'; then
-        echo IDMS
-    else
-        echo COBOL
-    fi
-}
-
-export_rekt_dependencies() {
-    local rel_program="$1" err_log="$2" work_dir="$3" dialect="${4:-COBOL}"
-    local export_status=0
-    local estate
-    estate="$(rekt_estate_of "$rel_program")"
-    local estate_staging="$REPO_ROOT/source/.rekt-staging/$estate"
-    local dependency_src_dir="/source/.rekt-staging/$estate/.dependency-input/$rel_program"
-    local -a resource_environment=()
-    local cics_resources
-    cics_resources="$(rekt_cics_resources_for "$estate")"
-    if [[ "${REKT_CICS_RESOURCE_DEFINITIONS+x}" == x || -n "$cics_resources" ]]; then
-        resource_environment=(-e "REKT_CICS_RESOURCE_DEFINITIONS=$cics_resources")
-    fi
-    if [[ "${rekt_commarea_pass:-false}" == true && -f "$REPO_ROOT/output/rekt/$estate/.commarea-closure.json" ]]; then
-        resource_environment+=(-e "REKT_COMMAREA_CLOSURE=/output/$estate/.commarea-closure.json")
-    fi
-    local vsam_definitions
-    vsam_definitions="$(rekt_vsam_definitions_for "$estate")"
-    [[ -z "$vsam_definitions" ]] || resource_environment+=(-e "REKT_VSAM_DEFINITIONS=$vsam_definitions")
-    local dependency_profile
-    dependency_profile="$(rekt_dependency_profile_for "$estate")"
-    if [[ -n "$dependency_profile" ]]; then
-        resource_environment+=(-e "REKT_DEPENDENCY_PROFILE=$dependency_profile")
-    fi
-    if [[ "${REKT_PLATFORM_CONTRACTS+x}" == x ]]; then
-        resource_environment+=(-e "REKT_PLATFORM_CONTRACTS=$(rekt_platform_contracts_for "$estate" container)")
-    fi
-    local sql_declarations
-    sql_declarations="$(rekt_sql_declarations_for "$estate")"
-    [[ -z "$sql_declarations" ]] || resource_environment+=(-e "REKT_SQL_DECLARATIONS=$sql_declarations")
-    if lma_cli rekt-evidence dependency-search-view \
-        --staging-root "$estate_staging" --relative-path "$rel_program" 2>>"$err_log"; then
-        [[ "${REKT_VERBOSE:-false}" != "true" ]] || echo "  Exporting dependencies: $rel_program"
-        run_rekt_logged "$err_log" container_exec "${resource_environment[@]}" -w "$work_dir" "$REKT_CONTAINER" java -jar /app/smojol-cli.jar dependency "$(basename "$rel_program")" \
-            --srcDir="$dependency_src_dir" --copyBooksDir="/source/.rekt-staging/$estate" \
-            --dialectJarPath=/app/dialect-idms.jar --dialect="$dialect" \
-            --export="/output/${rel_program}-deps.json" || export_status=$?
-    else
-        export_status=24
-    fi
-    # The subshell scopes the host-side contract and profile to this one helper call.
-    (
-        if [[ "${REKT_PLATFORM_CONTRACTS+x}" == x ]]; then
-            export REKT_PLATFORM_CONTRACTS="$(rekt_platform_contracts_for "$estate" host)"
-        fi
-        if [[ -n "$dependency_profile" ]]; then
-            export REKT_DEPENDENCY_PROFILE="$dependency_profile"
-        fi
-        if [[ -n "$sql_declarations" ]]; then
-            export REKT_SQL_DECLARATIONS="$sql_declarations"
-        else
-            unset REKT_SQL_DECLARATIONS
-        fi
-        lma_cli_run "$_LMA_CLI_ASSEMBLY" rekt-evidence write \
-            --source-root "$REPO_ROOT/source" --relative-path "$rel_program" \
-            --staging-root "$estate_staging" --output-root "$REPO_ROOT/output/rekt" \
-            --export-exit-code "$export_status"
-    ) || return 1
-    return "$export_status"
 }
 
 # One emit per estate, so each keeps its own copybooks, CICS definitions and platform contract.
@@ -3690,7 +3522,7 @@ starforge_host_paths() {
     fi
 }
 
-# The Starforge counterpart of export_rekt_dependencies: the same search view, staging and
+# Dependency export: the same search view, staging and
 # contracts, but the native export comes from Starforge's own parse (host paths, no container).
 starforge_export_dependencies() {
     local rel_program="$1" err_log="$2"
@@ -3743,29 +3575,6 @@ starforge_export_dependencies() {
             --export-exit-code "$export_status"
     ) || return 1
     return "$export_status"
-}
-
-# PARSER_ENGINE=both: output/rekt stays REKT's; Starforge's tree goes to output/starforge and the
-# model diff (both trees through the application's own readers) to output/starforge-diff.
-run_starforge_comparison() {
-    local programs_file="$1" tree="$REPO_ROOT/output/starforge" report="$REPO_ROOT/output/starforge-diff"
-    local folder status=0
-    local -a sources=()
-    # The diff names programs <folder>/<path>, so loose programs at the source/ root are left out.
-    while IFS= read -r folder; do
-        sources+=(--source "$REPO_ROOT/source/$folder")
-    done < <(grep / "$programs_file" | cut -d/ -f1 | LC_ALL=C sort -u)
-    if [[ ${#sources[@]} -eq 0 ]]; then
-        echo -e "  ${YELLOW}⚠️  No program folders under source/ to compare; Starforge comparison skipped.${NC}"
-        return 0
-    fi
-    rm -rf "$tree" "$report"
-    echo -e "  ${BLUE}Starforge: parsing in-process → output/starforge/${NC}"
-    starforge_cli emit "${sources[@]}" --out "$tree" || status=$?
-    (( status <= 1 )) || return 1
-    echo -e "  ${BLUE}Model diff: REKT vs Starforge → output/starforge-diff/model-diff.md${NC}"
-    starforge_cli diff-rekt --model --rekt "$REPO_ROOT/output/rekt" --starforge "$tree" \
-        "${sources[@]}" --out "$report" || return 1
 }
 
 native_activity_program() {
@@ -3876,11 +3685,7 @@ run_rekt_parse_impl() {
     fi
 
     validate_rekt_jcl_source || return 1
-    rekt_stage "Prepare sources (containers, preprocessing, staging)"
-    if [[ "$PARSER_ENGINE" != starforge ]]; then
-        detect_docker_api_version
-        ensure_rekt_containers || return 1
-    fi
+    rekt_stage "Prepare sources (preprocessing, staging)"
     ensure_lma_cli || return 1
 
     # Use the same exclusion policy for preprocessing, identity checks and staging.
@@ -4061,14 +3866,14 @@ run_rekt_parse_impl() {
         local estate_identity=""
         if ! estate_identity=$(REKT_SOURCE_TOP_LEVEL_ONLY="$estate_top_only" lma_cli rekt-source-identity \
             "$estate_dir" "$preprocessed_dir" "$shadowed_copybooks_file"); then
-            echo -e "${RED}❌ Source identity collisions in estate '$estate' prevent safe REKT staging.${NC}"
+            echo -e "${RED}❌ Source identity collisions in estate '$estate' prevent safe staging.${NC}"
             local -a _fields
             while IFS=$'\t' read -r -a _fields; do
                 [[ ${#_fields[@]} -lt 2 ]] && continue
                 case "${_fields[0]}" in
                     copybook-collision)
                         echo -e "  ${RED}copybook basename collision:${NC} ${_fields[1]}"
-                        echo -e "    ${YELLOW}REKT resolves COPY by name from one folder, and these copies differ.${NC}"
+                        echo -e "    ${YELLOW}The parser resolves COPY by name from one folder, and these copies differ.${NC}"
                         ;;
                     copybook-collision-users)
                         if [[ ${#_fields[@]} -gt 2 ]]; then
@@ -4166,32 +3971,6 @@ run_rekt_parse_impl() {
     staged_cbl=$(find "$staging_base" -type f \( -name "*.cbl" -o -name "*.CBL" -o -name "*.cob" -o -name "*.COB" \) | wc -l | tr -d ' ')
     staged_cpy=$(find "$staging_base" -type f \( -name "*.cpy" -o -name "*.CPY" \) | wc -l | tr -d ' ')
     echo -e "  ${BLUE}Staged: ${staged_cbl} program(s), ${staged_cpy} copybook(s) → source/.rekt-staging/<estate>/${NC}"
-
-    # Restart stale Docker Desktop bind mounts before they produce empty parser output.
-    if [[ "$staged_cbl" -gt 0 && "$PARSER_ENGINE" != starforge ]]; then
-        local staged_files staging_check
-        staged_files=$(cd "$staging_base" && find . -type f -print) || return 1
-        staging_check='while IFS= read -r path; do
-            if [ ! -f "/source/.rekt-staging/$path" ] || [ ! -r "/source/.rekt-staging/$path" ]; then
-                printf "Cannot read expected staged file: %s\n" "$path" >&2
-                exit 1
-            fi
-        done'
-        if ! container_exec -i "$REKT_CONTAINER" sh -c "$staging_check" <<< "$staged_files"; then
-            echo -e "  ${YELLOW}⚠️  Container can't read expected staging files — bind mount may be stale. Restarting $REKT_CONTAINER…${NC}"
-            if ! run_compose restart "$REKT_SERVICE"; then
-                echo -e "  ${RED}❌ Could not restart $REKT_CONTAINER.${NC}" >&2
-                return 1
-            fi
-            sleep 3
-            if ! container_exec -i "$REKT_CONTAINER" sh -c "$staging_check" <<< "$staged_files"; then
-                echo -e "  ${RED}❌ Container still can't see staging files after restart.${NC}"
-                echo -e "     Try: ${BLUE}docker compose down && docker compose up -d${NC} from the repo root."
-                return 1
-            fi
-            echo -e "  ${GREEN}✅ Container can read all expected staging files.${NC}"
-        fi
-    fi
 
     # Old evidence is preserved per source immediately before reparsing, never wiped
     # estate-wide. In particular, a failed run must not destroy unrelated artifacts.
@@ -4326,28 +4105,7 @@ run_rekt_parse_impl() {
         fi
     fi
 
-    # smojol resolves a program by filename and searches --srcDir recursively, so a
-    # source-relative path never matches and every nested program is reported missing.
-    # It is invoked by basename and its output is moved back to the nested layout, which
-    # the artifact locators and the v2-source-relative identity scheme depend on.
-    relocate_rekt_report() {
-        local flat_name="$1" nested_rel="$2" work_rel="$3"
-
-        local out_root="$REPO_ROOT/output/rekt"
-        local flat_path="$out_root/$work_rel/${flat_name}.report"
-        local nested_path="$out_root/${nested_rel}.report"
-        [[ -d "$flat_path" ]] || return 0
-
-        mkdir -p "$(dirname "$nested_path")"
-        if [[ -d "$nested_path" ]]; then
-            echo -e "${RED}Refusing to replace unpreserved report: $nested_path${NC}" >&2
-            return 1
-        fi
-        mv "$flat_path" "$nested_path"
-    }
-
-    # smojol can exit 0 without writing the AST or control flow, so its exit code alone
-    # would report a program as fully parsed when consumers will find no structure for it.
+    # A program counts as fully parsed only when its AST and control flow were written.
     rekt_structure_written() {
         local report="$REPO_ROOT/output/rekt/${1}.report"
         lma_cli rekt-diagnostics structure "$report"
@@ -4374,79 +4132,23 @@ run_rekt_parse_impl() {
         mkdir -p "$rel_output_dir"
         lma_cli rekt-evidence quarantine \
             --output-root "$REPO_ROOT/output/rekt" --relative-path "$rel_program" || return 1
-        local report_work_rel=".work/reports/$parser_run_identity/$rel_program"
-        mkdir -p "$REPO_ROOT/output/rekt/$report_work_rel"
         : > "$err_log"
         local parse_outcome="Failed"
-        # The CLI resolves program names recursively by basename. Give it exactly one
-        # program rather than allowing a same-named source in another estate to win.
-        local parser_program_dir="$estate_staging/.parser-input/$rel_program"
-        mkdir -p "$parser_program_dir"
-        cp "$cbl_file" "$parser_program_dir/$fname" || return 1
-        local parser_src_dir="/source/.rekt-staging/$estate/.parser-input/$rel_program"
-        local parser_copybooks_dir="/source/.rekt-staging/$estate"
-        local -a platform_environment=()
-        if [[ "${REKT_PLATFORM_CONTRACTS+x}" == x ]]; then
-            platform_environment=(-e "REKT_PLATFORM_CONTRACTS=$(rekt_platform_contracts_for "$estate" container)")
-        fi
-        local rekt_dialect
-        rekt_dialect="$(rekt_dialect_for "$cbl_file")"
         local stub_warnings=""
         if [[ -s "$generated_stubs_file" ]]; then
             stub_warnings=$(lma_cli doctor-report stub-warnings "$cbl_file" "$generated_stubs_file")
         fi
 
         # Starforge has no fallback modes: it parsed the whole estate up front, recovering per statement.
-        if [[ "$PARSER_ENGINE" == starforge ]]; then
-            if starforge_place_report "$starforge_tree" "$rel_program" "$err_log" \
-                && rekt_structure_written "$rel_program"; then
-                parse_outcome="Full"
-            fi
-        # Attempt 1: Standard dialect (handles CICS, SQL, standard COBOL)
-        elif run_rekt_logged "$err_log" container_exec "${platform_environment[@]}" "$REKT_CONTAINER" env REKT_ALLOW_MISSING_COPYBOOKS=true java -jar /app/smojol-cli.jar run "$fname" \
-            --commands="BUILD_BASE_ANALYSIS WRITE_FLOW_AST WRITE_CFG WRITE_DATA_STRUCTURES" \
-            --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-            --dialectJarPath=/app/dialect-idms.jar --dialect="$rekt_dialect" \
-            --reportDir="/output/$report_work_rel" \
-            --generation=PROGRAM && rekt_structure_written "$report_work_rel/$fname"; then
+        if starforge_place_report "$starforge_tree" "$rel_program" "$err_log" \
+            && rekt_structure_written "$rel_program"; then
             parse_outcome="Full"
-        else
-            # Attempt 2: Retry without dialect JAR (for IMS/DL/I and other dialects)
-            if run_rekt_logged "$err_log" container_exec "${platform_environment[@]}" "$REKT_CONTAINER" env REKT_ALLOW_MISSING_COPYBOOKS=true java -jar /app/smojol-cli.jar run "$fname" \
-                --commands="BUILD_BASE_ANALYSIS WRITE_FLOW_AST WRITE_CFG WRITE_DATA_STRUCTURES" \
-                --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-                --reportDir="/output/$report_work_rel" \
-                --generation=PROGRAM && rekt_structure_written "$report_work_rel/$fname"; then
-                parse_outcome="NoDialect"
-            else
-                # Attempt 3: Raw AST only (tolerates more parse errors)
-                if run_rekt_logged "$err_log" container_exec "${platform_environment[@]}" "$REKT_CONTAINER" env REKT_ALLOW_MISSING_COPYBOOKS=true java -jar /app/smojol-cli.jar run "$fname" \
-                    --commands="WRITE_RAW_AST" \
-                    --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-                    --reportDir="/output/$report_work_rel" \
-                    --generation=PROGRAM; then
-                    parse_outcome="RawAst"
-                else
-                    # Also try validate (may report warnings but still useful)
-                    run_rekt_logged "$err_log" container_exec "$REKT_CONTAINER" java -jar /app/smojol-cli.jar validate "$fname" \
-                        --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-                        --dialectJarPath=/app/dialect-idms.jar --dialect="$rekt_dialect" || true
-                fi
-            fi
         fi
-
-        # Relocated per program rather than after the loop, so two programs sharing a
-        # basename cannot overwrite each other's flat report.
-        relocate_rekt_report "$fname" "$rel_program" "$report_work_rel" || return 1
 
         # Dependency evidence is independent of structural success. Always export,
         # including recovered/raw/failed parses, and preserve the exporter diagnostics.
         local dep_ok=false
-        if [[ "$PARSER_ENGINE" == starforge ]]; then
-            starforge_export_dependencies "$rel_program" "$err_log" && dep_ok=true
-        elif export_rekt_dependencies "$rel_program" "$err_log" "/output/$report_work_rel" "$rekt_dialect"; then
-            dep_ok=true
-        fi
+        starforge_export_dependencies "$rel_program" "$err_log" && dep_ok=true
         if [[ "$parse_outcome" == "Failed" ]]; then
             if [[ "$dep_ok" == true ]]; then
                 parse_outcome="DepsOnly"
@@ -4540,7 +4242,7 @@ run_rekt_parse_impl() {
     local parse_total=${#parse_queue[@]} parse_progress="$parse_results/progress-parse"
     mkdir -p "$parse_progress"
     local starforge_tree="$REPO_ROOT/output/rekt/.work/starforge-$parser_run_identity"
-    if [[ "$PARSER_ENGINE" == starforge ]] && (( parse_total > 0 )); then
+    if (( parse_total > 0 )); then
         rekt_stage "Starforge parse (${#rekt_estates[@]} estate(s), in-process)"
         ensure_starforge_cli && run_starforge_emit "$starforge_tree" "${rekt_estates[@]}" || {
             rm -rf "$parse_results" "$starforge_tree"
@@ -4752,19 +4454,6 @@ run_rekt_parse_impl() {
     scan_rekt_jcl || { rm -f "$rekt_programs_file"; return 1; }
     rekt_stage_end
 
-    local starforge_comparison=""
-    if [[ "$PARSER_ENGINE" == both ]]; then
-        rekt_stage "Starforge comparison"
-        # Diagnostic only: REKT's output is already in place, so a failed comparison is reported, not fatal.
-        if run_starforge_comparison "$rekt_programs_file"; then
-            starforge_comparison="no unexplained differences"
-        elif [[ -f "$REPO_ROOT/output/starforge-diff/model-diff.md" ]]; then
-            starforge_comparison="unexplained differences found"
-        else
-            echo -e "  ${YELLOW}⚠️  Starforge comparison failed; REKT output is unaffected.${NC}"
-        fi
-        rekt_stage_end
-    fi
     rm -f "$rekt_programs_file"
 
     echo -e "\n${GREEN}  Parsed: $succeeded succeeded ($skipped from cache), $failed failed${NC}"
@@ -4778,7 +4467,7 @@ run_rekt_parse_impl() {
     if [[ "$degraded" -gt 0 ]]; then
         echo -e "${YELLOW}  ⚠️  ${degraded} program(s) parsed with reduced fidelity (partial / dependencies-only / raw AST):${NC}"
         echo -e "${YELLOW}     ${degraded_files}${NC}"
-        echo -e "${YELLOW}      These usually mean missing copybooks or smojol parser limitations.${NC}"
+        echo -e "${YELLOW}      These usually mean missing copybooks or code Starforge could not read (./doctor.sh teach-parser).${NC}"
         echo -e "${YELLOW}      Inspect: output/rekt/<program>.parse.log${NC}"
     fi
     if [[ -s "$missing_report" ]]; then
@@ -4796,9 +4485,6 @@ run_rekt_parse_impl() {
         echo -e "${YELLOW}  or reference missing copybooks. Check with: grep 'EXEC DLI' source/<file>${NC}"
     fi
     echo -e "${BLUE}  Output: output/rekt/${NC}"
-    if [[ -n "$starforge_comparison" ]]; then
-        echo -e "${BLUE}  Starforge comparison ($starforge_comparison): output/starforge-diff/model-diff.md${NC}"
-    fi
 }
 
 validate_rekt_jcl_source() {
@@ -4860,7 +4546,7 @@ run_rekt_ingest_impl() {
     fi
     rekt_stage "Graph ingest"
     detect_docker_api_version
-    ensure_rekt_containers neo4j-only || return 1
+    ensure_neo4j_container || return 1
 
     local db_path
     db_path="$(get_migration_db_path)"
@@ -4947,11 +4633,11 @@ run_rekt_full_impl() {
 
 run_rekt_status() {
     echo -e "${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║   Cobol-REKT Status                                         ║${NC}"
+    echo -e "${CYAN}║   Parse and graph status                                    ║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
 
     # Check containers
-    local containers=("$NEO4J_CONTAINER" "$REKT_CONTAINER")
+    local containers=("$NEO4J_CONTAINER")
     for c in "${containers[@]}"; do
         local state
         state=$(docker inspect --format='{{.State.Status}}' "$c" 2>/dev/null || echo "not found")
@@ -4980,7 +4666,7 @@ run_rekt_status() {
     # rekt output files
     local json_count
     json_count=$(find "$REPO_ROOT/output/rekt" -name "*.json" 2>/dev/null | wc -l | tr -d ' ')
-    echo -e "  ${BLUE}Rekt JSON exports: ${json_count} files in output/rekt/${NC}"
+    echo -e "  ${BLUE}Parse output: ${json_count} JSON files in output/rekt/${NC}"
 
     echo -e "\n  ${BLUE}Ports:${NC}"
     echo -e "    Neo4j: http://localhost:$NEO4J_HTTP_PORT (bolt://localhost:$NEO4J_BOLT_PORT)"
