@@ -311,7 +311,8 @@ show_usage() {
     echo -e "  ${GREEN}--include-callees${NC}    Also convert everything the selection CALLs"
     echo -e "  ${GREEN}--language L${NC}         Java or CSharp (skips the interactive prompt)"
     echo -e "  ${GREEN}--java-framework F${NC}   Spring or Quarkus (selects Java)"
-    echo -e "  ${GREEN}--dry-run${NC}            Show what would convert, call no model"
+    echo -e "  ${GREEN}--dry-run${NC}            Show what would convert (assisted labels, counts, top reasons), call no model"
+    echo -e "  ${GREEN}--reconvert-all${NC}      Convert again programs unchanged since their last conversion"
     echo -e "  ${GREEN}--clean-output${NC}       Clear the target output folder first"
     echo ""
     echo -e "  Copybooks are always included; they are never selected directly."
@@ -5270,7 +5271,40 @@ show_dry_run() {
     fi
     echo ""
     echo -e "  ${BLUE}All copybooks are included regardless of selection.${NC}"
+    show_dry_run_plan
     echo -e "  Remove ${GREEN}--dry-run${NC} to convert."
+    echo ""
+}
+
+# The assisted labels this run would give, from the parser evidence on disk, and which programs
+# are unchanged since an earlier run of the same target. No model, no files written.
+show_dry_run_plan() {
+    local mode="${CONVERSION_DEPENDENCY_MODE:-$(resolve_runtime_setting CONVERSION_DEPENDENCY_MODE assisted)}"
+    if [[ "$mode" != "assisted" ]]; then
+        echo -e "  Dependency mode: ${GREEN}$mode${NC} (labels are shown for the default assisted mode only)"
+        return 0
+    fi
+    local facts="$REPO_ROOT/output/rekt"
+    if [[ ! -d "$facts" ]]; then
+        echo -e "  ${YELLOW}No parser evidence yet: run ${GREEN}./doctor.sh rekt-parse${YELLOW} to see the labels.${NC}"
+        return 0
+    fi
+    local lang_dir="java" target="Java/${JAVA_FRAMEWORK:-Quarkus}"
+    if [[ "${TARGET_LANGUAGE:-Java}" == "CSharp" ]]; then lang_dir="csharp"; target="C#"; fi
+    local args=(dependency-plan --source "$(conversion_source_dir)" --facts "$facts" --target "$target")
+    [[ -d "$REPO_ROOT/output/$lang_dir" ]] && args+=(--record "$REPO_ROOT/output/$lang_dir")
+    [[ -n "${PROGRAM_SELECTION:-}" ]] && args+=(--programs "$PROGRAM_SELECTION")
+    [[ "${CONVERSION_RECONVERT_ALL:-}" == "true" ]] && args+=(--reconvert-all)
+    echo ""
+    echo -e "  ${BOLD}Assisted labels (from parser evidence):${NC}"
+    local listing
+    # The CLI logs start-up lines; the plan lines are the ones worth showing.
+    if listing=$(cd "$REPO_ROOT" && "$DOTNET_CMD" run --project CobolToQuarkusMigration.csproj -- "${args[@]}" 2>&1); then
+        printf '%s\n' "$listing" | grep -E '^(Assisted conversion|  [^ ]|Strict mode|No model)' | sed 's/^/  /'
+    else
+        echo -e "  ${YELLOW}Could not plan the labels:${NC}"
+        printf '%s\n' "$listing" | grep -v '^\s*$' | tail -3 | sed 's/^/    /'
+    fi
     echo ""
 }
 
@@ -5327,6 +5361,8 @@ main() {
                 INCLUDE_CALLEES=true; shift ;;
             --dry-run)
                 DRY_RUN=true; shift ;;
+            --reconvert-all)
+                export CONVERSION_RECONVERT_ALL=true; shift ;;
             --clean-output)
                 CLEAN_OUTPUT=true; shift ;;
             --language|--target-language)
