@@ -147,17 +147,8 @@ async Task CleanupStaleRunsAsync()
 		await using var connection = new SqliteConnection($"Data Source={dbPath}");
 		await connection.OpenAsync();
 
-		// Mark runs that have been "Running" for more than 1 hour as "Cancelled"
-		// This handles crashed processes that didn't update their status
-		await using var command = connection.CreateCommand();
-		command.CommandText = @"
-			UPDATE runs 
-			SET status = 'Cancelled', 
-			    completed_at = datetime('now')
-			WHERE status = 'Running' 
-			AND datetime(started_at) < datetime('now', '-1 hour')";
-		
-		var affected = await command.ExecuteNonQueryAsync();
+		var affected = await McpChatWeb.Services.StaleRunCleanup.CancelStaleAsync(connection,
+			McpChatWeb.Services.RepositoryRoot.Resolve(), DateTime.UtcNow, McpChatWeb.Services.StaleRunCleanup.QuietFor);
 		if (affected > 0)
 		{
 			Console.WriteLine($"🧹 Cleaned up {affected} stale run(s) that were stuck in 'Running' status");
@@ -1446,15 +1437,8 @@ app.MapPost("/api/runs/cleanup-stale", async () =>
 		await using var connection = new SqliteConnection($"Data Source={dbPath}");
 		await connection.OpenAsync();
 
-		await using var command = connection.CreateCommand();
-		command.CommandText = @"
-			UPDATE runs 
-			SET status = 'Cancelled', 
-			    completed_at = datetime('now')
-			WHERE status = 'Running' 
-			AND datetime(started_at) < datetime('now', '-1 hour')";
-
-		var affected = await command.ExecuteNonQueryAsync();
+		var affected = await McpChatWeb.Services.StaleRunCleanup.CancelStaleAsync(connection,
+			McpChatWeb.Services.RepositoryRoot.Resolve(), DateTime.UtcNow, McpChatWeb.Services.StaleRunCleanup.QuietFor);
 		Console.WriteLine($"🧹 Cleaned up {affected} stale run(s)");
 		return Results.Ok(new { success = true, cleanedUp = affected });
 	}
