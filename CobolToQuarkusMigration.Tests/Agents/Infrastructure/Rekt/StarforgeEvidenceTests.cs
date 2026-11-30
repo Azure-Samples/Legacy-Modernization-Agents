@@ -271,6 +271,36 @@ public sealed class StarforgeEvidenceTests : RektEvidenceFixture
             .Equal("CONTROL: DECLARE TABLE differs from CREATE TABLE at DDL.jcl:6: column ID CHAR(8) vs CHAR(10)");
     }
 
+    private const string SetAndIndicatorProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 WS-ID PIC X(8).
+               01 WS-NUM PIC S9(9) COMP.
+               01 WS-IND PIC S9(4) COMP.
+               PROCEDURE DIVISION.
+                   EXEC SQL SELECT ID INTO :WS-ID INDICATOR :WS-IND
+                            FROM CONTROL WHERE ID = :WS-ID WITH UR END-EXEC.
+                   EXEC SQL SET :WS-NUM = IDENTITY_VAL_LOCAL() END-EXEC.
+                   EXEC SQL SET CURRENT DEGREE = 'ANY' END-EXEC.
+                   GOBACK.
+        """;
+
+    [Fact]
+    public void SqlSetAndIndicatorVariables_AreBound_AndComplete()
+    {
+        Write("estate/PROG.cbl", SetAndIndicatorProgram + "\n");
+        var catalog = Write("sql/CONTROL.cpy", SqlCatalog + "\n");
+        var document = Export([catalog]);
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        Objects(FirstStatement(document, "SELECT")["resourceBindings"])
+            .Where(item => (string?)item["kind"] == "SQL_HOST_VARIABLE").Select(item => (string?)item["name"])
+            .Should().Equal("WS-ID", "WS-IND");
+        Problems(Gate(sqlDeclarations: catalog)).Should().BeEmpty();
+    }
+
     [Fact]
     public void SqlCatalogThatIsNotConfigured_IsRejected()
     {

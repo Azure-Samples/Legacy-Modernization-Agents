@@ -106,7 +106,7 @@ public static partial class RektEvidence
             .SelectMany(child => NativeSqlReferences(child, rule)).ToList();
     }
 
-    private static readonly string[] SqlOperations = ["DECLARE", "SELECT", "INSERT", "UPDATE", "DELETE", "OPEN", "FETCH", "CLOSE", "COMMIT", "ROLLBACK"];
+    private static readonly string[] SqlOperations = ["DECLARE", "SELECT", "INSERT", "UPDATE", "DELETE", "OPEN", "FETCH", "CLOSE", "COMMIT", "ROLLBACK", "SET"];
 
     internal static bool NativeSqlStatementBound(JsonNode? statement)
     {

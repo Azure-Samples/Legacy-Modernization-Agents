@@ -88,15 +88,20 @@ internal sealed class NativeSql
 {
     private static readonly HashSet<string> Operations = new(StringComparer.Ordinal)
     {
-        "DECLARE", "SELECT", "INSERT", "UPDATE", "DELETE", "OPEN", "FETCH", "CLOSE", "COMMIT", "ROLLBACK",
+        "DECLARE", "SELECT", "INSERT", "UPDATE", "DELETE", "OPEN", "FETCH", "CLOSE", "COMMIT", "ROLLBACK", "SET",
     };
+
+    // SET forms with a meaning of their own: a host-variable assignment, or a special register
+    // (https://www.ibm.com/docs/en/db2-for-zos/13?topic=statements-set). SET CONNECTION and the like stay unsupported.
+    private static readonly HashSet<string> SetTargets = new(StringComparer.Ordinal) { "CURRENT", "SCHEMA", "PATH" };
 
     // Db2 for z/OS built-in functions (https://www.ibm.com/docs/en/db2-for-zos/13?topic=functions-built-in);
     // a call to anything else is a user-defined function this exporter cannot bind.
     private static readonly HashSet<string> Builtins = new(StringComparer.Ordinal)
     {
         "ABS", "AVG", "BIGINT", "CAST", "CEILING", "CHAR", "COALESCE", "CONCAT", "COUNT", "COUNT_BIG", "DATE", "DAY", "DAYS",
-        "DEC", "DECIMAL", "DIGITS", "DOUBLE", "FLOAT", "FLOOR", "HEX", "HOUR", "IFNULL", "INT", "INTEGER", "LCASE", "LEFT",
+        "DEC", "DECIMAL", "DIGITS", "DOUBLE", "FLOAT", "FLOOR", "HEX", "HOUR", "IDENTITY_VAL_LOCAL", "IFNULL", "INT",
+        "INTEGER", "LCASE", "LEFT",
         "LENGTH", "LOCATE", "LOWER", "LTRIM", "MAX", "MICROSECOND", "MIN", "MINUTE", "MOD", "MONTH", "NULLIF", "POSITION",
         "POWER", "REAL", "REPEAT", "REPLACE", "RIGHT", "ROUND", "RTRIM", "SECOND", "SIGN", "SMALLINT", "SPACE", "SQRT",
         "STRIP", "SUBSTR", "SUBSTRING", "SUM", "TIME", "TIMESTAMP", "TIMESTAMP_FORMAT", "TO_CHAR", "TO_DATE", "TRIM",
@@ -348,8 +353,16 @@ internal sealed class NativeSql
             throw new Problem("operation");
         }
 
+        if (sql.StatementKind == SqlStatementKind.Set && !(t.Count > 1
+                && (t[1].Kind == SKind.Host || t[1].Kind == SKind.LeftParen && t.Count > 2 && t[2].Kind == SKind.Host
+                    || t[1].Kind == SKind.Word && SetTargets.Contains(t[1].Text))))
+        {
+            throw new Problem("set:" + (t.Count > 1 ? t[1].Text : string.Empty));
+        }
+
         string Text(SToken token) => block[token.Start..token.End];
         JsonNode Leaf(int i) => NativeSyntax.Token(Text(t[i]));
+        var leaves = Enumerable.Range(0, t.Count).SelectMany(i => Pieces(Text(t[i]), t[i])).Select(NativeSyntax.Token).ToList();
         var tables = new Dictionary<int, int>();
         for (var k = 0; k < sql.TableTokens.Count; k++)
         {
@@ -392,12 +405,19 @@ internal sealed class NativeSql
 
             if (t[i].Kind == SKind.Host)
             {
-                if (t[i].Indicator is not null || (i + 1 < t.Count && t[i + 1].Kind == SKind.Dot) || Text(t[i]).Contains(' '))
+                if (i + 1 < t.Count && t[i + 1].Kind == SKind.Dot)
                 {
                     throw new Problem("host-variable:" + t[i].Text);
                 }
 
-                body.Add(NativeSyntax.Node("SqlHostVariable", [Leaf(i)]));
+                var pieces = Pieces(Text(t[i]), t[i]);
+                body.Add(NativeSyntax.Node("SqlHostVariable", [NativeSyntax.Token(pieces[0])]));
+                if (pieces.Count > 1)
+                {
+                    body.AddRange(pieces.Skip(1).SkipLast(1).Select(NativeSyntax.Token));
+                    body.Add(NativeSyntax.Node("SqlIndicatorVariable", [NativeSyntax.Token(pieces[^1])]));
+                }
+
                 i++;
                 continue;
             }
@@ -444,13 +464,39 @@ internal sealed class NativeSql
         }
 
         return new Built(
-            roots.Root(NativeSyntax.Node("SqlStatement", Enumerable.Range(0, t.Count).Select(Leaf)), start, stop, what),
+            roots.Root(NativeSyntax.Node("SqlStatement", leaves), start, stop, what),
             roots.Root(NativeSyntax.Node("SqlSyntax", semantic), start, stop, what),
             declaration is null ? null : (JsonObject)declaration.DeepClone(),
             declared,
             operation,
             block[t[0].Start..t[^1].End],
             start);
+    }
+
+    // A token's leaves. A host variable with an indicator (:hv:ind or :hv INDICATOR :ind) is one token, split here
+    // into the host variable, the INDICATOR keyword and the indicator; a blank inside a name is not exported.
+    private static List<string> Pieces(string text, SToken token)
+    {
+        if (token.Kind != SKind.Host)
+        {
+            return [text];
+        }
+
+        if (token.Indicator is null)
+        {
+            return text.Any(char.IsWhiteSpace) ? throw new Problem("host-variable:" + token.Text) : [text];
+        }
+
+        var at = text.IndexOf(':', 1);
+        var pieces = text[..at].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToList();
+        pieces.Add(text[at..]);
+        if (pieces.Any(p => p.Any(char.IsWhiteSpace)) || pieces.Count > 3
+            || pieces.Count == 3 && !pieces[1].Equals("INDICATOR", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new Problem("host-variable:" + token.Text);
+        }
+
+        return pieces;
     }
 
     // The token indexes naming a cursor: after DECLARE, OPEN or CLOSE, the FETCH source and WHERE CURRENT OF.

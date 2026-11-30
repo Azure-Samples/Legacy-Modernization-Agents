@@ -501,6 +501,41 @@ public sealed class NativeExportTests : IDisposable
         Diagnostics(Export(sql: [first, other])).Should().Equal("starforge-unsupported:sql:DELETE:relation-ambiguous:PROD.ORDERS");
     }
 
+    [Fact]
+    public void SqlIndicatorVariables_BindBothVariables_AndSplitIntoLeaves()
+    {
+        Main([Fixed.A("01 WS-ID PIC X(8)."), Fixed.A("01 WS-IND PIC S9(4) COMP."), .. CursorStorage[1..]],
+            ["EXEC SQL SELECT ID INTO :WS-ID INDICATOR :WS-IND", "FROM CONTROL FETCH FIRST 1 ROW ONLY END-EXEC.",
+             "EXEC SQL FETCH C1 INTO :WS-ID:WS-IND END-EXEC.", "GOBACK."]);
+
+        var document = Export();
+
+        Diagnostics(document).Should().BeEmpty();
+        var select = Statement(document, "SELECT");
+        Names(Bindings(select, "SQL_HOST_VARIABLE")).Should().Equal("WS-ID", "WS-IND");
+        NativeSql.Leaves(select["syntax"]).Should().ContainInOrder(":WS-ID", "INDICATOR", ":WS-IND");
+        var fetch = Statement(document, "FETCH");
+        Names(Bindings(fetch, "SQL_HOST_VARIABLE")).Should().Equal("WS-ID", "WS-IND");
+        NativeSql.Leaves(fetch["syntax"]).Should().ContainInOrder(":WS-ID", ":WS-IND");
+    }
+
+    [Fact]
+    public void SqlSet_OfHostVariablesAndSpecialRegisters_IsExported_AndOtherSetFormsAreRefused()
+    {
+        Main([Fixed.A("01 WS-NUM PIC S9(9) COMP."), Fixed.A("01 WS-TS PIC X(26).")],
+            ["EXEC SQL SET :WS-NUM = IDENTITY_VAL_LOCAL() END-EXEC.", "EXEC SQL SET (:WS-NUM, :WS-TS)", "= (1, CURRENT TIMESTAMP) END-EXEC.",
+             "EXEC SQL SET CURRENT PACKAGESET = 'PK1' END-EXEC.", "EXEC SQL SET CONNECTION LOC2 END-EXEC.", "GOBACK."]);
+
+        var document = Export();
+
+        Diagnostics(document).Should().Equal("starforge-unsupported:sql:SET:set:CONNECTION");
+        var sets = Enumerable.Range(0, 3).Select(i => Statement(document, "SET", i)).ToList();
+        document["dependencyDialectStatements"]!.AsArray().Count(s => (string?)s!["operation"] == "SET").Should().Be(3);
+        Names(Bindings(sets[0], "SQL_HOST_VARIABLE")).Should().Equal("WS-NUM");
+        Names(Bindings(sets[1], "SQL_HOST_VARIABLE")).Should().Equal("WS-NUM", "WS-TS");
+        Bindings(sets[2], "SQL_HOST_VARIABLE").Should().BeEmpty();
+    }
+
     private static readonly string[] CursorStorage =
         [Fixed.A("01 WS-ID PIC X(8)."), Fixed.A("EXEC SQL DECLARE C1 CURSOR FOR SELECT ID FROM CONTROL"), Fixed.A("END-EXEC.")];
 
