@@ -33,6 +33,19 @@ paths. Do not silence missing implementations with no-ops, empty successful
 results, discarded status codes or removed business logic. Compilation alone
 does not establish behavioral equivalence.
 
+## SECTION: Focused
+
+This request is focused, and its reply format replaces the one above. Gaps lists what the
+parity check found missing. SourceExcerpt holds only the COBOL lines those gaps refer to,
+each run headed by its line numbers. Files holds a view of each Java file: package, imports,
+fields and member signatures, with full bodies only for members related to the gaps; other
+bodies show as `{ /* body omitted */ }`. Return a JSON object whose keys are some of the Files
+keys. Each value is Java code to merge into that file: any new import lines first, then
+complete declarations of the fields, methods, constructors or nested types you add or change
+in the primary class. A declaration with the same name (and, for methods, the same parameter
+types) replaces the existing one; any other is added. Leave out unchanged members and never
+return an omitted body.
+
 ## SECTION: User
 
 {{Request}}

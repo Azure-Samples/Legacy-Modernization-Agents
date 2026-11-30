@@ -1410,6 +1410,9 @@ internal static class Program
             parityRepair.MaxConcurrentRepairs = ppVal;
         Environment.SetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable,
             Math.Max(1, parityRepair.MaxConcurrentRepairs).ToString(CultureInfo.InvariantCulture));
+        if (Environment.GetEnvironmentVariable("PARITY_REPAIR_FOCUS_MIN_TOKENS") is { Length: > 0 } focusTokens
+            && int.TryParse(focusTokens, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ftVal) && ftVal >= 0)
+            parityRepair.FocusedPromptMinTokens = ftVal;
 
         // ── Speed-profile overrides for ChunkingSettings ────────────────────
         var chunkingSettings = settings.ChunkingSettings ??= new ChunkingSettings();

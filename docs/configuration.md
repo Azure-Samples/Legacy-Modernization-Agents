@@ -186,12 +186,13 @@ Parity repair (programs below the parity threshold) has its own limit:
 ```json
 {
   "ParityRepair": {
-    "MaxConcurrentRepairs": 4      // Programs repaired at the same time; 1 = one at a time
+    "MaxConcurrentRepairs": 4,     // Programs repaired at the same time; 1 = one at a time
+    "FocusedPromptMinTokens": 15000 // Larger Java repair prompts send only the gaps and related code
   }
 }
 ```
 
-`PARITY_REPAIR_MAX_PARALLEL` overrides it. Repair calls share the same rate limiter as conversion, so a higher value only helps when the quota has room. See [Conversion parity](conversion-parity-validation.md#configuration).
+`PARITY_REPAIR_MAX_PARALLEL` and `PARITY_REPAIR_FOCUS_MIN_TOKENS` override them. Repair calls share the same rate limiter as conversion, so a higher value only helps when the quota has room. See [Conversion parity](conversion-parity-validation.md#configuration).
 
 ## Smart Chunking (Large Files)
 

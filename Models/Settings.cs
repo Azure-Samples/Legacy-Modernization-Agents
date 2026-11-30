@@ -466,6 +466,13 @@ public class ParityRepairSettings
 {
     /// <summary>Programs repaired at the same time; 1 repairs one at a time. Override: PARITY_REPAIR_MAX_PARALLEL.</summary>
     public int MaxConcurrentRepairs { get; set; } = 4;
+
+    /// <summary>
+    /// Whole-file prompts at or above this estimated token count are replaced by a prompt holding
+    /// only the gaps and the code they refer to. Smaller programs keep the whole-file prompt.
+    /// Override: PARITY_REPAIR_FOCUS_MIN_TOKENS.
+    /// </summary>
+    public int FocusedPromptMinTokens { get; set; } = 15_000;
 }
 
 /// <summary>

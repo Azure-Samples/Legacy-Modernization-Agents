@@ -212,6 +212,8 @@ Each run writes `conversion-parity.json` beside the generated code and appends a
 
 For a failing source with available authoritative COBOL, the repair agent receives that source, its generated files and the measured gaps. It must return exactly those file keys, preserving identities and existing APIs. Related compiler context is read-only. Missing copybook definitions must not be invented to improve a score or satisfy compilation.
 
+For large Java programs the prompt is focused. Instead of the whole COBOL and the whole Java, it holds the gaps, only the COBOL lines they refer to (the missing paragraphs and the paragraphs that PERFORM them, the declarations of missing fields with their group items, and the paragraphs with the missing CALLs or SQL tables), and a view of each Java file: package, imports, fields and method signatures, with full bodies only for methods whose names or comments match those paragraphs. The model returns only the members it adds or changes, and the host merges them into the whole files before the usual checks. Small programs (whole-file prompt under `ParityRepair.FocusedPromptMinTokens`, default 15000 estimated tokens), C# output, compile repair, and cases where the slice cannot be built (for example a stub or an enum) still send whole files. Each repair logs both prompt sizes and records them as a `parity_repair_prompt` event in the run metrics.
+
 Candidates are accepted only after deterministic revalidation shows increased code coverage without losing coverage on another axis. Comment-only name additions do not establish improvement. Rejected candidates leave the original files intact; interrupted writes restore the originals. The report records attempts, accepted repairs and rejection notes.
 
 After compiler repairs, parity is measured again from the files actually on disk. Repair history is retained, but the final score is never copied from the pre-build measurement. A successful compiler cannot turn a missing, diagnostic-only or conflicting conversion into a completed migration.
@@ -224,6 +226,7 @@ After compiler repairs, parity is measured again from the files actually on disk
 | `ON_LOW_SCORE` | `warn` | `warn` reports only. `stop` additionally sets exit code `4`. |
 | `PARITY_REPAIR_MAX_ROUNDS` | `2` | Maximum repair attempts per source; `0` measures only. A rejected or empty answer uses an attempt, and the next attempt is told why. Invalid or negative repair limits are rejected. |
 | `PARITY_REPAIR_MAX_PARALLEL` | `4` | Programs repaired at the same time (`ParityRepair.MaxConcurrentRepairs` in `Config/appsettings.json`). `1` repairs one at a time. Each program's repair and recheck touch only its own files, and the report keeps program order. |
+| `PARITY_REPAIR_FOCUS_MIN_TOKENS` | `15000` | Whole-file repair prompts at or above this many estimated tokens are replaced by a focused prompt for Java (`ParityRepair.FocusedPromptMinTokens`). Set it very high to always send whole files. |
 
 Under `stop`, the migration pipeline also rejects sources that could not be evaluated. Missing evidence is not a pass. Missing or diagnostic-only conversions fail completion even under `warn`; the policy controls structural-score acceptance, not whether source coverage may be silently omitted.
 

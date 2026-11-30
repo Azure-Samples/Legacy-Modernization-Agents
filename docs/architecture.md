@@ -319,7 +319,7 @@ Every agent that calls the model derives from `AgentBase` (`Agents/Infrastructur
 
 ### ParityRepairAgent
 - **Purpose:** Close gaps the deterministic parity check found between the COBOL and the generated code.
-- **Inputs:** The COBOL source, the generated files, the measured gaps and read-only compiler context.
+- **Inputs:** The COBOL source, the generated files, the measured gaps and read-only compiler context. For large Java programs only the gaps, the COBOL lines they name and a Java view (signatures, plus full bodies of related methods) are sent; the reply's members are merged into the whole files.
 - **Outputs:** Replacement files, accepted only when rescoring shows higher coverage without loss on another axis. Limited by `PARITY_REPAIR_MAX_ROUNDS` (`0` measures only); a rejected or empty answer uses up one attempt and the next attempt is told why (`PreviousAttempt`). See [Conversion parity](conversion-parity-validation.md#bounded-repair-and-final-measurement).
 
 ### ParserTeachAgent

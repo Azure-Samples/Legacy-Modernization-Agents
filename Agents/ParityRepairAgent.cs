@@ -37,9 +37,34 @@ public sealed class ParityRepairAgent : AgentBase
             {
                 ["Framework"] = JavaGeneration.Framework(Settings?.ConversionSettings)
             });
+        var full = JsonSerializer.Serialize(request);
+        var minimumTokens = Settings?.ParityRepair?.FocusedPromptMinTokens ?? ParityRepairFocus.DefaultMinimumPromptTokens;
+        var focus = ParityRepairFocus.TryBuild(request, full, minimumTokens, out var wholeFileReason);
+        if (focus is null)
+        {
+            Logger.LogDebug("Parity repair for {Program} sends whole files: {Reason}", request.Program, wholeFileReason);
+        }
+        else
+        {
+            system += "\n" + PromptLoader.LoadSectionValidated("ParityRepair", "Focused", new Dictionary<string, string>());
+            Logger.LogInformation(
+                "Parity repair for {Program} sends a focused prompt: ~{Focused} tokens instead of ~{Full} ({Saved}% smaller). COBOL paragraphs: {Paragraphs}. Full Java methods: {Methods}.",
+                request.Program, focus.FocusedTokens, focus.FullTokens,
+                100 - focus.FocusedTokens * 100 / Math.Max(1, focus.FullTokens),
+                focus.Paragraphs.Count == 0 ? "none" : string.Join(", ", focus.Paragraphs),
+                focus.FullMethods.Count == 0 ? "none" : string.Join(", ", focus.FullMethods));
+        }
+        MetricsSink.EmitAmbient(new
+        {
+            Event = "parity_repair_prompt",
+            Program = request.Program,
+            Mode = focus is null ? "whole-file" : "focused",
+            FullTokens = focus?.FullTokens ?? TokenHelper.EstimateTokens(full),
+            SentTokens = focus?.FocusedTokens ?? TokenHelper.EstimateTokens(full),
+        });
         var user = PromptLoader.LoadSectionValidated("ParityRepair", "User", new Dictionary<string, string>
         {
-            ["Request"] = JsonSerializer.Serialize(request)
+            ["Request"] = focus?.Request ?? full
         });
         var (response, fallback, reason) = await ExecuteWithFallbackAsync(system, user, request.Program);
         if (fallback || string.IsNullOrWhiteSpace(response)
@@ -48,9 +73,10 @@ public sealed class ParityRepairAgent : AgentBase
             Logger.LogWarning("Parity repair produced no complete candidate for {Program}: {Reason}", request.Program, reason);
             return null;
         }
+        Dictionary<string, string>? reply;
         try
         {
-            return JsonSerializer.Deserialize<Dictionary<string, string>>(
+            reply = JsonSerializer.Deserialize<Dictionary<string, string>>(
                 ConversionOutputGuard.ExtractFencedCode(response, "```json"));
         }
         catch (JsonException ex)
@@ -58,5 +84,10 @@ public sealed class ParityRepairAgent : AgentBase
             Logger.LogWarning(ex, "Parity repair returned invalid JSON for {Program}", request.Program);
             return null;
         }
+        if (focus is null || reply is null) return reply;
+        var merged = ParityRepairFocus.Merge(request.Files, reply, out var mergeReason);
+        if (merged is null)
+            Logger.LogWarning("Parity repair reply for {Program} could not be merged: {Reason}", request.Program, mergeReason);
+        return merged;
     }
 }
