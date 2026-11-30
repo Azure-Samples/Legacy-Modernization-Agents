@@ -480,6 +480,12 @@ public class ParityRepairSettings
     /// other agents. Compile repair is not affected. Override: PARITY_REPAIR_REASONING_EFFORT.
     /// </summary>
     public string ReasoningEffort { get; set; } = "medium";
+
+    /// <summary>
+    /// Most batches one repair round sends for a program whose repair prompt does not fit the model;
+    /// gaps beyond them wait for the next round. Override: PARITY_REPAIR_MAX_BATCHES.
+    /// </summary>
+    public int MaxBatches { get; set; } = 6;
 }
 
 /// <summary>

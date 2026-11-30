@@ -109,6 +109,17 @@ public class LlmErrorClassifierTests
             .Should().Be(TimeSpan.FromMilliseconds(expectedMs));
     }
 
+    // A prompt limit is learned as stated; OpenAI's whole-window limit only once the call's output reserve is known.
+    [Theory]
+    [InlineData("Request exceeds the model's prompt budget after reserving output (292525 tokens; limit 272000).", null, 272_000)]
+    [InlineData("This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.", 16_000, 112_000)]
+    [InlineData("This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.", null, null)]
+    [InlineData("Service unavailable", 16_000, null)]
+    public void StatedPromptLimit_IsThePromptPartOfWhatTheProviderStated(string message, int? maxOutput, int? expected)
+    {
+        LlmErrorClassifier.StatedPromptLimit(new InvalidOperationException(message), maxOutput).Should().Be(expected);
+    }
+
     [Fact]
     public void RateLimitDelay_HonoursRetryAfterUnderCeiling()
     {

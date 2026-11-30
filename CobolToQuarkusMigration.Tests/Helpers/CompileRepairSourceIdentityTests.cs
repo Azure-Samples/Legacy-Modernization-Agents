@@ -126,6 +126,35 @@ public sealed class CompileRepairSourceIdentityTests : IDisposable
         rejection.Should().StartWith("it was rejected because").And.Contain("Keep");
     }
 
+    [Fact]
+    public async Task AFileWhoseErrorsDoNotFitTheLimitIsRepairedOneErrorGroupPerCall_MovingOnWhileOneIsUnfixed()
+    {
+        const string source = "namespace S;\npublic class Keep { }\n";
+        var alpha = "CS0103: alpha " + new string('a', 6_000);
+        var beta = "CS0103: beta " + new string('b', 6_000);
+        var task = new CompileRepairTask("A.cs",
+            [new CompilerDiagnostic("A.cs", 2, 1, "CS0103", alpha), new CompilerDiagnostic("A.cs", 2, 9, "CS0103", beta)],
+            [], [], new HashSet<string>());
+        using var probe = new RecordingClient { Response = source };
+        await CompileRepairAgent.Create(null, probe, NullLogger.Instance, "probe-" + Guid.NewGuid().ToString("N")).RepairAsync(task, source);
+        var whole = ContextWindowBudget.EstimateTokens(
+            PromptLoader.LoadSectionValidated("CompileRepair", "System", new Dictionary<string, string>()), probe.Prompts.Single());
+        // One error group fits; both together do not.
+        var settings = new AppSettings { AISettings = new AISettings
+        {
+            ContextWindowSize = (int)Math.Ceiling((whole - ContextWindowBudget.EstimateTokens(alpha) / 2) / (1 - ContextWindowBudget.SafetyMargin)),
+        } };
+        using var client = new RecordingClient { Response = source };
+        var agent = CompileRepairAgent.Create(null, client, NullLogger.Instance, "batch-" + Guid.NewGuid().ToString("N"), settings: settings);
+
+        (await agent.RepairAsync(task, source)).Should().Be(source);
+        await agent.RepairAsync(task, source);
+
+        client.Prompts.Should().HaveCount(2);
+        client.Prompts[0].Should().Contain("alpha aaa").And.NotContain("beta bbb").And.Contain("batch 1/2");
+        client.Prompts[1].Should().Contain("beta bbb").And.NotContain("alpha aaa").And.Contain("batch 2/2");
+    }
+
     private async Task<(List<CodeFile> Generated, List<CobolFile> Originals, Dictionary<string, string> Sources)> CreateSources()
     {
         var originals = new List<CobolFile>

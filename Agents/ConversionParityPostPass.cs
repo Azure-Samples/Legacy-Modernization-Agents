@@ -139,7 +139,8 @@ public static class ConversionParityPostPass
                 var repaired = await RepairAsync(measured, source, current, targetLanguage, threshold,
                     repair!, candidate => ConversionParityValidator.Evaluate(
                         program, generatedFile, string.Join("\n", candidate.Values), context, facts, stubCopybooks),
-                    logger, token);
+                    logger, token, detail => AiLoopEvents.ProgressUpdate(Volatile.Read(ref finished), byProgram.Count,
+                        string.Create(CultureInfo.InvariantCulture, $"{detail} ({position} of {byProgram.Count})")));
                 foreach (var file in group) file.Content = await File.ReadAllTextAsync(file.FilePath, token);
                 Finish();
                 AiLoopEvents.ProgressUpdate(Volatile.Read(ref finished), byProgram.Count,
@@ -265,7 +266,11 @@ public static class ConversionParityPostPass
                 ?? throw new InvalidOperationException("Cannot revalidate a missing parity report.");
             var history = previous.Programs.ToDictionary(program => program.Program, StringComparer.OrdinalIgnoreCase);
             results = results.Select(result => history.TryGetValue(result.Program, out var old)
-                ? result with { RepairAttempts = old.RepairAttempts, AcceptedRepairs = old.AcceptedRepairs, RepairNote = old.RepairNote }
+                ? result with
+                {
+                    RepairAttempts = old.RepairAttempts, AcceptedRepairs = old.AcceptedRepairs, RepairNote = old.RepairNote,
+                    RepairBatches = old.RepairBatches, TooLargeToRepair = old.TooLargeToRepair,
+                }
                 : result).ToList();
         }
         var report = BuildReport(results, targetLanguage, threshold, gate);
@@ -305,49 +310,34 @@ public static class ConversionParityPostPass
         string language, double threshold,
         Func<ParityRepairRequest, Task<IReadOnlyDictionary<string, string>?>> repair,
         Func<IReadOnlyDictionary<string, string>, ProgramParityResult> evaluate,
-        ILogger? logger = null, CancellationToken cancellationToken = default)
+        ILogger? logger = null, CancellationToken cancellationToken = default, Action<string>? progress = null)
     {
         var raw = Environment.GetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS");
         var rounds = 2;
         if (!string.IsNullOrWhiteSpace(raw) && (!int.TryParse(raw, out rounds) || rounds < 0))
             throw new InvalidOperationException("PARITY_REPAIR_MAX_ROUNDS must be a non-negative integer.");
+        var maxBatches = RepairBatchPlanner.MaxBatchesFromEnvironment();
         var attempts = 0;
         var accepted = 0;
+        var batchCalls = 0;
+        var tooLarge = new List<string>();
+        // Why a batch's last answer was not kept, by gap, so the next round's batch for that gap is told.
+        var batchNotes = new Dictionary<string, string>(StringComparer.Ordinal);
         string? note = null;
-        while (attempts < rounds && Fails(result, threshold))
+        var program = result.Program;
+
+        // Same checks as a whole-program repair; null means the candidate was written and is now current.
+        async Task<string?> AcceptAsync(IReadOnlyDictionary<string, string>? candidate)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            attempts++;
-            IReadOnlyDictionary<string, string>? candidate;
-            try { candidate = await repair(new(result.Program, language, source, current, result, PreviousAttempt: note)).WaitAsync(cancellationToken); }
-            catch (PromptTooLargeException ex)
-            {
-                // The next round would send the same prompt, so it would be rejected the same way.
-                note = $"Repair stopped: {ex.Message}. The model did not run."
-                    + (accepted == 0 ? " Original output retained." : "");
-                logger?.LogWarning("Parity repair for {Program} stopped: {Reason}.", result.Program, ex.Message);
-                break;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger?.LogWarning(ex, "Parity repair failed for {Program}; retaining original output.", result.Program);
-                note = "Repair failed; original output retained.";
-                break;
-            }
-            if (candidate is null)
-            {
-                note = "Repair produced no usable candidate.";
-                continue;
-            }
+            if (candidate is null) return "Repair produced no usable candidate.";
             if (!current.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(candidate.Keys)
                 || candidate.Any(pair => string.IsNullOrWhiteSpace(pair.Value)
                     || (language.Equals("Java", StringComparison.OrdinalIgnoreCase)
                         ? JavaCompileGate.RejectCandidate(current[pair.Key], pair.Value, preserveAllTypes: true)
                         : CompileRepairAgent.Reject(current[pair.Key], pair.Value, new HashSet<string>())) is not null))
             {
-                note = "Repair rejected: file identities, public APIs or type declarations were lost.";
-                logger?.LogWarning("{Note} Program: {Program}", note, result.Program);
-                continue;
+                logger?.LogWarning("Repair rejected: file identities, public APIs or type declarations were lost. Program: {Program}", program);
+                return "Repair rejected: file identities, public APIs or type declarations were lost.";
             }
             var measured = evaluate(candidate);
             if (measured.Outcome != ParityOutcome.Evaluated || measured.IsDiagnosticStub
@@ -357,9 +347,8 @@ public static class ConversionParityPostPass
                 || !measured.Axes.Any(axis => result.Axes.Any(old =>
                     old.Name == axis.Name && axis.MatchedInCode > old.MatchedInCode)))
             {
-                note = "Repair rejected: revalidation found no code-coverage improvement or a regression.";
-                logger?.LogWarning("{Note} Program: {Program}", note, result.Program);
-                continue;
+                logger?.LogWarning("Repair rejected: revalidation found no code-coverage improvement or a regression. Program: {Program}", program);
+                return "Repair rejected: revalidation found no code-coverage improvement or a regression.";
             }
             try
             {
@@ -373,9 +362,102 @@ public static class ConversionParityPostPass
             current = candidate.ToDictionary(pair => pair.Key, pair => pair.Value);
             result = measured;
             accepted++;
-            note = null;
+            return null;
         }
-        return result with { RepairAttempts = attempts, AcceptedRepairs = accepted, RepairNote = note };
+
+        // One round: the batches run in order on the current files, and each is kept or dropped on its own.
+        async Task<string?> RunBatchesAsync(RepairBatchesRequiredException plan)
+        {
+            tooLarge.AddRange(plan.TooLarge.Except(tooLarge));
+            var queue = plan.Batches.Select(keys => keys.ToList()).Take(maxBatches).ToList();
+            var keptBefore = accepted;
+            var lastProblem = (string?)null;
+            for (var i = 0; i < queue.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var open = result.Gaps.Select(ParityRepairFocus.GapKey).ToHashSet(StringComparer.Ordinal);
+                var keys = queue[i].Where(open.Contains).ToList();
+                if (keys.Count == 0) continue;
+                var batch = new RepairBatch(i + 1, queue.Count, keys);
+                progress?.Invoke(string.Create(CultureInfo.InvariantCulture,
+                    $"Repairing {Path.GetFileName(program)} {batch.Label} ({keys.Count} gap(s))"));
+                batchCalls++;
+                IReadOnlyDictionary<string, string>? candidate;
+                try
+                {
+                    candidate = await repair(new(program, language, source, current, result,
+                        PreviousAttempt: keys.Select(key => batchNotes.GetValueOrDefault(key)).FirstOrDefault(n => n is not null),
+                        Batch: batch)).WaitAsync(cancellationToken);
+                }
+                catch (RepairBatchesRequiredException split)
+                {
+                    // The batch was rejected as too large; its smaller parts take its place within the batch limit.
+                    tooLarge.AddRange(split.TooLarge.Except(tooLarge));
+                    var room = Math.Max(0, maxBatches - (queue.Count - 1));
+                    queue.RemoveAt(i);
+                    queue.InsertRange(i, split.Batches.Take(room).Select(part => part.ToList()));
+                    i--;
+                    continue;
+                }
+                catch (PromptTooLargeException ex)
+                {
+                    if (keys.Count == 1) tooLarge.Add(keys[0]);
+                    else lastProblem = $"Batch stopped: {ex.Message}.";
+                    logger?.LogWarning("Parity repair for {Program} {Batch} stopped: {Reason}.", program, batch.Label, ex.Message);
+                    continue;
+                }
+                var problem = await AcceptAsync(candidate);
+                foreach (var key in keys)
+                    if (problem is null) batchNotes.Remove(key);
+                    else batchNotes[key] = problem;
+                if (problem is not null) lastProblem = problem;
+                logger?.LogInformation("Parity repair for {Program} {Batch}: {Outcome}", program, batch.Label,
+                    problem ?? string.Create(CultureInfo.InvariantCulture, $"kept, score now {result.Score:0.00}"));
+            }
+            var kept = accepted - keptBefore;
+            return string.Create(CultureInfo.InvariantCulture,
+                $"Repaired in batches because the prompt did not fit the model ({plan.Reason}): {kept} of {queue.Count} batch(es) kept.")
+                + (lastProblem is null || kept == queue.Count ? "" : " Last problem: " + lastProblem);
+        }
+
+        while (attempts < rounds && Fails(result, threshold))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            attempts++;
+            IReadOnlyDictionary<string, string>? candidate;
+            var tooLargeSet = tooLarge.ToHashSet(StringComparer.Ordinal);
+            var evidence = tooLarge.Count == 0 ? result
+                : result with { Gaps = result.Gaps.Where(gap => !tooLargeSet.Contains(ParityRepairFocus.GapKey(gap))).ToList() };
+            if (evidence.Gaps.Count == 0 && result.Gaps.Count > 0) break;
+            try { candidate = await repair(new(program, language, source, current, evidence, PreviousAttempt: note)).WaitAsync(cancellationToken); }
+            catch (RepairBatchesRequiredException plan)
+            {
+                note = await RunBatchesAsync(plan);
+                continue;
+            }
+            catch (PromptTooLargeException ex)
+            {
+                // The next round would send the same prompt, so it would be rejected the same way.
+                note = $"Repair stopped: {ex.Message}. The model did not run."
+                    + (accepted == 0 ? " Original output retained." : "");
+                logger?.LogWarning("Parity repair for {Program} stopped: {Reason}.", program, ex.Message);
+                break;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger?.LogWarning(ex, "Parity repair failed for {Program}; retaining original output.", program);
+                note = "Repair failed; original output retained.";
+                break;
+            }
+            note = await AcceptAsync(candidate);
+        }
+        if (tooLarge.Count > 0)
+            note = (note is null ? "" : note + " ") + $"Too large to repair even alone: {string.Join(", ", tooLarge)}.";
+        return result with
+        {
+            RepairAttempts = attempts, AcceptedRepairs = accepted, RepairNote = note,
+            RepairBatches = batchCalls, TooLargeToRepair = tooLarge,
+        };
     }
 
     internal static ConversionParityReport BuildReport(
@@ -427,10 +509,10 @@ public static class ConversionParityPostPass
         {
             sb.AppendLine("### Bounded parity repairs");
             sb.AppendLine();
-            sb.AppendLine("| Source | Attempts | Accepted | Remaining issue |");
-            sb.AppendLine("|---|---|---|---|");
+            sb.AppendLine("| Source | Attempts | Batches | Accepted | Remaining issue |");
+            sb.AppendLine("|---|---|---|---|---|");
             foreach (var program in attemptedRepairs)
-                sb.AppendLine($"| {program.Program} | {program.RepairAttempts} | {program.AcceptedRepairs} | {program.RepairNote ?? (program.Failed ? "Parity gaps remain." : "-")} |");
+                sb.AppendLine($"| {program.Program} | {program.RepairAttempts} | {(program.RepairBatches == 0 ? "-" : program.RepairBatches.ToString(CultureInfo.InvariantCulture))} | {program.AcceptedRepairs} | {program.RepairNote ?? (program.Failed ? "Parity gaps remain." : "-")} |");
             sb.AppendLine();
         }
 

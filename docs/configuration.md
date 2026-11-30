@@ -188,12 +188,13 @@ Parity repair (programs below the parity threshold) has its own limit:
   "ParityRepair": {
     "MaxConcurrentRepairs": 4,     // Programs repaired at the same time; 1 = one at a time
     "FocusedPromptMinTokens": 15000, // Larger Java repair prompts send only the gaps and related code
-    "ReasoningEffort": "medium"      // low, medium, high, or auto (from source complexity)
+    "ReasoningEffort": "medium",     // low, medium, high, or auto (from source complexity)
+    "MaxBatches": 6                  // Batches per round when a repair prompt does not fit the model
   }
 }
 ```
 
-`PARITY_REPAIR_MAX_PARALLEL`, `PARITY_REPAIR_FOCUS_MIN_TOKENS` and `PARITY_REPAIR_REASONING_EFFORT` override them. `ReasoningEffort` picks that tier of the model profile (its effort and output-token multiplier) for parity repair only; compile repair and the other agents still pick the tier from source complexity. Repair calls share the same rate limiter as conversion, so a higher value only helps when the quota has room. See [Conversion parity](conversion-parity-validation.md#configuration).
+`PARITY_REPAIR_MAX_PARALLEL`, `PARITY_REPAIR_FOCUS_MIN_TOKENS`, `PARITY_REPAIR_REASONING_EFFORT` and `PARITY_REPAIR_MAX_BATCHES` override them. `ReasoningEffort` picks that tier of the model profile (its effort and output-token multiplier) for parity repair only; compile repair and the other agents still pick the tier from source complexity. Repair calls share the same rate limiter as conversion, so a higher value only helps when the quota has room. See [Conversion parity](conversion-parity-validation.md#configuration).
 
 ## Smart Chunking (Large Files)
 

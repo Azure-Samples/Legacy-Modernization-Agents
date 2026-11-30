@@ -22,14 +22,30 @@ internal static class ParityRepairFocus
 
     internal sealed record FocusedPrompt(
         string Request, int FullTokens, int FocusedTokens,
-        IReadOnlyList<string> Paragraphs, IReadOnlyList<string> FullMethods);
+        IReadOnlyList<string> Paragraphs, IReadOnlyList<string> FullMethods)
+    {
+        // Gaps whose COBOL did not fit the excerpt budget; batching sends them in a request of their own.
+        public IReadOnlyList<ParityGap> LeftOut { get; init; } = [];
+    }
 
     internal sealed record FocusedRequest(
         string Program, string Language, string Mode, double? Score,
         IReadOnlyList<string> LostAxes, IReadOnlyList<ParityGap> Gaps,
         string SourceExcerpt, IReadOnlyDictionary<string, string> Files,
         IReadOnlyList<RuntimeImplementationRequirement>? RuntimeRequirements,
-        string? PreviousAttempt);
+        string? PreviousAttempt, string? Batch = null);
+
+    internal static string GapKey(ParityGap gap) => gap.Axis + "|" + gap.Symbol;
+
+    // Every gap names code that can be sliced out, so the gaps can be repaired a few at a time.
+    internal static bool CanBatch(ParityRepairRequest request) =>
+        request.CompilerDiagnostics is not { Count: > 0 }
+        && request.Evidence is { Outcome: ParityOutcome.Evaluated, IsDiagnosticStub: false, Gaps.Count: > 0 }
+        && request.Evidence.Gaps.All(gap => IsSliceableAxis(gap.Axis));
+
+    // The request narrowed to the gaps of one batch, in the order the planner chose.
+    internal static ParityRepairRequest ForGaps(ParityRepairRequest request, IReadOnlyList<ParityGap> gaps) =>
+        request with { Evidence = request.Evidence with { Gaps = gaps } };
 
     internal static FocusedPrompt? TryBuild(
         ParityRepairRequest request, string fullRequest, int minimumTokens, out string reason)
@@ -47,6 +63,36 @@ internal static class ParityRepairFocus
         if (evidence.Gaps.Any(gap => !IsSliceableAxis(gap.Axis)))
             return Skip("a gap covers the whole file", out reason);
 
+        var focused = BuildFocused(request, null, out reason);
+        if (focused is null) return null;
+        var focusedTokens = TokenHelper.EstimateTokens(focused.Request);
+        if (focusedTokens * 10 > fullTokens * 7)
+            return Skip($"focused prompt (~{focusedTokens} tokens) is not much smaller than ~{fullTokens}", out reason);
+        return focused with { FullTokens = fullTokens, FocusedTokens = focusedTokens };
+    }
+
+    // The focused prompt for a batch: no size floor and no savings check, since the whole prompt does not fit.
+    // Null when the Java cannot be read member by member; the batch then carries whole files.
+    internal static FocusedPrompt? TryBuildBatch(ParityRepairRequest request, Dictionary<string, JavaType?>? types,
+        out string reason)
+    {
+        if (!request.Language.Equals("Java", StringComparison.OrdinalIgnoreCase))
+            return Skip("only Java output can be merged from a focused reply", out reason);
+        return BuildFocused(request, types, out reason);
+    }
+
+    // A batch for output that cannot be merged member by member (C#, or Java the focus cannot read):
+    // whole files with only the COBOL the batch's gaps refer to.
+    internal static (string Request, IReadOnlyList<ParityGap> LeftOut) BuildWholeFileBatch(ParityRepairRequest request)
+    {
+        var slice = SliceCobol(request.Source, request.Evidence.Gaps, SourceBudgetChars);
+        return (JsonSerializer.Serialize(request with { Source = slice.Excerpt }), slice.LeftOut);
+    }
+
+    private static FocusedPrompt? BuildFocused(ParityRepairRequest request, Dictionary<string, JavaType?>? types,
+        out string reason)
+    {
+        var evidence = request.Evidence;
         var slice = SliceCobol(request.Source, OrderGaps(evidence), SourceBudgetChars);
         if (slice.Excerpt.Length == 0)
             return Skip("none of the gaps could be found in the COBOL source", out reason);
@@ -61,21 +107,71 @@ internal static class ParityRepairFocus
         var budget = MethodBudgetChars;
         foreach (var (path, content) in request.Files)
         {
-            var type = ParsePrimaryType(content);
+            JavaType? type;
+            if (types is null) type = ParsePrimaryType(content);
+            else if (!types.TryGetValue(path, out type)) types[path] = type = ParsePrimaryType(content);
             if (type is null)
                 return Skip($"could not read the class structure of {Path.GetFileName(path)}", out reason);
-            views[path] = BuildView(content, type, mapped, fullMethods, ref budget);
+            views[path] = BuildView(content, type, member => member.Kind == MemberKind.Method
+                && (Maps(member.Name, mapped) || MentionsAny(LeadingText(content, member), mapped)), fullMethods, ref budget);
         }
 
         var focused = JsonSerializer.Serialize(new FocusedRequest(
             request.Program, request.Language, "focused", evidence.Score, evidence.LostAxes, evidence.Gaps,
-            slice.Excerpt, views, request.RuntimeRequirements, request.PreviousAttempt));
-        var focusedTokens = TokenHelper.EstimateTokens(focused);
-        if (focusedTokens * 10 > fullTokens * 7)
-            return Skip($"focused prompt (~{focusedTokens} tokens) is not much smaller than ~{fullTokens}", out reason);
-
+            slice.Excerpt, views, request.RuntimeRequirements, request.PreviousAttempt, request.Batch?.Label));
+        var tokens = TokenHelper.EstimateTokens(focused);
         reason = "";
-        return new FocusedPrompt(focused, fullTokens, focusedTokens, slice.Paragraphs, fullMethods);
+        return new FocusedPrompt(focused, tokens, tokens, slice.Paragraphs, fullMethods) { LeftOut = slice.LeftOut };
+    }
+
+    // ── Focused compile repair ─────────────────────────────────────────────
+
+    internal sealed record LocatedError(CompilerDiagnostic Error, string Key, string Member);
+
+    internal sealed record CompileFocus(string Path, string Content, JavaType Type, IReadOnlyList<LocatedError> Errors);
+
+    internal const string HeaderKey = "header";
+
+    // Each compile error with the member it sits in, so errors can be repaired a member group at a time.
+    internal static CompileFocus? ReadCompileFocus(ParityRepairRequest request)
+    {
+        if (!request.Language.Equals("Java", StringComparison.OrdinalIgnoreCase) || request.Files.Count != 1
+            || request.CompilerDiagnostics is not { Count: > 0 } errors)
+            return null;
+        var (path, content) = request.Files.Single();
+        var type = ParsePrimaryType(content);
+        if (type is null) return null;
+        var lineStarts = new List<int> { 0 };
+        for (var i = 0; i < content.Length; i++)
+            if (content[i] == '\n') lineStarts.Add(i + 1);
+        var located = errors.Select(error =>
+        {
+            var offset = error.Line >= 1 && error.Line <= lineStarts.Count ? lineStarts[error.Line - 1] : -1;
+            var member = offset < 0 ? null : type.Members.FirstOrDefault(m =>
+                m.Kind is MemberKind.Method or MemberKind.Type && LineStart(content, m.Start) <= offset && offset < m.End);
+            return member is null
+                ? new LocatedError(error, HeaderKey, "class header, imports or fields")
+                : new LocatedError(error, MemberKey(member), Regex.Replace(content[member.Start..member.HeaderEnd], @"\s+", " ").Trim());
+        }).ToList();
+        return new CompileFocus(path, content, type, located);
+    }
+
+    private static string MemberKey(JavaMember member) => $"{member.Kind}:{member.Name}({member.Parameters})";
+
+    // Package, imports, fields and signatures, with full bodies only for the members the keys name.
+    internal static string BuildCompileRequest(ParityRepairRequest request, CompileFocus focus, IReadOnlyCollection<string> keys)
+    {
+        var budget = int.MaxValue;
+        var view = BuildView(focus.Content, focus.Type, member => keys.Contains(MemberKey(member)), [], ref budget);
+        var errors = focus.Errors.Where(e => keys.Contains(e.Key))
+            .Select(e => new { e.Error.Line, e.Error.Column, e.Error.Code, e.Error.Message, e.Member })
+            .ToList();
+        return JsonSerializer.Serialize(new
+        {
+            request.Program, request.Language, Mode = "focused-compile", CompilerDiagnostics = errors,
+            Files = new Dictionary<string, string> { [focus.Path] = view },
+            request.RelatedFiles, request.RuntimeRequirements, request.PreviousAttempt, Batch = request.Batch?.Label,
+        });
     }
 
     private static FocusedPrompt? Skip(string why, out string reason)
@@ -89,7 +185,7 @@ internal static class ParityRepairFocus
         or ConversionParityValidator.SqlTablesAxis;
 
     // Lost axes first, then names missing from code, then names that survive only in comments.
-    private static List<ParityGap> OrderGaps(ProgramParityResult evidence)
+    internal static List<ParityGap> OrderGaps(ProgramParityResult evidence)
     {
         var lost = evidence.LostAxes.ToHashSet(StringComparer.Ordinal);
         return evidence.Gaps
@@ -103,7 +199,10 @@ internal static class ParityRepairFocus
 
     // ── COBOL slice ────────────────────────────────────────────────────────
 
-    internal sealed record CobolSlice(string Excerpt, IReadOnlyList<string> Paragraphs);
+    internal sealed record CobolSlice(string Excerpt, IReadOnlyList<string> Paragraphs)
+    {
+        public IReadOnlyList<ParityGap> LeftOut { get; init; } = [];
+    }
 
     private sealed record Block(string Name, int Start, int End, string Code);
 
@@ -139,13 +238,15 @@ internal static class ParityRepairFocus
 
         var selected = new SortedSet<int>();
         var paragraphs = new List<string>();
+        var leftOut = new List<ParityGap>();
         var used = 0;
+        var complete = true;
 
         bool Take(int start, int end)
         {
             var cost = Enumerable.Range(start, end - start).Where(i => !selected.Contains(i)).Sum(i => raw[i].Length + 1);
             if (cost == 0) return true;
-            if (used + cost > budgetChars && selected.Count > 0) return false;
+            if (used + cost > budgetChars && selected.Count > 0) return complete = false;
             for (var i = start; i < end; i++) selected.Add(i);
             used += cost;
             return true;
@@ -161,6 +262,7 @@ internal static class ParityRepairFocus
         var copybookFieldsMissing = false;
         foreach (var gap in gaps)
         {
+            complete = true;
             var symbol = gap.Symbol.Trim();
             var word = $@"(?<![A-Z0-9-]){Regex.Escape(symbol)}(?![A-Z0-9-])";
             switch (gap.Axis)
@@ -186,6 +288,7 @@ internal static class ParityRepairFocus
                         TakeBlock(block);
                     break;
             }
+            if (!complete) leftOut.Add(gap);
         }
 
         // Fields not declared in the program itself come from its copybooks, so the COPY lines say where.
@@ -194,7 +297,7 @@ internal static class ParityRepairFocus
                 if (Regex.IsMatch(code[i], @"^\s*(?:COPY\s|EXEC\s+SQL\s+INCLUDE\s)", RegexOptions.IgnoreCase))
                     Take(i, i + 1);
 
-        return new CobolSlice(Render(raw, selected), paragraphs);
+        return new CobolSlice(Render(raw, selected), paragraphs) { LeftOut = leftOut };
     }
 
     private static IEnumerable<Block> Matching(List<Block> blocks, string pattern)
@@ -471,7 +574,7 @@ internal static class ParityRepairFocus
     // ── Java view ──────────────────────────────────────────────────────────
 
     private static string BuildView(string source, JavaType type,
-        IReadOnlyList<ConversionParityValidator.ExpectedSymbol> mapped, List<string> fullMethods, ref int budget)
+        Func<JavaMember, bool> showBody, List<string> fullMethods, ref int budget)
     {
         var masked = JavaSourceLexical.MaskNonCode(source);
         var sb = new StringBuilder();
@@ -491,8 +594,7 @@ internal static class ParityRepairFocus
                         text = source[member.Start..(member.Start + assign)].TrimEnd() + " = " + OmittedInitializer + ";";
                     sb.Append(indent).AppendLine(text);
                     break;
-                case MemberKind.Method when member.End - member.Start <= budget
-                                            && (Maps(member.Name, mapped) || MentionsAny(leading, mapped)):
+                case MemberKind.Method or MemberKind.Type when member.End - member.Start <= budget && showBody(member):
                     budget -= member.End - member.Start;
                     fullMethods.Add(member.Name);
                     if (leading.Length > 0) sb.Append(indent).AppendLine(leading.Trim());

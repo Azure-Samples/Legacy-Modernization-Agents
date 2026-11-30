@@ -1415,6 +1415,11 @@ internal static class Program
             parityRepair.FocusedPromptMinTokens = ftVal;
         if (Environment.GetEnvironmentVariable("PARITY_REPAIR_REASONING_EFFORT") is { Length: > 0 } parityEffort)
             parityRepair.ReasoningEffort = parityEffort.Trim();
+        if (Environment.GetEnvironmentVariable(RepairBatchPlanner.MaxBatchesVariable) is { Length: > 0 } parityBatches
+            && int.TryParse(parityBatches, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pbVal) && pbVal >= 1)
+            parityRepair.MaxBatches = pbVal;
+        Environment.SetEnvironmentVariable(RepairBatchPlanner.MaxBatchesVariable,
+            Math.Max(1, parityRepair.MaxBatches).ToString(CultureInfo.InvariantCulture));
 
         // ── Speed-profile overrides for ChunkingSettings ────────────────────
         var chunkingSettings = settings.ChunkingSettings ??= new ChunkingSettings();

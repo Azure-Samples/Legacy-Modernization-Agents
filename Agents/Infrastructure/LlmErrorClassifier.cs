@@ -71,11 +71,12 @@ public static class LlmErrorClassifier
         @"prompt budget|context[_ ]length[_ ]exceeded|maximum context length|exceeds the context window|prompt is too long",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly (Regex Pattern, int TokensGroup, int LimitGroup)[] PromptTooLargeCounts =
+    // IncludesOutput: OpenAI's "maximum context length" is the whole window, prompt plus the requested output.
+    private static readonly (Regex Pattern, int TokensGroup, int LimitGroup, bool IncludesOutput)[] PromptTooLargeCounts =
     [
-        (new(@"\((\d+) tokens; limit (\d+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2),
-        (new(@"maximum context length is (\d+) tokens.*?resulted in (\d+) tokens", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled), 2, 1),
-        (new(@"(\d+) tokens > (\d+) maximum", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2),
+        (new(@"\((\d+) tokens; limit (\d+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2, false),
+        (new(@"maximum context length is (\d+) tokens.*?resulted in (\d+) tokens", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled), 2, 1, true),
+        (new(@"(\d+) tokens > (\d+) maximum", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2, false),
     ];
 
     // True when the provider refused the prompt as larger than the model accepts; the model did not run.
@@ -91,15 +92,30 @@ public static class LlmErrorClassifier
     // The prompt size and limit the provider stated in its rejection; null where it did not say.
     public static (int? PromptTokens, int? LimitTokens) PromptTooLargeSize(Exception ex)
     {
+        var stated = Stated(ex);
+        return (stated?.Tokens, stated?.Limit);
+    }
+
+    // The most prompt tokens the provider said it accepts. A whole-window limit has the call's requested
+    // output taken off; when that is unknown the limit is not a prompt limit, so null.
+    public static int? StatedPromptLimit(Exception ex, int? maxOutputTokens)
+    {
+        if (Stated(ex) is not { } stated) return null;
+        if (!stated.IncludesOutput) return stated.Limit;
+        return maxOutputTokens is > 0 && stated.Limit > maxOutputTokens ? stated.Limit - maxOutputTokens : null;
+    }
+
+    private static (int Tokens, int Limit, bool IncludesOutput)? Stated(Exception ex)
+    {
         for (var e = ex; e is not null; e = e.InnerException)
-            foreach (var (pattern, tokensGroup, limitGroup) in PromptTooLargeCounts)
+            foreach (var (pattern, tokensGroup, limitGroup, includesOutput) in PromptTooLargeCounts)
                 if (pattern.Match(e.Message) is { Success: true } match
                     && int.TryParse(match.Groups[tokensGroup].Value, System.Globalization.NumberStyles.None,
                         System.Globalization.CultureInfo.InvariantCulture, out var tokens)
                     && int.TryParse(match.Groups[limitGroup].Value, System.Globalization.NumberStyles.None,
                         System.Globalization.CultureInfo.InvariantCulture, out var limit))
-                    return (tokens, limit);
-        return (null, null);
+                    return (tokens, limit, includesOutput);
+        return null;
     }
 
     /// <summary>True when the provider's content filter blocked the prompt or the answer.</summary>

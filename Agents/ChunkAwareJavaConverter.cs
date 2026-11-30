@@ -136,7 +136,7 @@ public class ChunkAwareJavaConverter : AgentBase, IChunkAwareConverter
             if (context.RejectWhenOverContextBudget)
             {
                 var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
-                if (!ContextWindowBudget.For(Settings, ModelId).Fits(promptTokens))
+                if (!PromptBudget().Fits(promptTokens))
                 {
                     return new ChunkConversionResult
                     {

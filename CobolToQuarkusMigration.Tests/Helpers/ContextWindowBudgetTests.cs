@@ -57,6 +57,14 @@ public sealed class ContextWindowBudgetTests
         budget.MaxPromptTokens.Should().Be(244_800);
     }
 
+    // A 950,281-char Java repair prompt was 292,525 tokens to the provider; at 3.5 chars a token
+    // the estimate said ~271.5k and the prompt was sent.
+    [Fact]
+    public void TheEstimateDoesNotUndercountACodeHeavyPrompt()
+    {
+        ContextWindowBudget.EstimateTokens("", new string('x', 950_281)).Should().BeGreaterThanOrEqualTo(292_000);
+    }
+
     [Fact]
     public void AProgramUnderTheSizeThresholdsButOverTheBudgetIsChunked()
     {

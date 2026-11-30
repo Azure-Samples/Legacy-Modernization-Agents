@@ -191,6 +191,69 @@ public class ConversionParityPostPassTests : IDisposable
     }
 
     [Fact]
+    public async Task Repair_RunsBatchesInOrderKeepingGoodOnesAndRollingBackABadOne()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"parity-repair-{Guid.NewGuid():N}.java");
+        Environment.SetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS", "1");
+        const string before = "package example; class Record { int existingValue; }";
+        var context = new CobolToQuarkusMigration.Helpers.StructuralContext
+        {
+            Provenance = CobolToQuarkusMigration.Helpers.StructuralProvenance.SourceDeclared,
+            Context = new()
+            {
+                IsCopybook = true,
+                DataStructure =
+                [
+                    new() { Level = 5, Name = "FIRST-VALUE" }, new() { Level = 5, Name = "SECOND-VALUE" },
+                    new() { Level = 5, Name = "THIRD-VALUE" }, new() { Level = 5, Name = "HUGE-VALUE" },
+                ]
+            }
+        };
+        ProgramParityResult Evaluate(IReadOnlyDictionary<string, string> files) =>
+            ConversionParityValidator.Evaluate("RECORD.cpy", path, string.Join("\n", files.Values), context, null);
+        var current = new Dictionary<string, string> { [path] = before };
+        var start = Evaluate(current);
+        string Key(string symbol) => ParityRepairFocus.GapKey(start.Gaps.Single(gap => gap.Symbol == symbol));
+        var requests = new List<ParityRepairRequest>();
+        var progress = new List<string>();
+        try
+        {
+            await File.WriteAllTextAsync(path, before);
+            var result = await ConversionParityPostPass.RepairAsync(start, "05 FIRST-VALUE PIC 9.", current, "Java", 0.99,
+                request =>
+                {
+                    requests.Add(request);
+                    var java = request.Files[path];
+                    return request.Batch switch
+                    {
+                        null => throw new RepairBatchesRequiredException(
+                            [[Key("FIRST-VALUE")], [Key("SECOND-VALUE")], [Key("THIRD-VALUE")]], [Key("HUGE-VALUE")], "too big"),
+                        { Number: 1 } => Task.FromResult<IReadOnlyDictionary<string, string>?>(
+                            new Dictionary<string, string> { [path] = java.Replace("}", " int firstValue; }") }),
+                        // Not an improvement, so this batch is rolled back.
+                        { Number: 2 } => Task.FromResult<IReadOnlyDictionary<string, string>?>(
+                            new Dictionary<string, string> { [path] = java.Replace("}", " /* SECOND-VALUE */ }") }),
+                        _ => Task.FromResult<IReadOnlyDictionary<string, string>?>(
+                            new Dictionary<string, string> { [path] = java.Replace("}", " int thirdValue; }") }),
+                    };
+                }, Evaluate, progress: progress.Add);
+
+            requests.Select(r => r.Batch?.Label).Should().Equal(null, "batch 1/3", "batch 2/3", "batch 3/3");
+            requests[3].Files[path].Should().Contain("firstValue").And.NotContain("SECOND-VALUE", "each batch sees the files as kept so far");
+            var saved = await File.ReadAllTextAsync(path);
+            saved.Should().Contain("firstValue").And.Contain("thirdValue").And.NotContain("SECOND-VALUE");
+            result.AcceptedRepairs.Should().Be(2);
+            result.RepairAttempts.Should().Be(1);
+            result.RepairBatches.Should().Be(3);
+            result.TooLargeToRepair.Should().Equal(Key("HUGE-VALUE"));
+            result.RepairNote.Should().Contain("2 of 3 batch(es) kept").And.Contain("Too large to repair even alone: " + Key("HUGE-VALUE"));
+            progress.Should().Equal("Repairing RECORD.cpy batch 1/3 (1 gap(s))", "Repairing RECORD.cpy batch 2/3 (1 gap(s))",
+                "Repairing RECORD.cpy batch 3/3 (1 gap(s))");
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public async Task RunAsync_StrictGateRejectsPartiallyUnknownEvidenceAndArtifactWriteFailure()
     {
         var root = Path.Combine(Path.GetTempPath(), $"parity-strict-{Guid.NewGuid():N}");

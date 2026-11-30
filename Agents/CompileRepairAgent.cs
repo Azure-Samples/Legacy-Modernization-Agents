@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using CobolToQuarkusMigration.Agents.Infrastructure;
@@ -36,28 +37,38 @@ public sealed class CompileRepairAgent : AgentBase
     public async Task<string?> RepairAsync(CompileRepairTask task, string source) =>
         (await RepairWithReasonAsync(task, source)).Repaired;
 
+    // Error groups sent in the last call per file, so a file repaired in batches moves on when they are not fixed.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, IReadOnlySet<string>> _lastBatch =
+        new(StringComparer.Ordinal);
+
     // The reason travels back so the gate can tell the next round what was wrong with this answer.
     public async Task<(string? Repaired, string? Rejection)> RepairWithReasonAsync(CompileRepairTask task, string source)
     {
         var system = PromptLoader.LoadSectionValidated("CompileRepair", "System", new Dictionary<string, string>());
-        var user = PromptLoader.LoadSectionValidated("CompileRepair", "User", new Dictionary<string, string>
-        {
-            ["File"] = task.File,
-            ["Source"] = source,
-            ["Errors"] = task.Errors.Count == 0
-                ? "  (none in this file; see PROJECT FACTS)"
-                : string.Join(Environment.NewLine, task.Errors.Select(e => $"  line {e.Line}, col {e.Column}: {e.Code}: {e.Message}")),
-            ["Instructions"] = task.Instructions.Count == 0
-                ? "  (none)"
-                : string.Join(Environment.NewLine, task.Instructions.Select(i => "  • " + i)),
-            ["Declarations"] = task.Declarations.Count == 0
-                ? "  (none)"
-                : string.Join(Environment.NewLine + Environment.NewLine, task.Declarations),
-        });
+        var context = $"{task.File} [compile-repair]";
+        var user = UserPrompt(task, source, task.Errors, null);
+        var budget = PromptBudget();
+        var tokens = ContextWindowBudget.EstimateTokens(system, user);
+        if (budget.IsKnownLimit && !budget.Fits(tokens) && task.Errors.Count > 0)
+            (context, user) = PlanBatch(task, source, system, budget, tokens);
 
-        // Throws PromptTooLargeException: the gate stops repairing this file rather than asking again next round.
-        var (response, usedFallback, reason) = await ExecuteWithFallbackAsync(system, user, $"{task.File} [compile-repair]",
-            throwIfPromptTooLarge: true);
+        string response;
+        bool usedFallback;
+        string? reason;
+        try
+        {
+            // Throws PromptTooLargeException: the gate stops repairing this file rather than asking again next round.
+            (response, usedFallback, reason) = await ExecuteWithFallbackAsync(system, user, context, throwIfPromptTooLarge: true);
+        }
+        catch (PromptTooLargeException ex) when (ex.SentToProvider && PromptBudget().IsKnownLimit
+                                                  && task.Errors.Count > 1 && !context.Contains(" batch ", StringComparison.Ordinal))
+        {
+            // The rejection taught the real limit; fewer errors at once is the only part of the prompt that can shrink.
+            Logger.LogWarning("[{Agent}] {File} was rejected as too large ({Reason}); repairing it in batches.",
+                AgentName, task.File, ex.Message);
+            (context, user) = PlanBatch(task, source, system, PromptBudget(), ex.PromptTokens ?? tokens);
+            (response, usedFallback, reason) = await ExecuteWithFallbackAsync(system, user, context, throwIfPromptTooLarge: true);
+        }
         if (usedFallback || string.IsNullOrWhiteSpace(response))
         {
             Logger.LogWarning("[{Agent}] No repair for {File}: {Reason}", AgentName, task.File, reason ?? "empty response");
@@ -75,6 +86,60 @@ public sealed class CompileRepairAgent : AgentBase
         }
 
         return (repaired, null);
+    }
+
+    private (string Context, string User) PlanBatch(CompileRepairTask task, string source, string system,
+        ContextWindowBudget budget, int wholeTokens)
+    {
+        var groups = task.Errors.GroupBy(ErrorKey, StringComparer.Ordinal).Select(g => g.Key).ToList();
+        int Measure(IEnumerable<string> keys)
+        {
+            var wanted = keys.ToHashSet(StringComparer.Ordinal);
+            return ContextWindowBudget.EstimateTokens(system,
+                UserPrompt(task, source, task.Errors.Where(e => wanted.Contains(ErrorKey(e))).ToList(), "batch 99/99"));
+        }
+        var (batches, tooLarge) = RepairBatchPlanner.Plan(groups, keys => (Measure(keys), false), budget.MaxPromptTokens, int.MaxValue);
+        if (batches.Count == 0)
+            throw new PromptTooLargeException(ModelId, Math.Min(wholeTokens, groups.Min(key => Measure([key]))),
+                budget.SendLimitTokens, tokensEstimated: true, sentToProvider: false);
+        if (tooLarge.Count > 0)
+            Logger.LogWarning("[{Agent}] {File}: {Count} error group(s) too large to repair alone.", AgentName, task.File, tooLarge.Count);
+
+        _lastBatch.TryGetValue(task.File, out var lastTried);
+        var stillOpen = lastTried is not null && groups.Any(lastTried.Contains);
+        var index = stillOpen ? Math.Max(0, batches.FindIndex(batch => !batch.Any(lastTried!.Contains))) : 0;
+        var keys = batches[index];
+        _lastBatch[task.File] = keys.ToHashSet(StringComparer.Ordinal);
+        var batch = new RepairBatch(index + 1, batches.Count, keys);
+        var wanted = keys.ToHashSet(StringComparer.Ordinal);
+        Logger.LogInformation("[{Agent}] {File} {Batch}: {Errors} of {Total} error(s)", AgentName, task.File, batch.Label,
+            task.Errors.Count(e => wanted.Contains(ErrorKey(e))), task.Errors.Count);
+        return ($"{task.File} [compile-repair] {batch.Label}",
+            UserPrompt(task, source, task.Errors.Where(e => wanted.Contains(ErrorKey(e))).ToList(), batch.Label));
+    }
+
+    // Line numbers move after each kept batch, so errors are grouped by what they say.
+    private static string ErrorKey(CompilerDiagnostic error) => error.Code + ": " + error.Message;
+
+    private static string UserPrompt(CompileRepairTask task, string source, IReadOnlyList<CompilerDiagnostic> errors, string? batch)
+    {
+        var instructions = batch is null ? task.Instructions
+            : [.. task.Instructions, string.Create(CultureInfo.InvariantCulture,
+                $"This file is repaired in batches ({batch}): fix only the errors listed here and leave the rest of the file as it is.")];
+        return PromptLoader.LoadSectionValidated("CompileRepair", "User", new Dictionary<string, string>
+        {
+            ["File"] = task.File,
+            ["Source"] = source,
+            ["Errors"] = errors.Count == 0
+                ? "  (none in this file; see PROJECT FACTS)"
+                : string.Join(Environment.NewLine, errors.Select(e => $"  line {e.Line}, col {e.Column}: {e.Code}: {e.Message}")),
+            ["Instructions"] = instructions.Count == 0
+                ? "  (none)"
+                : string.Join(Environment.NewLine, instructions.Select(i => "  • " + i)),
+            ["Declarations"] = task.Declarations.Count == 0
+                ? "  (none)"
+                : string.Join(Environment.NewLine + Environment.NewLine, task.Declarations),
+        });
     }
 
     /// <summary>Why a repair is unacceptable, or <c>null</c> when it may be written.</summary>

@@ -6,8 +6,9 @@ namespace CobolToQuarkusMigration.Helpers;
 //
 // The limit is the provider's input limit: the most prompt tokens it accepts, with the output not
 // counted against it. It comes from AISettings.ContextWindowSize when set (AZURE_OPENAI_CONTEXT_WINDOW_SIZE),
-// otherwise from ModelCapabilities.ContextWindowSize for the model family. Routing keeps a margin
-// for the chars-per-token estimate below it.
+// then from a limit the provider stated in an earlier rejection (LearnedModelLimits), otherwise from
+// ModelCapabilities.ContextWindowSize for the model family. Routing keeps a margin for the
+// chars-per-token estimate below it.
 public sealed class ContextWindowBudget
 {
     // Share of the limit kept free because prompt tokens are estimated, not counted.
@@ -17,7 +18,7 @@ public sealed class ContextWindowBudget
     public int ContextWindowTokens { get; }
     public string ModelId { get; }
 
-    // "ContextWindowSize setting" or "model capabilities (family)".
+    // "ContextWindowSize setting", "limit stated by <provider>" or "model capabilities (family)".
     public string Source { get; }
 
     public ContextWindowBudget(int contextWindowTokens, string modelId, string source)
@@ -32,35 +33,50 @@ public sealed class ContextWindowBudget
     public bool Fits(int estimatedPromptTokens) => estimatedPromptTokens <= MaxPromptTokens;
 
     public const string ConfiguredSource = "ContextWindowSize setting";
+    public const string LearnedSourcePrefix = "limit stated by ";
+
+    // Set by the operator or stated by the provider, as opposed to a family guess.
+    public bool IsKnownLimit => Source == ConfiguredSource || Source.StartsWith(LearnedSourcePrefix, StringComparison.Ordinal);
 
     // The input limit itself, without the routing margin.
     public int SendLimitTokens => ContextWindowTokens;
 
     // Stopping a call must not refuse a prompt the provider accepts. Family limits are conservative guesses
-    // (gpt-6.x deployments take more), so only a configured limit can stop a call, and only when the
-    // estimate is over it by more than the estimate margin.
+    // (gpt-6.x deployments take more), so only a configured or provider-stated limit can stop a call, and
+    // only when the estimate is over it by more than the estimate margin.
     public bool CertainlyTooLarge(int estimatedPromptTokens) =>
-        Source == ConfiguredSource && ContextWindowTokens > 0
+        IsKnownLimit && ContextWindowTokens > 0
         && estimatedPromptTokens > SendLimitTokens * (1 + SafetyMargin);
 
-    // Budget for the converter model; modelId defaults to the configured converter.
-    public static ContextWindowBudget For(AppSettings? settings, string? modelId = null)
+    // Budget for the converter model; modelId defaults to the configured converter, provider to the one
+    // the settings select (as AgentBase names it).
+    public static ContextWindowBudget For(AppSettings? settings, string? modelId = null, string? provider = null)
     {
         var model = !string.IsNullOrWhiteSpace(modelId)
             ? modelId
             : settings?.AISettings.ResolveJavaConverterModelId() ?? string.Empty;
         var caps = ModelCapabilities.Detect(model);
+        provider ??= ProviderFor(settings);
 
         var configured = settings?.AISettings.ContextWindowSize;
-        var (window, source) = configured is > 0
-            ? (configured.Value, ConfiguredSource)
-            : (caps.ContextWindowSize, $"model capabilities ({caps.Family})");
-
-        return new ContextWindowBudget(window, model, source);
+        if (configured is > 0)
+            return new ContextWindowBudget(configured.Value, model, ConfiguredSource);
+        if (LearnedModelLimits.Get(provider, model) is { } learned)
+            return new ContextWindowBudget(learned, model, LearnedSourcePrefix + provider);
+        return new ContextWindowBudget(caps.ContextWindowSize, model, $"model capabilities ({caps.Family})");
     }
 
+    public static string ProviderFor(AppSettings? settings) =>
+        settings?.AISettings.ServiceType?.StartsWith("GitHubCopilot", StringComparison.OrdinalIgnoreCase) == true
+            ? "GitHub Copilot"
+            : "Azure OpenAI";
+
+    // Code and data names tokenise denser than prose: one repair prompt of 950,281 chars the provider
+    // counted as 292,525 tokens (3.25 chars per token). TokenHelper's 3.5 still paces rate limits.
+    public const double CharsPerToken = 3.25;
+
     public static int EstimateTokens(params string?[] promptParts) =>
-        promptParts.Sum(part => TokenHelper.EstimateTokens(part ?? string.Empty));
+        (int)Math.Ceiling(promptParts.Sum(part => (long)(part?.Length ?? 0)) / CharsPerToken);
 
     /// <summary>
     /// Chunk sizes that keep each chunk's prompt inside the budget, or null when chunking is off or

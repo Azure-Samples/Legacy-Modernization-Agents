@@ -160,6 +160,7 @@ public abstract class AgentBase
         ChatLogger?.LogUserMessage(AgentName, contextIdentifier, userPrompt, systemPrompt, requestId);
         long? inputTokens = null, outputTokens = null;
         UsageDetails? usage = null;
+        int? requestedOutputTokens = null;
         var outcomeRecorded = false;
         try
         {
@@ -177,6 +178,7 @@ public abstract class AgentBase
             {
                 // Use Chat Completions API with content-aware token/reasoning optimization
                 var (maxTokens, reasoningEffort) = CalculateTokenSettings(systemPrompt, userPrompt);
+                requestedOutputTokens = maxTokens;
 
                 var messages = new List<AIChatMessage>
                 {
@@ -229,17 +231,17 @@ public abstract class AgentBase
                     ex.GetType().Name, requestId, ex is OperationCanceledException, usage,
                     tooLarge ? AiLoopEvents.PromptTooLargeReason : null);
             if (tooLarge)
-                throw ProviderRejectedPrompt(ex, estimatedInputTokens);
+                throw ProviderRejectedPrompt(ex, estimatedInputTokens, requestedOutputTokens);
             Logger.LogError(ex, "[{Agent}] Error executing {ApiType} for {Context}",
                 AgentName, UseResponsesApi ? "Responses API" : "Chat Completions", contextIdentifier);
             throw;
         }
     }
 
-    // Only an operator-set window can stop a call here; see ContextWindowBudget.CertainlyTooLarge.
+    // Only an operator-set or provider-stated limit can stop a call here; see ContextWindowBudget.CertainlyTooLarge.
     private void ThrowIfPromptCannotFit(string systemPrompt, string userPrompt, string contextIdentifier)
     {
-        var budget = ContextWindowBudget.For(Settings, ModelId);
+        var budget = PromptBudget();
         var estimated = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
         if (!budget.CertainlyTooLarge(estimated)) return;
         AiLoopEvents.CallSkipped(AgentName, ProviderName, ModelId, contextIdentifier, AiLoopEvents.PromptTooLargeReason,
@@ -248,9 +250,18 @@ public abstract class AgentBase
             sentToProvider: false);
     }
 
-    private PromptTooLargeException ProviderRejectedPrompt(Exception ex, int estimatedTokens)
+    // The prompt budget for this agent's provider and model, including limits learned from earlier rejections.
+    protected ContextWindowBudget PromptBudget() => ContextWindowBudget.For(Settings, ModelId, ProviderName);
+
+    private PromptTooLargeException ProviderRejectedPrompt(Exception ex, int estimatedTokens, int? requestedOutputTokens)
     {
         var (tokens, limit) = LlmErrorClassifier.PromptTooLargeSize(ex);
+        if (LlmErrorClassifier.StatedPromptLimit(ex, requestedOutputTokens) is { } promptLimit)
+        {
+            LearnedModelLimits.Record(ProviderName, ModelId, promptLimit);
+            Logger.LogWarning("[{Agent}] {Provider} stated a {Limit:N0}-token prompt limit for {Model}; using it from now on",
+                AgentName, ProviderName, promptLimit, ModelId);
+        }
         return new PromptTooLargeException(ModelId, tokens ?? estimatedTokens, limit, tokensEstimated: tokens is null,
             sentToProvider: true, ex);
     }
@@ -308,7 +319,7 @@ public abstract class AgentBase
                     systemPrompt.Length + userPrompt.Length, 0, input, output, ex.GetType().Name, requestId,
                     ex is OperationCanceledException, usage, tooLarge ? AiLoopEvents.PromptTooLargeReason : null);
             if (tooLarge)
-                throw ProviderRejectedPrompt(ex, estimated);
+                throw ProviderRejectedPrompt(ex, estimated, maxTokens);
             throw;
         }
     }
@@ -325,7 +336,7 @@ public abstract class AgentBase
         string userPrompt,
         Func<CobolFile, ChunkingSettings, Task<CodeFile?>>? chunkedFallback)
     {
-        var budget = ContextWindowBudget.For(Settings, ModelId);
+        var budget = PromptBudget();
         var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
         if (budget.Fits(promptTokens))
             return (false, null);

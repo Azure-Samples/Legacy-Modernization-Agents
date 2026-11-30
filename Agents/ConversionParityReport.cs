@@ -88,6 +88,12 @@ public sealed record ProgramParityResult
     [JsonPropertyName("acceptedRepairs")] public int AcceptedRepairs { get; init; }
     [JsonPropertyName("repairNote")] public string? RepairNote { get; init; }
 
+    // Model calls made for batches when the repair prompt did not fit the model in one piece.
+    [JsonPropertyName("repairBatches")] public int RepairBatches { get; init; }
+
+    // Gaps ("axis|symbol") whose repair prompt does not fit the model even alone; never sent.
+    [JsonPropertyName("tooLargeToRepair")] public IReadOnlyList<string> TooLargeToRepair { get; init; } = [];
+
     [JsonPropertyName("axes")] public IReadOnlyList<ParityAxisResult> Axes { get; init; }
         = Array.Empty<ParityAxisResult>();
 
