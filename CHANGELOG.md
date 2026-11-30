@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- README: a Teach the parser flowchart (find, ask your AI, check and keep, portal evidence) with notes for architects and developers.
 - **AI Loop: portal AI calls and parser details** - Model calls made by portal endpoints (`POST /api/chat`, `POST /api/prompts/enhance-all`, `POST /api/prompts/score/{promptId}`) now appear in the AI Loop as **Portal AI** activities, running while the model works and then completed or failed, with endpoint, agent, model, timing and tokens (metadata only; the usage log gains `llm_request_started` lines with a `requestId` and `endpoint`). Parser runs are labelled **Starforge parser** and show engine, estates, programs parsed, succeeded, failed, cached, at reduced fidelity and taught as not programs, the taught rules file and the parse log; doctor records the engine, estates and rules file with the new `rekt-activity parser` step. A conversion shows which parse wrote the parser evidence it read. Running work is listed first.
 
 ### Removed

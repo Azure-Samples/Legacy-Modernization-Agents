@@ -41,6 +41,7 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 - [How it fits together](#how-it-fits-together)
   - [What runs where](#what-runs-where)
   - [Agent flowchart](#agent-flowchart)
+  - [Teach the parser flowchart](#teach-the-parser-flowchart)
   - [Docker containers](#docker-containers)
 - [Portal](#portal)
 - [Configuration](#configuration)
@@ -345,6 +346,90 @@ flowchart TD
 7. **Report:** results land in `output/<language>/<run>/` (`compile-status.json`, `conversion-parity.json`, migration report), and the **🔁 AI Loop** tab shows every call, retry and gate, with a progress bar for the step that is running (for example compile repair round 2 of 5, or parity program 12 of 55).
 
 See [Architecture](docs/architecture.md) for agent inputs and outputs, storage and data flow.
+
+### Teach the parser flowchart
+
+Starforge does not guess what a site's own COBOL words mean (`++INCLUDE`, a precompiler statement). Programs that use one stay **Partial**. Teach the parser asks **your own AI endpoint** what such a word is, but Starforge writes the rule itself, checks it against the whole estate and keeps it only if it passes. The AI never edits the parser or your code, and rules stay on your machine.
+
+```mermaid
+flowchart TD
+  subgraph FIND["1 · Find (no model)"]
+      PARSE[["./doctor.sh rekt-parse / rekt-full<br/>Starforge parse"]]
+      PARTIAL{"Places Starforge<br/>could not read?"}
+      DONE(["All programs Full"])
+      REPORT["Group places by problem and word<br/>teach-parser report · sends nothing"]
+      MODE{"STARFORGE_TEACH"}
+      OFF(["off: list places and the command"])
+  end
+
+  subgraph ASK["2 · Ask your AI"]
+      CONSENT{"Agreed for this estate<br/>and this endpoint?<br/>(asked once)"}
+      STOP(["No: nothing is sent"])
+      REDACT["Build the excerpt<br/>site names → W1, W2 …<br/>comments and literal text removed"]
+      ENDPOINT["ParserTeachAgent → your AI endpoint<br/>set by ./doctor.sh setup<br/><b>only step that leaves your machine</b>"]
+      CAT{"AI's category"}
+  end
+
+  subgraph KEEP["3 · Check and keep (no model)"]
+      FIX(["source-error / missing-copybook<br/>no rule: fix the source or add the copybook"])
+      GAP["parser-gap<br/>no rule: local note for the Starforge team"]
+      SHARE(["share id: you choose to post a<br/>checked, anonymised GitHub issue"])
+      RULE["Starforge builds the rule itself<br/>copyAlias · statement · notProgram"]
+      CHECK{"Parse the whole estate with the rule:<br/>fixes every place in the group<br/>and changes nothing else?"}
+      DROP(["Rule dropped"])
+      SAVE[("Config/starforge-dialect.local.json<br/>git-ignored · SHA-256 in parse output")]
+      REPARSE(["Parse again: those programs<br/>move from Partial to Full"])
+  end
+
+  subgraph SEE["Evidence in the portal"]
+      JOURNAL[("output/teach-parser/run/teach.json")]
+      USAGE[("output/.metrics/usage/teach.jsonl")]
+      LOOP["🔁 AI Loop · Teach parser session<br/>excerpt, answer, check, decision"]
+      TOKENS["Token usage · Teach parser<br/>tokens, model, AI service"]
+  end
+
+  PARSE --> PARTIAL
+  PARTIAL -->|no| DONE
+  PARTIAL -->|yes| REPORT --> MODE
+  MODE -->|off| OFF
+  MODE -->|"auto (default) / review"| CONSENT
+  CONSENT -->|no| STOP
+  CONSENT -->|"yes (review: per group)"| REDACT --> ENDPOINT --> CAT
+  CAT --> FIX
+  CAT --> GAP --> SHARE
+  CAT -->|"dialect-rule / not-cobol"| RULE --> CHECK
+  CHECK -->|no| DROP
+  CHECK -->|"yes (review: you confirm)"| SAVE --> REPARSE
+
+  CHECK -.-> JOURNAL
+  ENDPOINT -.-> USAGE
+  JOURNAL -.-> LOOP
+  USAGE -.-> TOKENS
+```
+
+**For architects**
+
+| Question | Answer |
+|---|---|
+| What leaves the machine? | One excerpt per group, only after you agree for that estate and endpoint. Site names are replaced by `W1`, `W2`, …; comments and literal contents are removed. It is still your code's structure, so your endpoint's own data terms apply. |
+| Which AI is asked? | The endpoint and model set by `./doctor.sh setup` (Azure OpenAI, OpenAI or GitHub Copilot) and its chat model. A different endpoint asks for agreement again. |
+| What can the AI change? | Nothing directly. It only picks a category, the rule kind and where a statement ends. Starforge builds the rule from what it found itself and keeps it only if the estate-wide check passes. |
+| What is kept? | Rules in `Config/starforge-dialect.local.json`, agreement in `Config/starforge-teach-consent.local.json` (both git-ignored). Every parse records the rules' SHA-256, so results show which rules they were made with. |
+| What is shared? | Nothing on its own. `teach-parser share <id>` writes a note checked against your estate's names; posting it is your choice. |
+| How is it audited? | Each run writes `output/teach-parser/<run>/teach.json` (what was sent, what the AI said, the check, the decision), shown in the **🔁 AI Loop** as **Teach parser**. Each model call is logged with tokens, model and AI service in `output/.metrics/usage/teach.jsonl`, shown in **Token usage** as **Teach parser**. |
+
+**For developers**
+
+| Piece | Where |
+|---|---|
+| Command (`report`, `run`, `list`, `remove`, `share`, `forget`) | `Cli/TeachParserCommand.cs`, `Cli/TeachParser.cs` |
+| Model call (AgentBase: retries, AI Loop events) | `Agents/ParserTeachAgent.cs` |
+| Agreement, run record, notes | `Cli/TeachConsent.cs`, `Cli/TeachJournal.cs`, `Cli/TeachNotes.cs` |
+| Rules read by every parse | `Parser/Starforge.Cobol/Dialect/DialectRules.cs` (`STARFORGE_RULES` picks another file) |
+| After-parse trigger (`STARFORGE_TEACH`) | `doctor.sh` |
+| Portal views | `McpChatWeb/Services/TeachRunActivity.cs` (AI Loop), `McpChatWeb/Services/TokenUsageReader.cs` (Token usage) |
+
+Commands, categories and rule kinds in detail: [Teach the parser](docs/teach-the-parser.md).
 
 ### Docker containers
 

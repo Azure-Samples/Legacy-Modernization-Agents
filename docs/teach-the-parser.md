@@ -10,6 +10,9 @@ on your machine; sharing anything with the Starforge team is your choice.
 
 Starforge is the only parser, so teaching applies to every parse.
 
+The [flowchart in the README](../README.md#teach-the-parser-flowchart) shows the whole loop, what
+leaves your machine and where each step is recorded.
+
 ## Commands
 
 ```bash
