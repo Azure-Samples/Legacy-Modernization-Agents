@@ -21,18 +21,22 @@ internal sealed partial class NativeCics
     private static readonly HashSet<string> LocalVerbs =
     [
         "ASSIGN", "ABEND", "SYNCPOINT", "ASKTIME", "FORMATTIME", "HANDLE", "LINK", "ENQ", "DEQ", "DELAY", "GET", "PUT",
-        "FETCH", "RUN", "XCTL", "SEND", "RECEIVE", "RETURN", "INQUIRE", "BIF", "WRITEQ", "READQ", "DELETEQ", "SET",
+        "FETCH", "RUN", "XCTL", "SEND", "RECEIVE", "RETURN", "INQUIRE", "BIF", "WRITEQ", "READQ", "DELETEQ", "SET", "START",
     ];
+
+    // Named counter commands: DEFINE, GET, QUERY, UPDATE, REWIND and DELETE with COUNTER or DCOUNTER.
+    private static readonly HashSet<string> CounterVerbs = ["DEFINE", "GET", "QUERY", "UPDATE", "REWIND", "DELETE"];
 
     private static readonly HashSet<string> FileUnsupported =
     [
-        "SYSID", "RBA", "RRN", "RBN", "XRBA", "SET", "TOKEN", "MASSINSERT", "GENERIC", "REQID", "DEBKEY", "DEBREC",
+        "SYSID", "RBA", "RRN", "RBN", "XRBA", "SET", "TOKEN", "MASSINSERT", "REQID", "DEBKEY", "DEBREC",
         "UNCOMMITTED", "CONSISTENT", "REPEATABLE",
     ];
 
     // The resource-name options whose operand a command only reads.
     public static readonly Func<CicsCommand, ExecOption, bool> NameOptions =
-        (_, option) => option.Name is "FILE" or "DATASET" or "QUEUE" or "TRANSID" or "MAP" or "MAPSET" or "PROGRAM";
+        (_, option) => option.Name is "FILE" or "DATASET" or "QUEUE" or "TRANSID" or "MAP" or "MAPSET" or "PROGRAM"
+            or "COUNTER" or "DCOUNTER" or "POOL";
 
     public static readonly Dictionary<string, string[]> ValueSymbols = new()
     {
@@ -125,6 +129,7 @@ internal sealed partial class NativeCics
         var values = new List<JsonObject>();
         var handleCondition = verb == "HANDLE" && x.Count > 4 && x[3].IsWord("CONDITION");
         var handleAbend = verb == "HANDLE" && x.Count > 4 && x[3].IsWord("ABEND");
+        var handleAid = verb == "HANDLE" && x.Count > 4 && x[3].IsWord("AID");
         for (var j = 3; j < end; j++)
         {
             if (x[j].Kind != XKind.Word)
@@ -145,7 +150,7 @@ internal sealed partial class NativeCics
                 var argument = ExecArguments.Classify(block, x, j + 2, close);
                 var content = new List<JsonNode>();
                 var inside = x.Skip(j + 2).Take(close - j - 2).ToList();
-                var label = handleCondition && name != "CONDITION" || handleAbend && name == "LABEL";
+                var label = handleCondition && name != "CONDITION" || handleAbend && name == "LABEL" || handleAid && name != "AID";
                 if (label)
                 {
                     if (inside.Count != 1 || inside[0].Kind != XKind.Word)
@@ -299,7 +304,9 @@ internal sealed partial class NativeCics
 
     private static string Form(string verb, List<string> names) => verb switch
     {
-        "HANDLE" when names.FirstOrDefault() is "CONDITION" or "ABEND" => verb + " " + names[0],
+        "HANDLE" when names.FirstOrDefault() is "CONDITION" or "ABEND" or "AID" => verb + " " + names[0],
+        _ when CounterVerbs.Contains(verb) && names.Any(n => n is "COUNTER" or "DCOUNTER") => verb + " COUNTER",
+        "GET" or "PUT" => verb + " CONTAINER",
         "SEND" or "RECEIVE" when names.Contains("MAP") => verb + " MAP",
         "WRITEQ" or "READQ" or "DELETEQ" => verb + (names.Contains("TD") ? " TD" : " TS"),
         "INQUIRE" when names.Contains("PROGRAM") => "INQUIRE PROGRAM",
@@ -311,8 +318,9 @@ internal sealed partial class NativeCics
     {
         "SEND" or "RECEIVE" or "RETURN" or "INQUIRE" or "BIF" => "parsed-cics-terminal-operation",
         "SET" when names.Contains("TERMINAL") => "parsed-cics-terminal-operation",
+        _ when CounterVerbs.Contains(verb) && names.Any(n => n is "COUNTER" or "DCOUNTER") => "parsed-cics-counter-operation",
         _ when FileVerbs.Contains(verb) => "parsed-cics-file-operation",
-        "RUN" => "parsed-cics-async-transaction",
+        "RUN" or "START" => "parsed-cics-async-transaction",
         "WRITEQ" or "READQ" or "DELETEQ" => "parsed-cics-queue-operation",
         "HANDLE" or "LINK" or "XCTL" => "parsed-cics-control-binding",
         "ENQ" or "DEQ" => "parsed-cics-lock-operation",
@@ -322,9 +330,18 @@ internal sealed partial class NativeCics
     private IEnumerable<JsonObject> Resources(Command command, string form)
     {
         var verb = command.Verb;
+        if (form.EndsWith(" COUNTER", StringComparison.Ordinal))
+        {
+            yield return Counter(command);
+            yield break;
+        }
+
         if (FileVerbs.Contains(verb))
         {
-            if (command.Names.Any(FileUnsupported.Contains))
+            // GENERIC matches on the leading KEYLENGTH bytes of RIDFLD; IBM allows it on keyed READ, STARTBR and DELETE.
+            if (command.Names.Any(FileUnsupported.Contains)
+                || command.Names.Contains("GENERIC") && (verb is not ("READ" or "STARTBR" or "DELETE")
+                    || !command.Names.Contains("KEYLENGTH") || !command.Names.Contains("RIDFLD")))
             {
                 throw new Problem("file-option");
             }
@@ -372,6 +389,18 @@ internal sealed partial class NativeCics
                 yield break;
             case "READQ TD" or "DELETEQ TD":
                 throw new Problem("queue");
+            case "HANDLE AID":
+                Aid(command);
+                yield break;
+            case "RECEIVE":
+                Receive(command);
+                yield break;
+            case "GET CONTAINER" or "PUT CONTAINER":
+                Container(command);
+                yield break;
+            case "START":
+                yield return Start(command);
+                yield break;
         }
 
         switch (verb)

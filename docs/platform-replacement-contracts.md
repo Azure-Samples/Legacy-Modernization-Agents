@@ -115,6 +115,72 @@ interface:
 
 SYSID, POOL and other options, and `READQ TD`/`DELETEQ TD`, are still refused.
 
+## CICS named counters
+
+`DEFINE`, `GET`, `QUERY`, `UPDATE`, `REWIND` and `DELETE` with `COUNTER` or
+`DCOUNTER` export as `CICS_COUNTER` bindings with
+`definitionScope: cics-named-counter-server`. A named counter lives in a
+coupling facility pool and is created by `DEFINE COUNTER`, so no CSD
+definition is needed or looked up. The counter and pool names are a literal,
+a read-only constant, or a data item filled at run time
+(`targetResolution: {kind: runtime-data-item}`). Without `POOL` the binding
+says `pool: {selection: default}`: the site's DFHNCOPT table or the NCPLDFT
+system parameter picks the pool.
+
+Only the options IBM documents for each verb are accepted (`VALUE`,
+`MINIMUM`, `MAXIMUM`, `INCREMENT`, `REDUCE`, `WRAP`, `COMPAREMIN`,
+`COMPAREMAX`, `NOSUSPEND`, `RESP`, `RESP2`, `NOHANDLE`). `GET` and `UPDATE`
+need `VALUE`, and `DEFINE` with `MINIMUM` needs `VALUE`.
+
+The converted code must use a target counter service with this interface:
+
+- `define(pool, counter, value, minimum, maximum)` creates a counter;
+  `delete(pool, counter)` removes it.
+- `get(pool, counter, increment, reduce, wrap)` returns the current value and
+  then adds the increment; `query` returns value, minimum and maximum without
+  changing them.
+- `update(pool, counter, value)` and `rewind(pool, counter)` set the value.
+- Values are 4 bytes for `COUNTER` and 8 bytes for `DCOUNTER`. A counter at
+  its limit raises SUPPCOND unless `WRAP` is given, and a missing counter
+  NOTFND.
+
+## Terminal RECEIVE without a map and HANDLE AID
+
+`RECEIVE` without `MAP` reads the terminal input into a data item. It takes
+`INTO` or `SET`, `LENGTH` or `FLENGTH` (required with `INTO`/`SET`),
+`MAXLENGTH` or `MAXFLENGTH`, `NOTRUNCATE` and the `RESP` options. The data
+items are bound like other CICS data operands.
+
+`HANDLE AID` names up to 16 attention keys (ENTER, CLEAR, CLRPARTN, PA1-PA3,
+PF1-PF24, ANYKEY, OPERID, LIGHTPEN, TRIGGER), each with an optional
+paragraph label bound as `CICS_LABEL`; a key without a label is ignored. The
+target dispatches on the key the user pressed, as in
+[terminal input events](#terminal-input-events).
+
+## Containers on the current channel
+
+`GET CONTAINER` and `PUT CONTAINER` without `CHANNEL` use the channel the
+program was started or linked with. They bind like the `CHANNEL` form; the
+target passes the current channel to the container service. BTS options
+(`ACTIVITY`, `ACQACTIVITY`, `PROCESS`, `ACQPROCESS`) are refused.
+
+## Generic file keys
+
+`READ`, `STARTBR` and `DELETE` on a file may use `GENERIC` when they also give
+`KEYLENGTH` and `RIDFLD`. The target matches records whose key starts with the
+first `KEYLENGTH` bytes of `RIDFLD`. `GENERIC` on any other command, or
+without `KEYLENGTH`, is refused.
+
+## Interval START
+
+`START TRANSID` with `INTERVAL`, `TIME`, or `AFTER`/`AT` with `HOURS`,
+`MINUTES` and `SECONDS` binds the transaction like `RETURN TRANSID`, with
+`controlEffect: interval-start`, and adds a `CICS_RUN` dependency on its
+program. The transaction must be defined in the CSD. The target schedules the
+transaction after the interval (now when none is given), with no data passed.
+`FROM`, `LENGTH`, `TERMID`, `USERID`, `SYSID`, `REQID`, `QUEUE`, `CHANNEL`
+and the other options are refused.
+
 ## Unresolved application AID semantics
 
 `UNRESOLVED_CICS_AID_SEMANTIC` identifies a condition involving standalone

@@ -534,6 +534,234 @@ public sealed class StarforgeEvidenceTests : RektEvidenceFixture
         Strings(Export()["dependencyDiagnostics"]).Should().Contain("starforge-unsupported:cics:" + reason);
     }
 
+    private const string TerminalProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 WS-RECV PIC X(80).
+               01 WS-LEN PIC S9(4) COMP.
+               01 WS-RESP PIC S9(8) COMP.
+               PROCEDURE DIVISION.
+               MAIN-PARA.
+                   EXEC CICS HANDLE AID CLEAR(END-PARA) PF3(END-PARA)
+                        PA1
+                   END-EXEC.
+                   EXEC CICS RECEIVE INTO(WS-RECV) LENGTH(WS-LEN)
+                        RESP(WS-RESP)
+                   END-EXEC.
+                   EXEC CICS RECEIVE END-EXEC.
+               END-PARA.
+                   EXEC CICS RETURN END-EXEC.
+        """;
+
+    private void WriteWith(string program, string command) =>
+        Write("estate/PROG.cbl", program.Replace("EXEC CICS RETURN END-EXEC.", "EXEC CICS " + command + "\n                   END-EXEC.\n"
+            + "                   EXEC CICS RETURN END-EXEC.", StringComparison.Ordinal) + "\n");
+
+    // The migration gate re-checks CICS evidence before any model call, so new commands must pass it too.
+    private void MigrationGateAccepts()
+    {
+        RektEvidence.Write(Source, Relative, Output, 0, null, null, null, null, NativeProducer.Starforge);
+        var file = new CobolToQuarkusMigration.Models.CobolFile { FileName = "PROG.cbl", FilePath = ProgramPath, Content = File.ReadAllText(ProgramPath) };
+        new CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidenceGate(Output).RequireVerified([file], Source);
+    }
+
+    [Fact]
+    public void ReceiveWithoutMapAndHandleAid_BindTheirDataAndLabels()
+    {
+        Write("estate/PROG.cbl", TerminalProgram + "\n");
+        var document = Export();
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        Objects(FirstStatement(document, "HANDLE")["resourceBindings"]).Select(item => ((string?)item["kind"], (string?)item["name"]))
+            .Should().Equal(("CICS_LABEL", "END-PARA"), ("CICS_LABEL", "END-PARA"));
+        var evidence = Gate();
+        Problems(evidence).Should().BeEmpty();
+        evidence["coverage"]!["EXEC_CICS"]!.GetValue<string>().Should().Be("complete");
+        MigrationGateAccepts();
+
+        FirstStatement(document, "HANDLE")["syntax"]!["children"]!.AsArray().Add(new JsonObject
+        {
+            ["node"] = "CicsOption", ["children"] = new JsonArray(new JsonObject { ["token"] = "RESP" }),
+        });
+        Save(ExportPath, document);
+        Problems(Gate()).Should().Contain("native-absence-proof-missing:EXEC_CICS");
+    }
+
+    [Theory]
+    [InlineData("RECEIVE INTO(WS-RECV)", "RECEIVE:receive-options")]
+    [InlineData("RECEIVE LENGTH(WS-LEN) NOTRUNCATE", "RECEIVE:receive-options")]
+    [InlineData("HANDLE AID PF25(END-PARA)", "HANDLE:aid-options")]
+    [InlineData("HANDLE AID CLEAR(END-PARA) CLEAR", "HANDLE:aid-options")]
+    public void ReceiveAndHandleAidWithInvalidOptions_AreRefused(string command, string reason)
+    {
+        WriteWith(TerminalProgram, command);
+
+        Strings(Export()["dependencyDiagnostics"]).Should().Contain("starforge-unsupported:cics:" + reason);
+    }
+
+    private const string CounterProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 WS-COUNTER PIC X(16) VALUE 'APPCUSTNUM'.
+               01 WS-POOL PIC X(8) VALUE 'APPPOOL'.
+               01 WS-NAME.
+                  03 WS-PREFIX PIC X(4) VALUE 'APP0'.
+                  03 WS-SUFFIX PIC X(6).
+               01 WS-VALUE PIC S9(8) COMP.
+               01 WS-RESP PIC S9(8) COMP.
+               01 WS-DATA PIC X(20).
+               01 WS-CHAN PIC X(16) VALUE 'DFHEP.DATA.00001'.
+               PROCEDURE DIVISION.
+                   EXEC CICS DEFINE COUNTER(WS-COUNTER) POOL(WS-POOL)
+                        VALUE(WS-VALUE) RESP(WS-RESP)
+                   END-EXEC.
+                   MOVE 'ICUS00' TO WS-SUFFIX.
+                   EXEC CICS GET COUNTER(WS-NAME) POOL(WS-POOL)
+                        VALUE(WS-VALUE) RESP(WS-RESP)
+                   END-EXEC.
+                   EXEC CICS QUERY DCOUNTER('APPTOTAL') VALUE(WS-VALUE)
+                        NOSUSPEND
+                   END-EXEC.
+                   EXEC CICS DELETE COUNTER(WS-COUNTER) POOL(WS-POOL)
+                        RESP(WS-RESP)
+                   END-EXEC.
+                   EXEC CICS GET CONTAINER(WS-CHAN) INTO(WS-DATA)
+                        RESP(WS-RESP)
+                   END-EXEC.
+                   EXEC CICS PUT CONTAINER('REPLY') FROM(WS-DATA)
+                   END-EXEC.
+                   EXEC CICS RETURN END-EXEC.
+        """;
+
+    [Fact]
+    public void NamedCountersAndCurrentChannelContainers_AreBoundWithoutADefinition()
+    {
+        Write("estate/PROG.cbl", CounterProgram + "\n");
+        var document = Export();
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        var counters = Objects(document["dependencyDialectStatements"])
+            .Where(statement => statement["resourceBindings"] is not null).SelectMany(statement => Objects(statement["resourceBindings"]))
+            .Where(binding => (string?)binding["kind"] == "CICS_COUNTER").ToList();
+        counters.Select(binding => ((string?)binding["name"], (string?)binding["counterType"], (string?)binding["targetResolution"]!["kind"],
+                (string?)binding["pool"]!["name"]))
+            .Should().Equal(("APPCUSTNUM", "COUNTER", "immutable-working-storage-literal", "APPPOOL"),
+                ("WS-NAME", "COUNTER", "runtime-data-item", "APPPOOL"), ("APPTOTAL", "DCOUNTER", "literal", null),
+                ("APPCUSTNUM", "COUNTER", "immutable-working-storage-literal", "APPPOOL"));
+        FirstStatement(document, "DELETE")["bindingBasis"]!.GetValue<string>().Should().Be("parsed-cics-counter-operation");
+        var evidence = Gate();
+        Problems(evidence).Should().BeEmpty();
+        evidence["coverage"]!["EXEC_CICS"]!.GetValue<string>().Should().Be("complete");
+        MigrationGateAccepts();
+
+        counters[0]["pool"]!["name"] = "OTHERPL";
+        Save(ExportPath, document);
+        Problems(Gate()).Should().Contain("native-absence-proof-missing:EXEC_CICS");
+    }
+
+    [Theory]
+    [InlineData("GET COUNTER(WS-COUNTER) RESP(WS-RESP)", "GET:counter-options")]
+    [InlineData("DEFINE COUNTER('C1') MINIMUM(1)", "DEFINE:counter-options")]
+    [InlineData("UPDATE COUNTER('C1') DCOUNTER('C2') VALUE(WS-VALUE)", "UPDATE:counter-options")]
+    [InlineData("REWIND COUNTER('C1') POOL('9POOL')", "REWIND:counter-name:POOL")]
+    [InlineData("REWIND COUNTER('C1') POOL('POOLNAME9')", "REWIND:literal:POOL")]
+    [InlineData("GET CONTAINER('C1') ACTIVITY('A1') INTO(WS-DATA)", "GET:container-options")]
+    public void CounterAndContainerCommandsWithInvalidOptions_AreRefused(string command, string reason)
+    {
+        WriteWith(CounterProgram, command);
+
+        Strings(Export()["dependencyDiagnostics"]).Should().Contain("starforge-unsupported:cics:" + reason);
+    }
+
+    private const string GenericReadProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 WS-KEY PIC X(8).
+               01 WS-REC PIC X(80).
+               01 WS-KEYLEN PIC S9(4) COMP VALUE 4.
+               PROCEDURE DIVISION.
+                   EXEC CICS READ FILE('CUSTF') INTO(WS-REC)
+                        RIDFLD(WS-KEY) KEYLENGTH(WS-KEYLEN) GENERIC GTEQ
+                   END-EXEC.
+                   EXEC CICS RETURN END-EXEC.
+        """;
+
+    [Theory]
+    [InlineData("KEYLENGTH(WS-KEYLEN) GENERIC GTEQ", "")]
+    [InlineData("GENERIC GTEQ", "starforge-unsupported:cics:READ:file-option")]
+    public void ReadGeneric_IsBoundOnlyWithAKeyLength(string options, string refusal)
+    {
+        Write("estate/PROG.cbl", GenericReadProgram.Replace("KEYLENGTH(WS-KEYLEN) GENERIC GTEQ", options, StringComparison.Ordinal) + "\n");
+        var csd = Write("csd/DEFS.csd", "DEFINE FILE(CUSTF) GROUP(G) DSNAME(A.CUST) RECORDSIZE(80) KEYLENGTH(8)\n");
+
+        var document = Export(cicsDefinitions: [csd]);
+
+        if (refusal != "")
+        {
+            Strings(document["dependencyDiagnostics"]).Should().Equal(refusal);
+            return;
+        }
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        Problems(Gate()).Should().BeEmpty();
+        MigrationGateAccepts();
+    }
+
+    private const string StartProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 WS-RESP PIC S9(8) COMP.
+               PROCEDURE DIVISION.
+                   EXEC CICS START TRANSID('TRN1') AFTER MINUTES(1)
+                        RESP(WS-RESP)
+                   END-EXEC.
+                   EXEC CICS RETURN END-EXEC.
+        """;
+
+    [Fact]
+    public void StartTransid_BindsTheTransactionAndRunsItsProgram()
+    {
+        Write("estate/PROG.cbl", StartProgram + "\n");
+        Write("estate/AGY1.cbl", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. AGY1.\n       PROCEDURE DIVISION.\n           GOBACK.\n");
+        var csd = Write("csd/DEFS.csd", "DEFINE TRANSACTION(TRN1) GROUP(G) PROGRAM(AGY1)\nDEFINE PROGRAM(AGY1) GROUP(G)\n");
+
+        var document = Export(cicsDefinitions: [csd]);
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        var transaction = Objects(FirstStatement(document, "START")["resourceBindings"]).Single(item => (string?)item["kind"] == "CICS_TRANSACTION");
+        ((string?)transaction["controlEffect"]).Should().Be("interval-start");
+        Objects(document["dependencies"]).Select(item => (string?)item["dependencyKind"]).Should().Contain("CICS_RUN");
+        var evidence = Gate();
+        Problems(evidence).Should().BeEmpty();
+        evidence["coverage"]!["EXEC_CICS"]!.GetValue<string>().Should().Be("complete");
+        MigrationGateAccepts();
+
+        transaction["controlEffect"] = "transaction-continuation";
+        Save(ExportPath, document);
+        Problems(Gate()).Should().Contain("native-absence-proof-missing:EXEC_CICS");
+    }
+
+    [Theory]
+    [InlineData("START TRANSID('TRN1') FROM(WS-RESP)", "START:start-options")]
+    [InlineData("START TRANSID('TRN1') INTERVAL(10) AFTER SECONDS(5)", "START:start-options")]
+    [InlineData("START TRANSID('TRN1') AFTER", "START:start-options")]
+    [InlineData("START TRANSID('TRN9')", "START:transaction-definition:TRN9")]
+    public void StartWithUnsupportedOptionsOrAnUndefinedTransaction_IsRefused(string command, string reason)
+    {
+        WriteWith(StartProgram, command);
+        var csd = Write("csd/DEFS.csd", "DEFINE TRANSACTION(TRN1) GROUP(G) PROGRAM(AGY1)\nDEFINE PROGRAM(AGY1) GROUP(G)\n");
+
+        Strings(Export(cicsDefinitions: [csd])["dependencyDiagnostics"]).Should().Contain("starforge-unsupported:cics:" + reason);
+    }
+
     private const string ReplacingProgram = """
                IDENTIFICATION DIVISION.
                PROGRAM-ID. PROG.

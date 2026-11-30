@@ -290,6 +290,21 @@ public sealed partial class DependencyEvidenceGate
         return parts.Length == 2 && NativeProducer.IsRule(parts[0], "Cics_send_fromContext") && Tail(parts[1]);
     }
 
+    // Starforge RECEIVE without MAP: raw terminal input, with each option's operand present exactly when it takes one.
+    private static bool PlainReceive(JsonElement syntax)
+    {
+        if (!NativeProducer.IsStarforge) return false;
+        var words = NativeProducer.CommandWords(syntax);
+        return NativeProducer.PlainReceive(words)
+            && words.Skip(1).All(word => CicsOperands(syntax, word).Count == (NativeProducer.PlainReceiveOptions[word] ? 1 : 0));
+    }
+
+    // Starforge HANDLE AID key[(label)]...: labels are validated as CICS_LABEL bindings; no data operands.
+    private static bool HandleAid(JsonElement syntax) =>
+        NativeProducer.IsStarforge && NativeProducer.IsRule(syntax, "Cics_handle_aidContext")
+        && NativeProducer.HandleAid(NativeProducer.CommandWords(syntax))
+        && !CicsNodes(syntax).Any(node => NativeProducer.IsRule(node, "VariableNameUsageContext"));
+
     // HANDLE CONDITION name[(label)]...: labels are validated as CICS_LABEL bindings; no RESP/NOHANDLE/WAIT.
     private static bool HandleCondition(JsonElement syntax)
     {
@@ -332,7 +347,8 @@ public sealed partial class DependencyEvidenceGate
                 "Cics_sendContext" => rules.Overlaps(["Cics_send_control_minContext", "Cics_send_map_minContext",
                     "Cics_send_text_stdContext"]) || PlainSend(syntax),
                 "Cics_receiveContext" => rules.Contains("Cics_receive_mapContext")
-                    && !rules.Contains("Cics_receive_mappingdevContext") && CicsOperands(syntax, "INPARTN").Count == 0,
+                    && !rules.Contains("Cics_receive_mappingdevContext") && CicsOperands(syntax, "INPARTN").Count == 0
+                    || PlainReceive(syntax),
                 "Cics_returnContext" => !rules.Contains("Cics_return_inputmsgContext")
                     && !tokens.Intersect(["CHANNEL", "ENDACTIVITY"]).Any(),
                 "Cics_inquireContext" => rules.Contains("Cics_inquire_programContext") && CicsOperands(syntax, "PROGRAM").Count == 1
@@ -340,7 +356,7 @@ public sealed partial class DependencyEvidenceGate
                     || rules.Contains("Cics_inquire_associationContext") && CicsOperands(syntax, "ASSOCIATION").Count == 1,
                 "Cics_set_terminalContext" => true,
                 "Cics_bifContext" => rules.Contains("Cics_bif_deeditContext") && CicsOperands(syntax, "FIELD").Count == 1,
-                "Cics_handleContext" => HandleCondition(syntax) || rules.Contains("Cics_handle_abendContext")
+                "Cics_handleContext" => HandleCondition(syntax) || HandleAid(syntax) || rules.Contains("Cics_handle_abendContext")
                     && !tokens.Intersect(["PROGRAM", "RESET"]).Any()
                     && (CicsOperands(syntax, "LABEL").Count, tokens.Count(token => token == "CANCEL")) is (1, 0) or (0, 1),
                 _ => false

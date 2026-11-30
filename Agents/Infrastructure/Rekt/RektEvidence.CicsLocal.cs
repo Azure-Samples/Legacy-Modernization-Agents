@@ -40,8 +40,10 @@ public static partial class RektEvidence
         return obj.Count == keys;
     }
 
-    private static string BindingBasis(bool terminal, bool fileOperation, bool asynchronous, bool queue, bool control, bool lockOperation) =>
-        terminal ? "parsed-cics-terminal-operation"
+    private static string BindingBasis(bool terminal, bool fileOperation, bool asynchronous, bool queue, bool control, bool lockOperation,
+        bool counter = false) =>
+        counter ? "parsed-cics-counter-operation"
+        : terminal ? "parsed-cics-terminal-operation"
         : fileOperation ? "parsed-cics-file-operation"
         : asynchronous ? "parsed-cics-async-transaction"
         : queue ? "parsed-cics-queue-operation"
@@ -52,28 +54,41 @@ public static partial class RektEvidence
     {
         var rule = StatementRule(statement)!;
         var control = rule is "Cics_handleContext" or "Cics_linkContext" or "Cics_xctlContext";
-        var fileOperation = CicsFileOperations.ContainsKey(rule);
+        var counter = NativeProducer.IsStarforge && IsRule(syntax, "Cics_counterContext");
+        var fileOperation = !counter && CicsFileOperations.ContainsKey(rule);
         var lockOperation = rule is "Cics_enqContext" or "Cics_deqContext";
-        var asynchronous = rule == "Cics_runContext";
+        var asynchronous = rule is "Cics_runContext" or "Cics_startContext";
         var queue = rule is "Cics_writeqContext" or "Cics_readqContext" or "Cics_deleteqContext";
         var terminal = CicsTerminalOperations.Contains(rule);
         var inquiry = rule == "Cics_inquireContext" && nodes.Any(node => IsRule(node, "Cics_inquire_programContext"));
-        var operations = fileOperation ? CicsFileOperations[rule] : [CicsLocalOperations[rule]];
+        var operations = fileOperation ? CicsFileOperations[rule]
+            : CicsLocalOperations.TryGetValue(rule, out var single) ? [single] : counter && rule == "Cics_deleteContext" ? ["DELETE"] : [];
         var operation = Str(statement, "operation");
         if (!operations.Contains(operation) || tokens.Count == 0 || tokens[0].ToUpperInvariant() != operation
-            || Str(statement, "bindingBasis") != BindingBasis(terminal, fileOperation, asynchronous, queue, control, lockOperation)
+            || Str(statement, "bindingBasis") != BindingBasis(terminal, fileOperation, asynchronous, queue, control, lockOperation, counter)
             || PyJson.Truthy(Get(statement, "bindingDiagnostics")))
             return false;
         if (terminal && !CicsTerminalVariant(syntax)) return false;
         if (terminal && CicsCompact(Str(statement, "sourceText")!) != CicsCompact(string.Concat(tokens))) return false;
         if (lockOperation && tokens.Count(token => token.ToUpperInvariant() == "RESOURCE") != 1) return false;
-        if (rule is "Cics_getContext" or "Cics_putContext" && !nodes.Any(node =>
-                IsRule(node, rule == "Cics_getContext" ? "Cics_get_channelContext" : "Cics_put_channelContext")))
+        // GET/PUT CONTAINER without CHANNEL uses the current channel; BTS activity and process containers are refused.
+        var verbRole = rule == "Cics_getContext" ? "Cics_get_" : "Cics_put_";
+        if (rule is "Cics_getContext" or "Cics_putContext" && !counter
+            && (!nodes.Any(node => IsRule(node, verbRole + "channelContext") || NativeProducer.IsStarforge && IsRule(node, verbRole + "containerContext"))
+                || CommandWords(syntax).Any(word => word is "ACTIVITY" or "ACQACTIVITY" or "PROCESS" or "ACQPROCESS")))
             return false;
         var children = Items(syntax, "children").ToList();
         // A Starforge command node is itself the HANDLE CONDITION form, with CONDITION as its second word.
         var condition = rule != "Cics_handleContext" ? null : NativeProducer.IsStarforge ? syntax : children.Count == 2 ? children[1] : null;
-        if (IsRule(condition, "Cics_handle_conditionContext"))
+        if (rule == "Cics_handleContext" && NativeProducer.IsStarforge && IsRule(syntax, "Cics_handle_aidContext"))
+        {
+            // HANDLE AID key[(label)]...: each label is checked below as a CICS_LABEL binding; no data operands.
+            var words = CommandWords(syntax);
+            if (!NativeProducer.HandleAid(words) || words.Skip(2).Any(word => CicsOperands(syntax, word).Count > 1)
+                || nodes.Any(node => IsRule(node, "VariableNameUsageContext")))
+                return false;
+        }
+        else if (IsRule(condition, "Cics_handle_conditionContext"))
         {
             // HANDLE CONDITION name[(label)]...: labels are checked below as CICS_LABEL bindings.
             var parts = Items(condition, "children").Skip(NativeProducer.IsStarforge ? 1 : 0).ToList();
@@ -159,6 +174,9 @@ public static partial class RektEvidence
         var files = OfKind("CICS_FILE");
         var queues = OfKind("CICS_TDQUEUE");
         var tsQueues = OfKind("CICS_TSQUEUE");
+        var counters = OfKind("CICS_COUNTER");
+        if (counter || counters.Count > 0)
+            return counter && counters.Count == 1 && local.Count + 1 == bindings.Count && NativeCicsCounterBound(syntax, operation!, counters[0]);
         if (queue)
             return tsQueues.Count == 1
                 ? local.Count + 1 == bindings.Count && NativeCicsTsqueueBound(syntax, operation!, tsQueues[0])
@@ -182,6 +200,7 @@ public static partial class RektEvidence
         if (maps.Count != CicsOperands(syntax, "MAP").Count || maps.Any(binding => !NativeCicsMapBound(syntax, binding)))
             return false;
         if (rule == "Cics_returnContext") return NativeCicsContinuationBound(syntax, transactions);
+        if (rule == "Cics_startContext") return NativeCicsStartBound(syntax, transactions);
         if (asynchronous) return NativeCicsTransactionsBound(nodes, tokens, transactions);
         if (transactions.Count > 0) return false;
         if (programs.Count == 0) return true;

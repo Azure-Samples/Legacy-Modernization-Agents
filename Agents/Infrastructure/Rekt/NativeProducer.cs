@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -114,7 +115,9 @@ public static class NativeProducer
         ["DEQ"] = "Cics_deqContext", ["DELAY"] = "Cics_delayContext", ["GET"] = "Cics_getContext",
         ["PUT"] = "Cics_putContext", ["FETCH"] = "Cics_fetchContext", ["RUN"] = "Cics_runContext",
         ["INQUIRE"] = "Cics_inquireContext", ["BIF"] = "Cics_bifContext", ["WRITEQ"] = "Cics_writeqContext",
-        ["READQ"] = "Cics_readqContext", ["DELETEQ"] = "Cics_deleteqContext",
+        ["READQ"] = "Cics_readqContext", ["DELETEQ"] = "Cics_deleteqContext", ["DEFINE"] = "Cics_defineContext",
+        ["QUERY"] = "Cics_queryContext", ["UPDATE"] = "Cics_updateContext", ["REWIND"] = "Cics_rewindContext",
+        ["START"] = "Cics_startContext",
     };
 
     // Verb form roles keyed by verb + a leading word or option the form is recognised by.
@@ -130,7 +133,8 @@ public static class NativeProducer
         ("WRITE", "DATASET", "Cics_write_fileContext"), ("DELETE", "FILE", "Cics_delete_fileContext"),
         ("DELETE", "DATASET", "Cics_delete_fileContext"), ("GET", "CHANNEL", "Cics_get_channelContext"),
         ("PUT", "CHANNEL", "Cics_put_channelContext"), ("RUN", "TRANSID", "Cics_run_transidContext"),
-        ("LINK", "PROGRAM", "Cics_link_programContext"),
+        ("LINK", "PROGRAM", "Cics_link_programContext"), ("GET", "CONTAINER", "Cics_get_containerContext"),
+        ("PUT", "CONTAINER", "Cics_put_containerContext"), ("HANDLE", "AID", "Cics_handle_aidContext"),
     ];
 
     // Roles of one Starforge node from its kind, leading tokens and option names; unmapped kinds have none.
@@ -175,6 +179,9 @@ public static class NativeProducer
                 // A queue command without TD is a TS queue command; the TS keyword is optional.
                 if (first is "WRITEQ" or "READQ" or "DELETEQ" && !leading.Skip(1).Contains("TD") && !options.Contains("TD"))
                     roles.Add("Cics_" + first.ToLowerInvariant() + "_tsContext");
+                if (first is "DEFINE" or "GET" or "QUERY" or "UPDATE" or "REWIND" or "DELETE"
+                    && (options.Contains("COUNTER") || options.Contains("DCOUNTER")))
+                    roles.Add("Cics_counterContext");
                 return roles;
             default:
                 return [];
@@ -314,6 +321,35 @@ public static class NativeProducer
         && words.Count(word => word is "LENGTH" or "FLENGTH") <= 1
         && words.Skip(2).All(word => word is "LENGTH" or "FLENGTH" or "WAIT" or "ERASE" or "RESP" or "RESP2" or "NOHANDLE")
         && words.Distinct().Count() == words.Count;
+
+    // RECEIVE [INTO|SET(area) LENGTH|FLENGTH(n) [MAXLENGTH|MAXFLENGTH(n)] [NOTRUNCATE]] [RESP/RESP2/NOHANDLE]:
+    // raw input from the principal facility. Each option word maps to whether it takes an operand.
+    public static readonly IReadOnlyDictionary<string, bool> PlainReceiveOptions = new Dictionary<string, bool>(StringComparer.Ordinal)
+    {
+        ["INTO"] = true, ["SET"] = true, ["LENGTH"] = true, ["FLENGTH"] = true, ["MAXLENGTH"] = true, ["MAXFLENGTH"] = true,
+        ["NOTRUNCATE"] = false, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+    };
+
+    public static bool PlainReceive(IReadOnlyList<string> words)
+    {
+        if (words.Count == 0 || words[0] != "RECEIVE" || words.Distinct().Count() != words.Count
+            || !words.Skip(1).All(PlainReceiveOptions.ContainsKey))
+            return false;
+        var areas = words.Count(word => word is "INTO" or "SET");
+        return areas <= 1 && words.Count(word => word is "LENGTH" or "FLENGTH") == areas
+            && words.Count(word => word is "MAXLENGTH" or "MAXFLENGTH") <= areas && (areas == 1 || !words.Contains("NOTRUNCATE"));
+    }
+
+    private static readonly HashSet<string> AidKeys =
+    [
+        "ANYKEY", "CLEAR", "CLRPARTN", "ENTER", "LIGHTPEN", "OPERID", "PA1", "PA2", "PA3", "TRIGGER",
+        .. Enumerable.Range(1, 24).Select(number => "PF" + number.ToString(CultureInfo.InvariantCulture)),
+    ];
+
+    // HANDLE AID key[(label)]...: 1 to 16 distinct attention keys; no RESP, RESP2 or NOHANDLE.
+    public static bool HandleAid(IReadOnlyList<string> words) =>
+        words.Count is > 2 and <= 18 && words[0] == "HANDLE" && words[1] == "AID"
+        && words.Skip(2).All(AidKeys.Contains) && words.Distinct().Count() == words.Count;
 
     // A synthetic one-name operand node in the current producer's format.
     public static JsonObject NameOperand(string operand) => IsStarforge

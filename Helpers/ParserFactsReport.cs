@@ -375,6 +375,9 @@ public static class ParserFactsReport
                     case "CICS_TSQUEUE":
                         Add(data, ("TS queue", name, ""), operation);
                         break;
+                    case "CICS_COUNTER":
+                        Add(data, ("Named counter", name, ""), operation);
+                        break;
                     case "CICS_MAP":
                         var mapset = Attribute(binding, "mapset");
                         AddOnce(program.Screens, new ParserFact("BMS map",
