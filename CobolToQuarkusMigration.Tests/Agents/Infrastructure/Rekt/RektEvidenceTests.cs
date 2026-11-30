@@ -16,6 +16,10 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
         RektEvidence.CicsProgramAttributesValid(J("""{"language": "COBOL", "dynamic": "NO"}""")).Should().BeTrue();
         RektEvidence.CicsProgramAttributesValid(
             J("""{"language": "COBOL", "dynamic": "NO", "dynamicProvenance": "cics-default"}""")).Should().BeTrue();
+        RektEvidence.CicsProgramAttributesValid(J("""
+            {"language": "COBOL", "dynamic": "NO", "dynamicProvenance": "cics-default",
+             "languageProvenance": "cics-blank-language-environment"}
+            """)).Should().BeTrue();
         foreach (var attributes in new[]
                  {
                      """{"language": "COBOL", "dynamic": "YES"}""",
@@ -26,6 +30,26 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
                      """{"language": "COBOL", "dynamic": "NO", "dynamicProvenance": "cics-default", "extra": 1}""",
                  })
             RektEvidence.CicsProgramAttributesValid(J(attributes)).Should().BeFalse(attributes);
+    }
+
+    [Fact]
+    public void CicsTransactionAttributes_AcceptExplicitOrDefaultedIbmDefaultsOnly()
+    {
+        RektEvidence.CicsTransactionAttributesValid(
+            J("""{"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED"}""")).Should().BeTrue();
+        RektEvidence.CicsTransactionAttributesValid(J("""
+            {"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED",
+             "dynamicProvenance": "cics-default", "statusProvenance": "cics-default"}
+            """)).Should().BeTrue();
+        foreach (var attributes in new[]
+                 {
+                     """{"program": "P", "dynamic": "YES", "routable": "NO", "status": "ENABLED"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO", "status": "DISABLED", "statusProvenance": "cics-default"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED", "routableProvenance": "guessed"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED", "extra": 1}""",
+                 })
+            RektEvidence.CicsTransactionAttributesValid(J(attributes)).Should().BeFalse(attributes);
     }
 
     [Fact]

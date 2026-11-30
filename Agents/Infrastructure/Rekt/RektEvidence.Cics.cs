@@ -341,8 +341,7 @@ public static partial class RektEvidence
         var program = Has(transaction, "programBinding") ? Get(transaction, "programBinding") : new JsonObject();
         return name is not null && StrEquals(Get(transaction, "name"), name)
             && Str(transaction, "controlEffect") == "transaction-continuation"
-            && KeysAre(attributes, "program", "dynamic", "routable", "status")
-            && Str(attributes, "dynamic") == "NO" && Str(attributes, "routable") == "NO" && Str(attributes, "status") == "ENABLED"
+            && CicsTransactionAttributesValid(attributes)
             && program is JsonObject && Str(program, "kind") == "CICS_PROGRAM"
             && PyJson.PyEquals(Get(program, "name"), Get(attributes, "program"))
             && CicsProgramAttributesValid(Get(program, "attributes"))

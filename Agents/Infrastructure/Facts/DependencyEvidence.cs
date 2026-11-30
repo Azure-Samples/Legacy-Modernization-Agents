@@ -750,7 +750,9 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         // IBM CICS runs COBOL under Language Environment with LANGUAGE(COBOL) or a blank LANGUAGE.
         return names.Length == 2
             || names.Length == 3 && Text(attributes, "dynamicProvenance") == "cics-default"
-            || names.Length == 3 && Text(attributes, "languageProvenance") == "cics-blank-language-environment";
+            || names.Length == 3 && Text(attributes, "languageProvenance") == "cics-blank-language-environment"
+            || names.Length == 4 && Text(attributes, "dynamicProvenance") == "cics-default"
+                && Text(attributes, "languageProvenance") == "cics-blank-language-environment";
     }
 
     private static void ValidateBmsLayouts(string identity, DependencyEvidence evidence,
@@ -844,8 +846,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             foreach (var transaction in transactions)
             {
                 if (!transaction.TryGetProperty("attributes", out var attributes)
-                    || Text(attributes, "dynamic") != "NO" || Text(attributes, "routable") != "NO"
-                    || Text(attributes, "status") != "ENABLED"
+                    || !RektEvidence.CicsTransactionAttributesValid(JsonNode.Parse(attributes.GetRawText()))
                     || !Bound(transaction, "CICS_TRANSACTION")
                     || !transaction.TryGetProperty("programBinding", out var program)
                     || Text(program, "kind") != "CICS_PROGRAM"

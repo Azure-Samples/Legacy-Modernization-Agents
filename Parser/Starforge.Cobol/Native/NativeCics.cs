@@ -767,7 +767,7 @@ internal sealed partial class NativeCics
         var definition = _catalog.Find("PROGRAM", name) ?? throw new Problem("program-definition:" + name);
         var language = definition.Keyword("LANGUAGE");
         var dynamic = definition.Keyword("DYNAMIC");
-        if (language is not (null or "COBOL") || dynamic is not (null or "NO") || language is null && dynamic is null)
+        if (language is not (null or "COBOL") || dynamic is not (null or "NO"))
         {
             throw new Problem("program-attributes:" + name);
         }
@@ -868,10 +868,32 @@ internal sealed partial class NativeCics
     private JsonObject Transaction(string name, JsonObject proof)
     {
         var definition = _catalog.Find("TRANSACTION", name) ?? throw new Problem("transaction-definition:" + name);
-        if (definition["PROGRAM"] is not { } program || definition.Keyword("DYNAMIC") != "NO" || definition.Keyword("ROUTABLE") != "NO"
-            || definition.Keyword("STATUS") != "ENABLED")
+        if (definition["PROGRAM"] is not { } program)
         {
             throw new Problem("transaction-attributes:" + name);
+        }
+
+        var attributes = new JsonObject { ["program"] = program.ToUpperInvariant() };
+        var defaulted = new List<string>();
+        foreach (var (key, keyword, value) in TransactionDefaults)
+        {
+            // An omitted attribute takes the IBM CSD default; any other explicit value changes routing or availability.
+            var found = definition.Keyword(keyword);
+            if (found is not null && found != value)
+            {
+                throw new Problem("transaction-attributes:" + name);
+            }
+
+            attributes[key] = value;
+            if (found is null)
+            {
+                defaulted.Add(key);
+            }
+        }
+
+        foreach (var key in defaulted)
+        {
+            attributes[key + "Provenance"] = "cics-default";
         }
 
         return new JsonObject
@@ -880,17 +902,15 @@ internal sealed partial class NativeCics
             ["name"] = name,
             ["sourcePath"] = definition.Path,
             ["sourceSha256"] = definition.Sha256,
-            ["attributes"] = new JsonObject
-            {
-                ["program"] = program.ToUpperInvariant(),
-                ["dynamic"] = "NO",
-                ["routable"] = "NO",
-                ["status"] = "ENABLED",
-            },
+            ["attributes"] = attributes,
             ["programBinding"] = Program(program.ToUpperInvariant()),
             ["targetResolution"] = proof,
         };
     }
+
+    // IBM CSD TRANSACTION defaults: DYNAMIC(NO), ROUTABLE(NO), STATUS(ENABLED).
+    private static readonly (string Key, string Keyword, string Value)[] TransactionDefaults =
+        [("dynamic", "DYNAMIC", "NO"), ("routable", "ROUTABLE", "NO"), ("status", "STATUS", "ENABLED")];
 
     private static int? Int(string? text) => int.TryParse(text, out var value) && value >= 0 ? value : null;
 

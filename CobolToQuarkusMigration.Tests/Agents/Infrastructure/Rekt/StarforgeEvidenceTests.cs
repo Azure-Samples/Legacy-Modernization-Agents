@@ -327,6 +327,38 @@ public sealed class StarforgeEvidenceTests : RektEvidenceFixture
             "native-absence-proof-missing:EXEC_CICS");
     }
 
+    private const string ReturnProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               PROCEDURE DIVISION.
+                   EXEC CICS RETURN TRANSID('TRN1') END-EXEC.
+        """;
+
+    // IBM CSD defaults: an omitted DYNAMIC, ROUTABLE, STATUS or LANGUAGE needs no explicit value.
+    [Theory]
+    [InlineData("", "")]
+    [InlineData(" ROUTABLE(YES)", "starforge-unsupported:cics:RETURN:transaction-attributes:TRN1")]
+    [InlineData(" STATUS(DISABLED)", "starforge-unsupported:cics:RETURN:transaction-attributes:TRN1")]
+    public void ReturnTransidOfTransactionWithCsdDefaults_IsCompleteUnlessAnAttributeIsExplicitlyOther(string extra, string refusal)
+    {
+        Write("estate/PROG.cbl", ReturnProgram + "\n");
+        var csd = Write("csd/DEFS.csd", $"DEFINE TRANSACTION(TRN1) GROUP(G) PROGRAM(PROG){extra}\nDEFINE PROGRAM(PROG) GROUP(G)\n");
+
+        var document = Export(cicsDefinitions: [csd]);
+
+        if (refusal != "")
+        {
+            Strings(document["dependencyDiagnostics"]).Should().Equal(refusal);
+            return;
+        }
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        var transaction = Objects(FirstStatement(document, "RETURN")["resourceBindings"]).Single();
+        transaction["attributes"]!.ToJsonString().Should().Be(
+            """{"program":"PROG","dynamic":"NO","routable":"NO","status":"ENABLED","dynamicProvenance":"cics-default","routableProvenance":"cics-default","statusProvenance":"cics-default"}""");
+        Problems(Gate()).Should().BeEmpty();
+    }
+
     private const string ReplacingProgram = """
                IDENTIFICATION DIVISION.
                PROGRAM-ID. PROG.

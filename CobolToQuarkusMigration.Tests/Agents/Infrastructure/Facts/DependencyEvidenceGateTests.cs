@@ -648,6 +648,9 @@ public sealed class DependencyEvidenceGateTests : IDisposable
     [InlineData("program-dynamic-yes")]
     [InlineData("program-dynamic-missing")]
     [InlineData("program-dynamic-guessed-provenance")]
+    [InlineData("program-all-defaults")]
+    [InlineData("transaction-defaults")]
+    [InlineData("transaction-guessed-default")]
     public void AsyncRunRequiresCatalogBindingsAndTheActualParsedChild(string damage)
     {
         object programAttributes = damage switch
@@ -656,7 +659,25 @@ public sealed class DependencyEvidenceGateTests : IDisposable
             "program-dynamic-yes" => new { language = "COBOL", dynamic = "YES" },
             "program-dynamic-missing" => new { language = "COBOL" },
             "program-dynamic-guessed-provenance" => new { language = "COBOL", dynamic = "NO", dynamicProvenance = "guessed" },
+            "program-all-defaults" => new
+            {
+                language = "COBOL", dynamic = "NO", dynamicProvenance = "cics-default",
+                languageProvenance = "cics-blank-language-environment"
+            },
             _ => new { language = "COBOL", dynamic = "NO" }
+        };
+        object transactionAttributes = damage switch
+        {
+            "transaction-defaults" => new
+            {
+                program = "SUB", dynamic = "NO", routable = "NO", status = "ENABLED",
+                dynamicProvenance = "cics-default", routableProvenance = "cics-default", statusProvenance = "cics-default"
+            },
+            "transaction-guessed-default" => new
+            {
+                program = "SUB", dynamic = "NO", routable = "NO", status = "ENABLED", statusProvenance = "guessed"
+            },
+            _ => new { program = "SUB", dynamic = "NO", routable = damage == "remote" ? "YES" : "NO", status = "ENABLED" }
         };
         var file = Source("MAIN.cbl", "           EXEC CICS RUN TRANSID('TST1') CHILD(TOKEN) END-EXEC.");
         var child = Source("SUB.cbl", "           GOBACK.");
@@ -683,7 +704,7 @@ public sealed class DependencyEvidenceGateTests : IDisposable
                 name = "TST1",
                 sourcePath = "/source/resources.yaml",
                 sourceSha256 = catalogHash,
-                attributes = new { program = "SUB", dynamic = "NO", routable = damage == "remote" ? "YES" : "NO", status = "ENABLED" },
+                attributes = transactionAttributes,
                 targetResolution = new { kind = damage == "unproven-target" ? "dynamic" : "literal" },
                 programBinding = new
                 {
@@ -712,7 +733,7 @@ public sealed class DependencyEvidenceGateTests : IDisposable
             }
         }));
         var verify = () => Gate.RequireVerified([file], SourceRoot);
-        if (damage is "" or "program-dynamic-default")
+        if (damage is "" or "program-dynamic-default" or "program-all-defaults" or "transaction-defaults")
             verify().Dependencies.Should().ContainSingle().Which.DependencyType.Should().Be("CALL");
         else
             verify.Should().Throw<InvalidDataException>();

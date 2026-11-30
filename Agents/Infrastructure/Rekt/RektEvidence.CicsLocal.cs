@@ -12,10 +12,33 @@ public static partial class RektEvidence
         new() { ["language"] = "COBOL", ["dynamic"] = "NO", ["dynamicProvenance"] = "cics-default" },
         // IBM CICS runs COBOL under Language Environment with LANGUAGE(COBOL) or a blank LANGUAGE.
         new() { ["language"] = "COBOL", ["dynamic"] = "NO", ["languageProvenance"] = "cics-blank-language-environment" },
+        new()
+        {
+            ["language"] = "COBOL", ["dynamic"] = "NO", ["dynamicProvenance"] = "cics-default",
+            ["languageProvenance"] = "cics-blank-language-environment",
+        },
     ];
 
     internal static bool CicsProgramAttributesValid(JsonNode? attributes) =>
         CicsProgramAttributes.Any(allowed => PyJson.PyEquals(attributes, allowed));
+
+    // IBM CSD TRANSACTION defaults; the exporter marks each omitted attribute with a cics-default provenance key.
+    private static readonly (string Key, string Value)[] CicsTransactionDefaults = [("dynamic", "NO"), ("routable", "NO"), ("status", "ENABLED")];
+
+    internal static bool CicsTransactionAttributesValid(JsonNode? attributes)
+    {
+        if (attributes is not JsonObject obj || !PyJson.IsStr(Get(obj, "program"))) return false;
+        var keys = 1;
+        foreach (var (key, value) in CicsTransactionDefaults)
+        {
+            if (Str(obj, key) != value) return false;
+            keys++;
+            if (!Has(obj, key + "Provenance")) continue;
+            if (Str(obj, key + "Provenance") != "cics-default") return false;
+            keys++;
+        }
+        return obj.Count == keys;
+    }
 
     private static string BindingBasis(bool terminal, bool fileOperation, bool asynchronous, bool queue, bool control, bool lockOperation) =>
         terminal ? "parsed-cics-terminal-operation"
@@ -236,8 +259,7 @@ public static partial class RektEvidence
             var attributes = Has(binding, "attributes") ? Get(binding, "attributes") : new JsonObject();
             var program = Has(binding, "programBinding") ? Get(binding, "programBinding") : new JsonObject();
             if (!PyJson.PyEquals(Get(binding, "targetResolution"), resolution)
-                || !KeysAre(attributes, "program", "dynamic", "routable", "status")
-                || Str(attributes, "dynamic") != "NO" || Str(attributes, "routable") != "NO" || Str(attributes, "status") != "ENABLED"
+                || !CicsTransactionAttributesValid(attributes)
                 || program is not JsonObject || Str(program, "kind") != "CICS_PROGRAM"
                 || !PyJson.PyEquals(Get(program, "name"), Get(attributes, "program"))
                 || !CicsProgramAttributesValid(Get(program, "attributes")))
