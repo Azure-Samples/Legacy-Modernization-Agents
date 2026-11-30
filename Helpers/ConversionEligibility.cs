@@ -32,17 +32,18 @@ public static class ConversionEligibility
     // True when the run converts only part of the selected programs, so estate-wide steps
     // (reused dependency map, codebase profile, JCL) must not assume the whole set.
     public static bool IsSubset(ConversionSettings settings) => IsDraft(settings)
-        || IsAssisted(settings) && AssistedConversionScope.Plan is { } plan && !plan.Programs.All(p => AssistedLabels.Converts(p.Label));
+        || IsAssisted(settings) && AssistedConversionScope.Plan is { } plan
+            && (!plan.Programs.All(p => AssistedLabels.Converts(p.Label)) || plan.Carried.Count > 0);
 
     public static List<CobolFile> Select(
         List<CobolFile> files, string sourceRoot, string factsDirectory, string outputFolder,
-        ConversionSettings settings, DependencyMap? reusedMap)
+        ConversionSettings settings, DependencyMap? reusedMap, string? target = null)
     {
         if (IsPartial(settings))
             throw new InvalidDataException("Source-isolated partial conversion must use the partial-tree process, not whole-program eligibility.");
         var gate = new DependencyEvidenceGate(factsDirectory);
         if (IsAssisted(settings))
-            return SelectAssisted(gate, files, sourceRoot, factsDirectory, outputFolder, settings, reusedMap);
+            return SelectAssisted(gate, files, sourceRoot, factsDirectory, outputFolder, settings, reusedMap, target);
         if (!IsDraft(settings))
         {
             files = gate.ExcludeSupersededCopybooks(files, sourceRoot);
@@ -76,19 +77,22 @@ public static class ConversionEligibility
 
     // Converts Verified programs and programs with explicit assumptions, callees first. Blocked and
     // low-confidence programs are listed with reasons; the run fails only when nothing can convert.
+    // Programs unchanged since an earlier run of the same estate and target are skipped and carried.
     private static List<CobolFile> SelectAssisted(
         DependencyEvidenceGate gate, List<CobolFile> files, string sourceRoot, string factsDirectory,
-        string outputFolder, ConversionSettings settings, DependencyMap? reusedMap)
+        string outputFolder, ConversionSettings settings, DependencyMap? reusedMap, string? target)
     {
         AssistedConversionScope.Clear();
         var excluded = new List<string>();
         files = gate.ExcludeSupersededCopybooks(files, sourceRoot, excluded);
-        var previous = AssistedConversionRecord.Load(outputFolder);
+        var history = AssistedConversionRecord.History(outputFolder, sourceRoot, target);
         var plan = AssistedConversionPlanner.Assess(gate, factsDirectory, files, sourceRoot,
-            new AssistedThresholds(settings.AssumptionLimit, settings.AssumptionShare), previous);
+            new AssistedThresholds(settings.AssumptionLimit, settings.AssumptionShare), history)
+            with { SourceRoot = Path.GetFullPath(sourceRoot), Target = target };
+        plan = AssistedIncremental.SkipUnchanged(plan, history, outputFolder, settings.ReconvertAll);
 
         var byIdentity = files.ToDictionary(f => DependencyEvidenceGate.Identity(f, sourceRoot), StringComparer.Ordinal);
-        var programs = plan.Converting.Select(p => byIdentity[p.Program]).ToList();
+        var programs = plan.ToConvert.Select(p => byIdentity[p.Program]).ToList();
         var bound = BoundCopybooks(factsDirectory, programs, sourceRoot);
         var copybooks = files.Where(f => SourceTypeRegistry.IsCopybook(f.FileName)).ToList();
         var keptCopybooks = copybooks.Where(f => bound.Contains(Path.GetFullPath(f.FilePath))).ToList();
@@ -98,6 +102,12 @@ public static class ConversionEligibility
                 .Concat(excluded).Order(StringComparer.Ordinal).ToList(),
         };
         plan.Save(outputFolder);
+        if (plan.NothingToConvert)
+        {
+            AssistedConversionScope.Set(plan);
+            ConversionSourceScope.Set([]);
+            return [];
+        }
         if (programs.Count == 0)
             throw new InvalidDataException("No program can be converted: every program is blocked or skipped for low confidence. "
                 + $"See {AssistedConversionPlan.ReadableFileName} in {outputFolder} for what, where, why and the fix.");
@@ -153,10 +163,14 @@ public static class AssistedRunOutcome
     public static string Message(AssistedConversionPlan plan)
     {
         var counts = plan.Counts;
-        return plan.Verified
+        var unchanged = plan.Carried.Count == 0 ? ""
+            : plan.NothingToConvert ? $" Nothing changed: {plan.Carried.Count} unchanged, skipped; nothing sent to the AI."
+            : $" {plan.Carried.Count} unchanged, skipped.";
+        return (plan.Verified
             ? $"All {plan.Programs.Count} program(s) Verified."
             : $"Assisted conversion: {counts[AssistedLabels.Verified]} verified, {counts[AssistedLabels.Assumptions]} converted with assumptions, "
-              + $"{counts[AssistedLabels.Blocked]} blocked, {counts[AssistedLabels.Skipped]} skipped (low confidence). See {AssistedConversionPlan.ReadableFileName}.";
+              + $"{counts[AssistedLabels.Blocked]} blocked, {counts[AssistedLabels.Skipped]} skipped (low confidence). See {AssistedConversionPlan.ReadableFileName}.")
+            + unchanged;
     }
 
     // Report section plus the record of what each program was converted with.
@@ -168,6 +182,20 @@ public static class AssistedRunOutcome
         report.AppendLine(Message(plan));
         report.AppendLine();
         AssistedConversionReport.Sections(report, plan.Programs, "###");
+        AssistedConversionReport.Incremental(report, plan, "###");
+    }
+
+    // Every program is unchanged: write a short report beside the plan and send nothing to the AI.
+    public static string FinishUnchanged(AssistedConversionPlan plan, string outputFolder)
+    {
+        var report = new StringBuilder();
+        report.AppendLine("# Migration report");
+        report.AppendLine();
+        report.AppendLine(Message(plan));
+        AppendReport(plan, report);
+        Directory.CreateDirectory(outputFolder);
+        File.WriteAllText(Path.Combine(outputFolder, "migration-report.md"), report.ToString());
+        return Message(plan);
     }
 
     public static void Record(AssistedConversionPlan plan, string outputFolder) =>

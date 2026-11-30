@@ -17,9 +17,8 @@ internal static class GeneratedOutputOwnership
             : file.OriginalSourcePath.Replace('\\', '/');
         var claimsDirectory = Path.Combine(root, ".generated-owners");
         Directory.CreateDirectory(claimsDirectory);
-        var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(relative.ToUpperInvariant())));
-        var claimPath = Path.Combine(claimsDirectory, key + ".json");
-        var lockPath = Path.Combine(claimsDirectory, key + ".lock");
+        var claimPath = Path.Combine(claimsDirectory, ClaimName(relative));
+        var lockPath = Path.ChangeExtension(claimPath, ".lock");
 
         await using var lease = await AcquireAsync(lockPath);
         if (File.Exists(claimPath))
@@ -42,6 +41,24 @@ internal static class GeneratedOutputOwnership
         }
         await write();
     }
+
+    // A file carried from an earlier run keeps its owner, so this run may still rewrite it from the same source.
+    internal static void Carry(string fromRoot, string toRoot, string relative, string? fallbackSource)
+    {
+        relative = relative.Replace('\\', '/');
+        var name = ClaimName(relative);
+        var to = Path.Combine(toRoot, ".generated-owners", name);
+        if (File.Exists(to)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+        var from = Path.Combine(fromRoot, ".generated-owners", name);
+        if (File.Exists(from))
+            File.Copy(from, to);
+        else if (!string.IsNullOrWhiteSpace(fallbackSource))
+            File.WriteAllText(to, JsonSerializer.Serialize(new Claim(relative, fallbackSource.Replace('\\', '/'))));
+    }
+
+    private static string ClaimName(string relative) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(relative.ToUpperInvariant()))) + ".json";
 
     private static bool HasExistingTarget(string root, string relative)
     {

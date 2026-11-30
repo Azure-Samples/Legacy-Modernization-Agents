@@ -143,6 +143,10 @@ internal static class Program
             "Dependency policy: assisted (default: converts Verified programs and programs with listed assumptions, blocks the rest with reasons), "
             + "strict (every program must be Verified), draft (eligible whole programs), or partial (source-isolated Spring routines; not verified).");
         rootCommand.AddOption(dependencyModeOption);
+        var reconvertAllOption = new Option<bool>("--reconvert-all", () => false,
+            "Assisted mode: convert every selected program again, including programs unchanged since their last conversion "
+            + "(same label, assumptions, source and evidence). Same as CONVERSION_RECONVERT_ALL=true.");
+        rootCommand.AddOption(reconvertAllOption);
 
         var configOption = new Option<string>("--config", () => "Config/appsettings.json", "Path to the configuration file")
         {
@@ -213,7 +217,8 @@ internal static class Program
             await RunMigrationAsync(loggerFactory, logger, fileHelper, settingsHelper, cobolSource,
                 javaOutput, reverseEngineerOutput, reverseEngineerOnly, skipReverseEngineering,
                 reuseRe, configPath, resume, SplitPrograms(programs),
-                context.ParseResult.GetValueForOption(dependencyModeOption));
+                context.ParseResult.GetValueForOption(dependencyModeOption),
+                context.ParseResult.GetValueForOption(reconvertAllOption));
         });
 
         return rootCommand;
@@ -591,7 +596,7 @@ internal static class Program
         return false;
     }
 
-    private static async Task RunMigrationAsync(ILoggerFactory loggerFactory, ILogger logger, FileHelper fileHelper, SettingsHelper settingsHelper, string? cobolSource, string? javaOutput, string reverseEngineerOutput, bool reverseEngineerOnly, bool skipReverseEngineering, bool reuseRe, string configPath, bool resume, IReadOnlyList<string>? programSelection = null, string? dependencyMode = null)
+    private static async Task RunMigrationAsync(ILoggerFactory loggerFactory, ILogger logger, FileHelper fileHelper, SettingsHelper settingsHelper, string? cobolSource, string? javaOutput, string reverseEngineerOutput, bool reverseEngineerOnly, bool skipReverseEngineering, bool reuseRe, string configPath, bool resume, IReadOnlyList<string>? programSelection = null, string? dependencyMode = null, bool reconvertAll = false)
     {
         try
         {
@@ -604,6 +609,8 @@ internal static class Program
             if (dependencyMode is not null || Environment.GetEnvironmentVariable(ConversionEligibility.EnvironmentVariable) is { Length: > 0 })
                 settings.ConversionSettings.DependencyMode = ConversionEligibility.ValidateMode(
                     dependencyMode ?? Environment.GetEnvironmentVariable(ConversionEligibility.EnvironmentVariable)!);
+            if (reconvertAll || CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedIncremental.ReconvertAllFromEnvironment())
+                settings.ConversionSettings.ReconvertAll = true;
             if (ConversionEligibility.IsDraft(settings.ConversionSettings) || ConversionEligibility.IsPartial(settings.ConversionSettings))
             {
                 if (reverseEngineerOnly)

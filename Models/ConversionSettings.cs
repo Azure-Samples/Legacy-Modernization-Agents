@@ -51,6 +51,9 @@ public class ConversionSettings
     // ...or when more than this share (0-1) of its procedure lines are operations with unknown behaviour.
     public double AssumptionShare { get; set; } = CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedThresholds.ShareFromEnvironment();
 
+    // Assisted mode skips programs unchanged since their last conversion unless this is set.
+    public bool ReconvertAll { get; set; } = CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedIncremental.ReconvertAllFromEnvironment();
+
     /// <summary>
     /// The naming strategy to use for converting legacy names to modern names.
     /// Default: Hybrid (AI suggests once, then cached forever).

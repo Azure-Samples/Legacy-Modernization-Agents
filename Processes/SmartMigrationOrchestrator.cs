@@ -1,6 +1,8 @@
+using System.Globalization;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using CobolToQuarkusMigration.Agents.Infrastructure;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
 using CobolToQuarkusMigration.Persistence;
@@ -41,6 +43,10 @@ public class SmartMigrationOrchestrator
         public long TotalChunks { get; set; }
         /// <summary>The run finished but was marked Failed because its generated output failed validation.</summary>
         public bool ValidationFailed { get; set; }
+        /// <summary>Programs not sent to the AI because nothing changed since their last assisted conversion.</summary>
+        public int Unchanged { get; set; }
+        /// <summary>Every selected program was unchanged, so nothing was converted.</summary>
+        public bool NothingChanged { get; set; }
         public List<FileCategorizationInfo> FileCategorization { get; set; } = new();
     }
 
@@ -219,6 +225,13 @@ public class SmartMigrationOrchestrator
             {
                 var run = await _migrationRepository.GetRunAsync(runId, cancellationToken);
                 stats.ValidationFailed = string.Equals(run?.Status, "Failed", StringComparison.OrdinalIgnoreCase);
+                // The plan is set inside the awaited process, so its scope does not flow back here; read the file.
+                if (ConversionEligibility.IsAssisted(_settings.ConversionSettings)
+                    && AssistedConversionPlan.Load(outputFolder) is { } assisted)
+                {
+                    stats.Unchanged = assisted.Carried.Count;
+                    stats.NothingChanged = assisted.NothingToConvert;
+                }
                 _enhancedLogger.ShowStep(4, 4, stats.ValidationFailed ? "Migration Finished" : "Migration Complete",
                     stats.ValidationFailed ? "Generated output failed validation" : "All files processed");
                 foreach (var line in FinalSummaryLines(stats, outputFolder,
@@ -480,8 +493,22 @@ public class SmartMigrationOrchestrator
     /// The final summary banner. A run whose output failed validation (exit code 5, run marked Failed)
     /// says so and names the reports to read instead of announcing a completed migration.
     /// </summary>
+    private static string BoxLine(string text) => $"║  {text,-68}║";
+
     internal static IReadOnlyList<string> FinalSummaryLines(MigrationStats stats, string outputFolder, bool csharp)
     {
+        // An all-unchanged run converted nothing, so the file counts would mislead.
+        if (stats.NothingChanged)
+            return
+            [
+                "",
+                "╔══════════════════════════════════════════════════════════════════════╗",
+                "║                    ✅ NOTHING CHANGED                                 ║",
+                "╠══════════════════════════════════════════════════════════════════════╣",
+                BoxLine($"Unchanged, skipped: {stats.Unchanged.ToString(CultureInfo.InvariantCulture)} program(s); nothing sent to the AI."),
+                BoxLine("Use --reconvert-all to convert them again."),
+                "╚══════════════════════════════════════════════════════════════════════╝",
+            ];
         var lines = new List<string>
         {
             "",
@@ -496,6 +523,8 @@ public class SmartMigrationOrchestrator
         };
         if (stats.TotalChunks > 0)
             lines.Add($"║  Total Chunks:     {stats.TotalChunks,5}                                          ║");
+        if (stats.Unchanged > 0)
+            lines.Add(BoxLine($"Unchanged, skipped: {stats.Unchanged,3} (output carried from earlier runs)"));
         lines.Add("║                                                                      ║");
         if (stats.ValidationFailed)
         {

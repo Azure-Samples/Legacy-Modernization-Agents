@@ -299,6 +299,104 @@ public sealed class AssistedConversionPlanTests : IDisposable
     }
 
     [Fact]
+    public async Task UnchangedProgramsAreSkippedAndTheirOutputCarriedIntoTheNextRun()
+    {
+        var a = Source("A.cbl");
+        var b = Source("B.cbl");
+        DependencyEvidenceFixture.Write(_root, SourceRoot, "A.cbl");
+        DependencyEvidenceFixture.Write(_root, SourceRoot, "B.cbl");
+        var java = Path.Combine(_root, "out", "java");
+        string Run(string stamp) => Path.Combine(java, stamp);
+        List<CobolFile> Select(string run, ConversionSettings? settings = null, string target = "Java/Quarkus")
+        {
+            try { return ConversionEligibility.Select([a, b], SourceRoot, FactsRoot, run, settings ?? new() { ReconvertAll = false }, null, target); }
+            finally { AssistedConversionScope.Clear(); }
+        }
+        void Convert(string run, params string[] programs)
+        {
+            var map = programs.Select(program => new GeneratedFileEntry(program, $"com/x/{Path.GetFileNameWithoutExtension(program)}.java", "program"))
+                .Append(new GeneratedFileEntry("REC.cpy", "com/shared/Rec.java", "copybook")).ToList();
+            foreach (var entry in map)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(run, entry.Generated))!);
+                File.WriteAllText(Path.Combine(run, entry.Generated), $"// {Path.GetFileName(run)}");
+            }
+            GeneratedSourceMap.Merge(run, map);
+            AssistedRunOutcome.Record(AssistedConversionPlan.Load(run)!, run);
+        }
+
+        Select(Run("20261130-100000")).Should().HaveCount(2);
+        Convert(Run("20261130-100000"), "A.cbl", "B.cbl");
+
+        // Nothing changed: nothing converts, nothing is copied, and the plan says where the output is.
+        Select(Run("20261130-110000")).Should().BeEmpty();
+        var unchanged = AssistedConversionPlan.Load(Run("20261130-110000"))!;
+        unchanged.NothingToConvert.Should().BeTrue();
+        unchanged.Unchanged.Should().Equal("A.cbl", "B.cbl");
+        unchanged.CarriedFiles.Should().BeEmpty();
+        Directory.Exists(Path.Combine(Run("20261130-110000"), "com")).Should().BeFalse();
+        AssistedRunOutcome.Message(unchanged).Should().Contain("Nothing changed: 2 unchanged, skipped; nothing sent to the AI.");
+
+        // Another target or estate, or the force flag, converts everything again.
+        Select(Run("20261130-111000"), target: "Java/Spring").Should().HaveCount(2);
+        Select(Run("20261130-112000"), new() { ReconvertAll = true }).Should().HaveCount(2);
+        AssistedConversionPlan.Load(Run("20261130-112000"))!.ReconvertAll.Should().BeTrue();
+
+        // B's source changes: only B converts; A's output and the copybook class are carried.
+        File.AppendAllText(b.FilePath, "      * changed\n");
+        b = new() { FileName = b.FileName, FilePath = b.FilePath, Content = File.ReadAllText(b.FilePath) };
+        DependencyEvidenceFixture.Write(_root, SourceRoot, "B.cbl");
+        var third = Run("20261130-120000");
+        Select(third).Should().ContainSingle().Which.FileName.Should().Be("B.cbl");
+        var plan = AssistedConversionPlan.Load(third)!;
+        plan.Unchanged.Should().Equal("A.cbl");
+        plan.Programs.Single(p => p.Program == "B.cbl").Reconversion.Should().Be("Source changed.");
+        File.ReadAllText(Path.Combine(third, "com/x/A.java")).Should().Be("// 20261130-100000");
+        File.Exists(Path.Combine(third, "com/shared/Rec.java")).Should().BeTrue();
+        File.Exists(Path.Combine(third, "com/x/B.java")).Should().BeFalse();
+        // This run may rewrite the copied copybook class from the same copybook, but not from another source.
+        await GeneratedOutputOwnership.WriteAsync(third, Path.Combine(third, "com/shared/Rec.java"),
+            new CodeFile { OriginalSourcePath = Path.Combine(SourceRoot, "REC.cpy") }, () => Task.CompletedTask);
+        var other = () => GeneratedOutputOwnership.WriteAsync(third, Path.Combine(third, "com/shared/Rec.java"),
+            new CodeFile { OriginalSourcePath = Path.Combine(SourceRoot, "B.cbl") }, () => Task.CompletedTask);
+        await other.Should().ThrowAsync<InvalidOperationException>();
+        File.ReadAllText(Path.Combine(third, AssistedConversionPlan.ReadableFileName))
+            .Should().Contain("## Unchanged, skipped (1)").And.Contain("| A.cbl | Verified | 20261130-100000 | 20261130-100000 |");
+        AssistedConversionReport.TerminalSummary(plan).Should().Contain(line => line.Contains("1 unchanged, skipped (output carried from 20261130-100000)"));
+
+        Convert(third, "B.cbl");
+        var record = AssistedConversionRecord.Load(third)!;
+        record.Target.Should().Be("Java/Quarkus");
+        record.Programs["A.cbl"].ConvertedIn.Should().Be("20261130-100000");
+        record.Programs["B.cbl"].ConvertedIn.Should().Be("20261130-120000");
+        GeneratedSourceMap.Read(third).Select(e => e.Generated).Should().BeEquivalentTo("com/x/A.java", "com/x/B.java", "com/shared/Rec.java");
+
+        // The newest run is now the history for both programs.
+        Select(Run("20261130-130000")).Should().BeEmpty();
+        AssistedConversionRecord.History(Run("20261130-130000"), SourceRoot, "Java/Quarkus")!.Programs.Values
+            .Should().OnlyContain(entry => entry.Folder == third);
+        AssistedConversionRecord.History(Run("20261130-130000"), Path.Combine(_root, "other"), "Java/Quarkus").Should().BeNull();
+    }
+
+    [Fact]
+    public void ProgramWhoseEarlierOutputIsGoneConvertsAgain()
+    {
+        var hashes = new EvidenceHashes("src", "export", "defs");
+        var program = Plan("A.cbl", 10) with { Hashes = hashes };
+        var old = Path.Combine(_root, "java", "20261130-100000");
+        AssistedConversionRecord.Update(old, new AssistedConversionPlan([program], AssistedThresholds.Default));
+        GeneratedSourceMap.Merge(old, [new("A.cbl", "../escape/A.java", "program")]);
+        var run = Path.Combine(_root, "java", "20261130-110000");
+        var history = AssistedConversionRecord.History(run, null, null);
+
+        var plan = AssistedIncremental.SkipUnchanged(new AssistedConversionPlan([program], AssistedThresholds.Default), history, run, false);
+        plan.Carried.Should().BeEmpty();
+        plan.ToConvert.Should().ContainSingle();
+        plan.NeedsReconversion.Should().Equal("A.cbl");
+        plan.Programs.Single().Reconversion.Should().Be("Earlier output not found in 20261130-100000; converting again.");
+    }
+
+    [Fact]
     public void ReportAndTerminalSummaryShowEveryLabelWithReasonsAndFixes()
     {
         var plan = new AssistedConversionPlan([

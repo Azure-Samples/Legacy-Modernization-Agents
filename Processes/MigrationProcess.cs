@@ -2,6 +2,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using CobolToQuarkusMigration.Agents;
 using CobolToQuarkusMigration.Agents.Infrastructure;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Agents.Interfaces;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Jcl.Generation;
@@ -305,10 +306,23 @@ public class MigrationProcess
 
             cobolFiles = ConversionEligibility.Select(cobolFiles, sourceRoot,
                 ConversionEligibility.FactsDirectory(repositoryRoot), javaOutputFolder,
-                _settings.ConversionSettings, _existingDependencyMap);
+                _settings.ConversionSettings, _existingDependencyMap, AssistedIncremental.Target(
+                    _settings.ApplicationSettings.TargetLanguage == TargetLanguage.CSharp, JavaGeneration.Framework(_settings.ConversionSettings)));
             if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { } assistedPlan)
+            {
                 foreach (var line in AssistedRunOutcome.TerminalSummary(assistedPlan))
                     _enhancedLogger.ShowWarning(line);
+                if (assistedPlan.NothingToConvert)
+                {
+                    var unchanged = AssistedRunOutcome.FinishUnchanged(assistedPlan, javaOutputFolder);
+                    _enhancedLogger.ShowSuccess(unchanged);
+                    _enhancedLogger.ShowDashboardSummary(runId, targetName, "UNCHANGED", "Finished", 100);
+                    var unchangedStatus = AssistedRunOutcome.TerminalStatus(assistedPlan);
+                    await _migrationRepository.CompleteRunAsync(runId, unchangedStatus, unchanged);
+                    AiLoopEvents.Finished(runId, unchangedStatus.ToLowerInvariant(), startTime, unchanged);
+                    return;
+                }
+            }
             if (ConversionEligibility.IsSubset(_settings.ConversionSettings))
             {
                 _existingDependencyMap = null;

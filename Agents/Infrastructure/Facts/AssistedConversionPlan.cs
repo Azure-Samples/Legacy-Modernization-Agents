@@ -145,6 +145,15 @@ public sealed record AssistedConversionPlan(IReadOnlyList<AssistedProgramPlan> P
     public bool Verified => Programs.Count > 0 && Programs.All(p => p.Label == AssistedLabels.Verified);
     public IReadOnlyList<string> NeedsReconversion { get; init; } = [];
     public IReadOnlyList<string> SkippedCopybooks { get; init; } = [];
+    public string? SourceRoot { get; init; }
+    public string? Target { get; init; }
+    public bool ReconvertAll { get; init; }
+    // Programs unchanged since their last conversion: not sent to the AI; their output is carried over.
+    public IReadOnlyList<CarriedProgram> Carried { get; init; } = [];
+    public IReadOnlyList<GeneratedFileEntry> CarriedFiles { get; init; } = [];
+    public IReadOnlyList<string> Unchanged => Carried.Select(c => c.Program).ToList();
+    // Every program that would convert is unchanged; the run sends nothing to the AI.
+    public bool NothingToConvert => Carried.Count > 0 && !ToConvert.Any();
 
     public IReadOnlyDictionary<string, int> Counts => new[]
         { AssistedLabels.Verified, AssistedLabels.Assumptions, AssistedLabels.Blocked, AssistedLabels.Skipped }
@@ -153,6 +162,17 @@ public sealed record AssistedConversionPlan(IReadOnlyList<AssistedProgramPlan> P
     [JsonIgnore]
     public IEnumerable<AssistedProgramPlan> Converting =>
         Programs.Where(p => AssistedLabels.Converts(p.Label)).OrderBy(p => p.Order);
+
+    // What this run sends to the AI: converting programs minus the unchanged ones.
+    [JsonIgnore]
+    public IEnumerable<AssistedProgramPlan> ToConvert
+    {
+        get
+        {
+            var carried = Carried.Select(c => c.Program).ToHashSet(StringComparer.Ordinal);
+            return Converting.Where(p => !carried.Contains(p.Program));
+        }
+    }
 
     internal static readonly JsonSerializerOptions Json = new()
     {
@@ -196,33 +216,89 @@ public sealed record BlockReason(string Title, string Why, string Action, int Pr
 }
 
 public sealed record AssistedRecordEntry(
-    string Label, IReadOnlyList<string> Assumptions, EvidenceHashes? Hashes, DateTime ConvertedAt);
+    string Label, IReadOnlyList<string> Assumptions, EvidenceHashes? Hashes, DateTime ConvertedAt)
+{
+    // Run folder where the AI produced this output; a carried entry keeps the original run.
+    public string? ConvertedIn { get; init; }
+
+    // Folder that holds this output now; set when the record is read, never stored.
+    [JsonIgnore]
+    public string? Folder { get; init; }
+}
 
 // What each program was last converted with, so a later run can say which outputs are out of date.
 public sealed record AssistedConversionRecord(IReadOnlyDictionary<string, AssistedRecordEntry> Programs)
 {
     public const string FileName = "assisted-conversion-record.json";
+    public const string NotConvertedBefore = "Not converted before.";
+
+    public string? SourceRoot { get; init; }
+    public string? Target { get; init; }
 
     public static AssistedConversionRecord? Load(string path)
     {
         if (Directory.Exists(path)) path = Path.Combine(path, FileName);
         if (!File.Exists(path)) return null;
-        try { return JsonSerializer.Deserialize<AssistedConversionRecord>(File.ReadAllText(path), AssistedConversionPlan.Json); }
+        try
+        {
+            var record = JsonSerializer.Deserialize<AssistedConversionRecord>(File.ReadAllText(path), AssistedConversionPlan.Json);
+            if (record?.Programs is null) return null;
+            var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+            return record with
+            {
+                Programs = record.Programs.ToDictionary(pair => pair.Key, pair => pair.Value with { Folder = folder }, StringComparer.Ordinal),
+            };
+        }
         catch (JsonException) { return null; }
     }
 
-    // Programs converted in this run replace their entries; earlier entries for other programs stay.
+    // Every earlier record for the same estate and target, merged newest first: the folder itself,
+    // its run folders, and its sibling run folders. Older records without estate or target are used too,
+    // since each program's hashes still have to match.
+    public static AssistedConversionRecord? History(string folder, string? sourceRoot, string? target)
+    {
+        folder = Path.GetFullPath(folder);
+        var candidates = new List<string> { folder };
+        candidates.AddRange(Helpers.ConversionOutputFolder.RunsIn(folder, "").Select(name => Path.Combine(folder, name)));
+        if (Helpers.ConversionOutputFolder.LooksLikeRun(Path.GetFileName(folder)) && Path.GetDirectoryName(folder) is { } parent)
+            candidates.AddRange(Helpers.ConversionOutputFolder.RunsIn(parent, "").Select(name => Path.Combine(parent, name)));
+        var programs = new Dictionary<string, AssistedRecordEntry>(StringComparer.Ordinal);
+        var found = false;
+        foreach (var candidate in candidates.Distinct(StringComparer.Ordinal))
+        {
+            if (Load(candidate) is not { } record || !record.Matches(sourceRoot, target)) continue;
+            found = true;
+            foreach (var (program, entry) in record.Programs) programs.TryAdd(program, entry);
+        }
+        return found ? new AssistedConversionRecord(programs) { SourceRoot = sourceRoot, Target = target } : null;
+    }
+
+    public bool Matches(string? sourceRoot, string? target) =>
+        (SourceRoot is null || sourceRoot is null
+            || string.Equals(Path.GetFullPath(SourceRoot).TrimEnd('/', '\\'), Path.GetFullPath(sourceRoot).TrimEnd('/', '\\'), StringComparison.Ordinal))
+        && (Target is null || target is null || string.Equals(Target, target, StringComparison.OrdinalIgnoreCase));
+
+    // Programs converted in this run replace their entries; carried programs keep their earlier entry;
+    // earlier entries for other programs in the same folder stay.
     public static void Update(string outputDirectory, AssistedConversionPlan plan, IEnumerable<string>? converted = null)
     {
         var previous = Load(outputDirectory)?.Programs ?? new Dictionary<string, AssistedRecordEntry>();
-        var done = (converted ?? plan.Converting.Select(p => p.Program)).ToHashSet(StringComparer.Ordinal);
+        var done = (converted ?? plan.ToConvert.Select(p => p.Program)).ToHashSet(StringComparer.Ordinal);
         var programs = new SortedDictionary<string, AssistedRecordEntry>(
             previous.ToDictionary(pair => pair.Key, pair => pair.Value), StringComparer.Ordinal);
-        foreach (var program in plan.Programs.Where(p => done.Contains(p.Program) && AssistedLabels.Converts(p.Label)))
-            programs[program.Program] = new(program.Label, Keys(program), program.Hashes, DateTime.UtcNow);
+        var run = Path.GetFileName(Path.GetFullPath(outputDirectory).TrimEnd('/', '\\'));
+        var carried = plan.Carried.ToDictionary(c => c.Program, StringComparer.Ordinal);
+        foreach (var program in plan.Programs.Where(p => AssistedLabels.Converts(p.Label)))
+        {
+            if (done.Contains(program.Program))
+                programs[program.Program] = new(program.Label, Keys(program), program.Hashes, DateTime.UtcNow) { ConvertedIn = run };
+            else if (carried.TryGetValue(program.Program, out var kept))
+                programs[program.Program] = new(program.Label, Keys(program), program.Hashes, kept.ConvertedAt) { ConvertedIn = kept.ConvertedIn };
+        }
         Directory.CreateDirectory(outputDirectory);
-        File.WriteAllText(Path.Combine(outputDirectory, FileName),
-            JsonSerializer.Serialize(new AssistedConversionRecord(programs), AssistedConversionPlan.Json));
+        File.WriteAllText(Path.Combine(outputDirectory, FileName), JsonSerializer.Serialize(
+            new AssistedConversionRecord(programs) { SourceRoot = plan.SourceRoot, Target = plan.Target }, AssistedConversionPlan.Json));
+        GeneratedSourceMap.Merge(outputDirectory, plan.CarriedFiles);
     }
 
     public static IReadOnlyList<string> Keys(AssistedProgramPlan program) =>
@@ -232,7 +308,7 @@ public sealed record AssistedConversionRecord(IReadOnlyDictionary<string, Assist
     public string? Reason(AssistedProgramPlan current)
     {
         if (!Programs.TryGetValue(current.Program, out var last))
-            return AssistedLabels.Converts(current.Label) ? "Not converted before." : null;
+            return AssistedLabels.Converts(current.Label) ? NotConvertedBefore : null;
         if (!AssistedLabels.Converts(current.Label))
             return $"Now {AssistedLabels.Title(current.Label).ToLowerInvariant()}; the earlier output is out of date.";
         if (last.Label != current.Label)
@@ -269,15 +345,40 @@ public static class AssistedConversionReport
             + $"{AssistedThresholds.Percent(plan.Thresholds.MaxShare)} of the procedure lines inside operations with unknown behaviour.");
         sb.AppendLine();
         Sections(sb, plan.Programs, "##");
+        Incremental(sb, plan, "##");
+        return sb.ToString();
+    }
+
+    // Which programs were skipped as unchanged and which convert again, with the reason.
+    public static void Incremental(StringBuilder sb, AssistedConversionPlan plan, string level)
+    {
+        if (plan.Carried.Count > 0)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"{level} Unchanged, skipped ({plan.Carried.Count})");
+            sb.AppendLine();
+            sb.AppendLine(plan.NothingToConvert
+                ? "Same label, assumptions, source and evidence as their last conversion. Nothing was sent to the AI; the earlier output stays where it is."
+                : "Same label, assumptions, source and evidence as their last conversion. Not sent to the AI; their earlier output is copied into this run.");
+            sb.AppendLine("Use `--reconvert-all` (or `CONVERSION_RECONVERT_ALL=true`) to convert them again.");
+            sb.AppendLine();
+            sb.AppendLine("| Program | Label | Converted in | Output from |");
+            sb.AppendLine("|---|---|---|---|");
+            foreach (var carried in plan.Carried.OrderBy(c => c.Program, StringComparer.Ordinal))
+            {
+                var label = plan.Programs.FirstOrDefault(p => p.Program == carried.Program)?.LabelTitle ?? "";
+                sb.AppendLine(CultureInfo.InvariantCulture,
+                    $"| {Cell(carried.Program)} | {Cell(label)} | {Cell(carried.ConvertedIn)} | {Cell(Path.GetFileName(carried.From))} |");
+            }
+            sb.AppendLine();
+        }
         if (plan.NeedsReconversion.Count > 0)
         {
-            sb.AppendLine("## Needs re-conversion");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"{level} Needs re-conversion ({plan.NeedsReconversion.Count})");
             sb.AppendLine();
             foreach (var program in plan.Programs.Where(p => p.Reconversion is not null))
                 sb.AppendLine(CultureInfo.InvariantCulture, $"- **{program.Program}**: {program.Reconversion}");
             sb.AppendLine();
         }
-        return sb.ToString();
     }
 
     // The four label sections, shared by the plan file and the migration report.
@@ -353,8 +454,19 @@ public static class AssistedConversionReport
             lines.Add($"  Blocked ({reason.Programs} program(s)) — {reason.Title}: {reason.Example}. {reason.Why} Fix: {reason.Action}");
         foreach (var program in plan.Programs.Where(p => p.Label == AssistedLabels.Skipped).Take(5))
             lines.Add($"  Skipped {program.Program}: {string.Join(" ", program.SkipReasons)}");
-        if (plan.NeedsReconversion.Count > 0)
-            lines.Add($"  Needs re-conversion: {string.Join(", ", plan.NeedsReconversion.Take(10))}{(plan.NeedsReconversion.Count > 10 ? ", …" : "")}");
+        if (plan.Carried.Count > 0)
+            lines.Add(plan.NothingToConvert
+                ? $"  {plan.Carried.Count} unchanged, skipped: nothing changed since their last conversion, so nothing is sent to the AI. Use --reconvert-all to force."
+                : $"  {plan.Carried.Count} unchanged, skipped (output carried from {string.Join(", ", plan.Carried.Select(c => Path.GetFileName(c.From)).Distinct().Take(3))}). Use --reconvert-all to force.");
+        else if (plan.ReconvertAll)
+            lines.Add("  Re-converting every program (--reconvert-all).");
+        var fresh = plan.Programs.Count(p => p.Reconversion == AssistedConversionRecord.NotConvertedBefore);
+        var changed = plan.Programs.Where(p => p.Reconversion is { } why && why != AssistedConversionRecord.NotConvertedBefore)
+            .Select(p => p.Program).ToList();
+        if (changed.Count > 0)
+            lines.Add($"  Needs re-conversion ({changed.Count}, changed since their last conversion): {string.Join(", ", changed.Take(10))}{(changed.Count > 10 ? ", …" : "")}");
+        if (fresh > 0 && (changed.Count > 0 || plan.Carried.Count > 0))
+            lines.Add($"  Not converted before: {fresh} program(s).");
         lines.Add($"  Details: {AssistedConversionPlan.ReadableFileName}. Generated code marks assumptions with // ASSUMPTION:.");
         return lines;
     }

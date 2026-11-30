@@ -161,6 +161,23 @@ public sealed class RunTrackingTests : IDisposable
             .And.Contain(Path.Combine(output, csharp ? "compile-status.json" : "java-compile-status.json"));
     }
 
+    // An assisted run where every program was unchanged printed "ALL FILES FULLY CONVERTED".
+    [Fact]
+    public void TheFinalBannerSaysWhenNothingChanged()
+    {
+        var output = Path.Combine(_root, "output", "generated");
+        var unchanged = string.Join("\n", SmartMigrationOrchestrator.FinalSummaryLines(
+            new SmartMigrationOrchestrator.MigrationStats { TotalFiles = 2, DirectFiles = 2, Unchanged = 2, NothingChanged = true },
+            output, csharp: false));
+        unchanged.Should().Contain("NOTHING CHANGED").And.Contain("Unchanged, skipped: 2 program(s)")
+            .And.NotContain("FULLY CONVERTED").And.NotContain("Files Processed");
+
+        var mixed = string.Join("\n", SmartMigrationOrchestrator.FinalSummaryLines(
+            new SmartMigrationOrchestrator.MigrationStats { TotalFiles = 1, DirectFiles = 1, Unchanged = 2 },
+            output, csharp: false));
+        mixed.Should().Contain("MIGRATION COMPLETE").And.Contain("Unchanged, skipped:   2");
+    }
+
     private async Task<SqliteMigrationRepository> Repository()
     {
         var repository = new SqliteMigrationRepository(Path.Combine(_root, "migration.db"),
