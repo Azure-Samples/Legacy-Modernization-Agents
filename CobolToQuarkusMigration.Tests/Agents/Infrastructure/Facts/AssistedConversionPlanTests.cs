@@ -61,6 +61,24 @@ public sealed class AssistedConversionPlanTests : IDisposable
         if (category == BlockCategories.UnreadableCode && issue.Contains("line 2")) block.Where.Should().Be("P.cbl:2");
     }
 
+    [Fact]
+    public void MissingProgramIdPeriodIsReportedAtItsOwnLineWithTheFix()
+    {
+        var context = Context(Program.Replace("PROGRAM-ID. P.", "PROGRAM-ID. P"));
+        var blocks = new[] { "invalid-program-id at P.cbl line 3", "unexpected-identification-text at P.cbl line 4" }
+            .Select(d => AssistedGapClassifier.Classify(context, $"P.cbl: unresolved dependency: parser-diagnostic:syntax error:{d}").Block!)
+            .ToList();
+        blocks.Should().AllSatisfy(b => b.Should().BeEquivalentTo(new
+        {
+            Category = BlockCategories.UnreadableCode,
+            What = "PROGRAM-ID. P has no closing period",
+            Where = "P.cbl:2",
+            Action = "Add the missing period at line 2 (PROGRAM-ID. P.), then run ./doctor.sh rekt-parse.",
+        }));
+        AssistedGapClassifier.Classify(Context(), "P.cbl: unresolved dependency: parser-diagnostic:syntax error:invalid-program-id at P.cbl line 3")
+            .Block!.What.Should().Be("Syntax error: invalid program id");
+    }
+
     [Theory]
     [InlineData("unresolved dependency: native:starforge-unsupported:cics:START", AssumptionKinds.PlatformOperation, "cics:START", "P.cbl:9")]
     [InlineData("unresolved dependency: native:starforge-unsupported:cics:START:transaction:TX01", AssumptionKinds.PlatformOperation, "cics:START:TX01", "P.cbl:9")]
@@ -268,7 +286,7 @@ public sealed class AssistedConversionPlanTests : IDisposable
 
         var summary = AssistedConversionReport.TerminalSummary(plan);
         summary[0].Should().Be("Assisted conversion: 1 verified, 1 converted with assumptions, 1 blocked, 1 skipped (low confidence).");
-        summary.Should().Contain(line => line.Contains("Blocked (1 program(s)) — Missing copybook") && line.Contains("Fix: Add LOGREC"));
+        summary.Should().Contain(line => line.Contains("Blocked (1 program(s)) — Missing copybook: Copybook LOGREC (B.cbl:4).") && line.Contains("Fix: Add LOGREC"));
     }
 
     [Fact]
@@ -324,11 +342,11 @@ public sealed class AssistedConversionPlanTests : IDisposable
         merged.Raw.Should().Equal("one", "two");
     }
 
-    private AssistedProgramContext Context()
+    private AssistedProgramContext Context(string source = Program)
     {
         var path = Path.Combine(SourceRoot, "P.cbl");
         Directory.CreateDirectory(SourceRoot);
-        File.WriteAllText(path, Program);
+        File.WriteAllText(path, source);
         return new() { Program = "P.cbl", Sites = CobolSourceSites.Read(path) };
     }
 

@@ -8,6 +8,9 @@ public sealed record CobolSite(string Kind, string Verb, int StartLine, int EndL
     public int Lines => EndLine - StartLine + 1;
 }
 
+// The PROGRAM-ID paragraph; Closed is false when its closing period is missing.
+public sealed record ProgramIdLine(int Line, string Name, bool Closed);
+
 // A light, read-only scan of one COBOL source used only to point at the lines an assumption
 // touches. It is not a parser: the gate decides labels from parser evidence, never from this.
 public sealed class CobolSourceSites
@@ -18,12 +21,16 @@ public sealed class CobolSourceSites
     private static readonly Regex Procedure = new(@"\bPROCEDURE\s+DIVISION\b", RegexOptions.IgnoreCase);
     private static readonly Regex DataEntry = new(
         @"^\s*(?:0?[1-9]|[1-4][0-9]|77)\s+([A-Z0-9][A-Z0-9-]*)\b(.*)$", RegexOptions.IgnoreCase);
+    private static readonly Regex ProgramIdRegex = new(
+        @"\bPROGRAM-ID\s*\.?\s*(?:'([^']+)'|""([^""]+)""|([A-Z0-9][A-Z0-9-]*))(.*)$", RegexOptions.IgnoreCase);
+    private static readonly Regex ProgramIdContinuation = new(@"^\s*(\.|IS\b|INITIAL\b|COMMON\b|RECURSIVE\b)", RegexOptions.IgnoreCase);
     private static readonly Regex Pic = new(@"\bPIC(?:TURE)?\s+(?:IS\s+)?(\S+)(\s+(?:COMP(?:UTATIONAL)?(?:-\d)?|BINARY|PACKED-DECIMAL))?", RegexOptions.IgnoreCase);
 
     public string FileName { get; }
     public IReadOnlyList<CobolSite> Sites { get; }
     public int ProcedureLines { get; }
     public IReadOnlyDictionary<string, string?> DataNames { get; }
+    public ProgramIdLine? ProgramId { get; private init; }
 
     private CobolSourceSites(string fileName, IReadOnlyList<CobolSite> sites, int procedureLines,
         IReadOnlyDictionary<string, string?> dataNames)
@@ -91,7 +98,24 @@ public sealed class CobolSourceSites
         foreach (var copybook in copybooks ?? [])
             if (File.Exists(copybook)) AddData(CodeLines(File.ReadAllLines(copybook, Encoding.Latin1)));
 
-        return new(Path.GetFileName(path), sites, procedureLines, data);
+        return new(Path.GetFileName(path), sites, procedureLines, data) { ProgramId = ReadProgramId(code) };
+    }
+
+    private static ProgramIdLine? ReadProgramId(List<string> code)
+    {
+        for (var i = 0; i < code.Count; i++)
+        {
+            var match = ProgramIdRegex.Match(code[i]);
+            if (!match.Success) continue;
+            var name = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Success ? match.Groups[2].Value : match.Groups[3].Value;
+            var closed = match.Groups[4].Value.TrimEnd().EndsWith('.');
+            // A name can be followed by IS INITIAL / COMMON / RECURSIVE or a lone period on the next line.
+            if (!closed && code.Skip(i + 1).FirstOrDefault(line => !string.IsNullOrWhiteSpace(line)) is { } next
+                && ProgramIdContinuation.IsMatch(next))
+                closed = next.TrimEnd().EndsWith('.');
+            return new(i + 1, name.ToUpperInvariant(), closed);
+        }
+        return null;
     }
 
     // Fixed-format reference text: columns 8-72, with comment and debug lines dropped.

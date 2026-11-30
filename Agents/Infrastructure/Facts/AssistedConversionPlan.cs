@@ -178,14 +178,20 @@ public sealed record AssistedConversionPlan(IReadOnlyList<AssistedProgramPlan> P
             .SelectMany(p => p.Blocks.Select(b => (p.Program, Block: b)))
             .GroupBy(item => (item.Block.Category, item.Block.Why))
             .Select(group => new BlockReason(BlockCategories.Title(group.Key.Category), group.Key.Why, group.First().Block.Action,
-                group.Select(item => item.Program).Distinct().Count()))
+                group.Select(item => item.Program).Distinct().Count())
+            {
+                Example = $"{group.First().Block.What} ({group.First().Block.Where ?? group.First().Program})",
+            })
             .OrderByDescending(item => item.Programs).ThenBy(item => item.Title, StringComparer.Ordinal)
             .Take(count).ToList();
 
     public IReadOnlyList<BlockReason> TopReasons => TopBlockReasons();
 }
 
-public sealed record BlockReason(string Title, string Why, string Action, int Programs);
+public sealed record BlockReason(string Title, string Why, string Action, int Programs)
+{
+    public string? Example { get; init; }
+}
 
 public sealed record AssistedRecordEntry(
     string Label, IReadOnlyList<string> Assumptions, EvidenceHashes? Hashes, DateTime ConvertedAt);
@@ -342,7 +348,7 @@ public static class AssistedConversionReport
                 + $"{counts[AssistedLabels.Blocked]} blocked, {counts[AssistedLabels.Skipped]} skipped (low confidence).",
         };
         foreach (var reason in plan.TopBlockReasons())
-            lines.Add($"  Blocked ({reason.Programs} program(s)) — {reason.Title}: {reason.Why} Fix: {reason.Action}");
+            lines.Add($"  Blocked ({reason.Programs} program(s)) — {reason.Title}: {reason.Example}. {reason.Why} Fix: {reason.Action}");
         foreach (var program in plan.Programs.Where(p => p.Label == AssistedLabels.Skipped).Take(5))
             lines.Add($"  Skipped {program.Program}: {string.Join(" ", program.SkipReasons)}");
         if (plan.NeedsReconversion.Count > 0)

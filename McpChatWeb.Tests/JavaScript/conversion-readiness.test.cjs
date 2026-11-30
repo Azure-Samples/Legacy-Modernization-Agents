@@ -326,7 +326,7 @@ test('assisted labels each program once and explains assumptions, blocks and ski
   assert.match(html, /EXEC CICS START has no contract yet\./);
   assert.match(html, /app\/CALLER\.cbl:42/);
   assert.match(html, /\/\/ ASSUMPTION:/);
-  assert.match(html, /Top block reasons[\s\S]*Code the parser could not read[\s\S]*Fix:<\/strong> Fix the source/);
+  assert.match(html, /Top block reasons[\s\S]*Code the parser could not read<\/strong> \(1 program\): Syntax error \(BROKEN.cbl:12\)\.[\s\S]*Fix:<\/strong> Fix the source/);
   assert.match(html, /Why:<\/strong> The parser could not read this code\./);
   assert.match(html, /a person should check it:<\/strong> 80% of its procedure lines/);
   assert.match(html, /Strict evidence check · technical details/);

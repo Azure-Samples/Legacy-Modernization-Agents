@@ -148,7 +148,7 @@
     for (const plan of plans)
       for (const block of plan?.label === 'blocked' ? plan.blocks || [] : []) {
         const key = `${block.category}\0${block.why}`;
-        const group = groups.get(key) || { title: block.title || block.category, why: block.why, action: block.action, programs: new Set() };
+        const group = groups.get(key) || { title: block.title || block.category, example: `${block.what}${block.where ? ` (${block.where})` : ''}`, why: block.why, action: block.action, programs: new Set() };
         group.programs.add(plan.program);
         groups.set(key, group);
       }
@@ -168,7 +168,7 @@
       <strong>Assisted conversion: ${countLine(counts)}</strong>
       <p>Verified programs have complete evidence. Programs with assumptions convert too; unknown platform behaviour goes through a generated boundary interface and is tagged <code>// ASSUMPTION:</code>. Blocked and skipped programs are not sent to the AI.</p>
       ${error ? `<p class="dep-state-hard-blocked">${esc(error)}</p>` : ''}
-      ${reasons.length ? `<div class="dep-top-reasons"><strong>Top block reasons</strong><ul>${reasons.map(r => `<li><strong>${esc(r.title)}</strong> (${r.programs.size} program${r.programs.size === 1 ? '' : 's'}): ${esc(r.why)}<br><strong>Fix:</strong> ${esc(r.action)}</li>`).join('')}</ul></div>` : ''}
+      ${reasons.length ? `<div class="dep-top-reasons"><strong>Top block reasons</strong><ul>${reasons.map(r => `<li><strong>${esc(r.title)}</strong> (${r.programs.size} program${r.programs.size === 1 ? '' : 's'}): ${esc(r.example)}. ${esc(r.why)}<br><strong>Fix:</strong> ${esc(r.action)}</li>`).join('')}</ul></div>` : ''}
       <details ${counts.verified !== plans.length ? 'open' : ''}><summary>Programs, assumptions and blocks</summary>
         <ul>${programs.map(p => `<li class="dep-evidence-item dep-row-${state(p)}"><strong>${esc(p.program)}</strong> ${badge(p)}
           ${assistedProgram(p.assisted)}${inputs(p, report.sourceFolder)}
@@ -191,7 +191,7 @@
     };
     return `<section class="dep-readiness dep-panel-${counts.verified === plan.programs.length ? 'verified' : 'assumptions'}" aria-label="Conversion labels for this run">
       <strong>${counts.verified === plan.programs.length ? 'Verified' : 'Converted with assumptions — not verified'}: ${countLine(counts)}</strong>
-      ${reasons.length ? `<ul>${reasons.map(r => `<li><strong>${esc(r.title)}</strong> (${r.programs.size}): ${esc(r.why)} <strong>Fix:</strong> ${esc(r.action)}</li>`).join('')}</ul>` : ''}
+      ${reasons.length ? `<ul>${reasons.map(r => `<li><strong>${esc(r.title)}</strong> (${r.programs.size}): ${esc(r.example)}. ${esc(r.why)} <strong>Fix:</strong> ${esc(r.action)}</li>`).join('')}</ul>` : ''}
       ${group('verified', 'Verified')}${group('assumptions', 'Converted with assumptions')}${group('blocked', 'Blocked')}${group('skipped', 'Skipped: low confidence')}
       ${plan.needsReconversion?.length ? `<p><strong>Needs re-conversion:</strong> ${plan.needsReconversion.map(esc).join(', ')}</p>` : ''}
     </section>`;

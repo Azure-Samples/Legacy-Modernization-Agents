@@ -329,6 +329,20 @@ public static class AssistedGapClassifier
         if (message.StartsWith("missing copybook", StringComparison.OrdinalIgnoreCase))
             return MissingCopybook(ctx, message.Split(':').Last().Trim(), issue);
         var at = Regex.Match(message, @" at (\S+) line (\d+)");
+        // A PROGRAM-ID without its closing period makes the parser fail on the following lines;
+        // point at the real cause instead of where the parser noticed it.
+        if (ctx.Sites.ProgramId is { Closed: false } id && at.Success
+            && int.Parse(at.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) is var line
+            && line >= id.Line && line <= id.Line + 3)
+        {
+            var file = at.Groups[1].Value;
+            return AssistedFinding.Blocks(new(BlockCategories.UnreadableCode, $"PROGRAM-ID. {id.Name} has no closing period",
+                $"{file}:{id.Line.ToString(System.Globalization.CultureInfo.InvariantCulture)}",
+                "The PROGRAM-ID line must end with a period. Without it the parser cannot tell where the program name ends, "
+                + "so it cannot read the lines after it.",
+                $"Add the missing period at line {id.Line.ToString(System.Globalization.CultureInfo.InvariantCulture)} "
+                + $"(PROGRAM-ID. {id.Name}.), then run ./doctor.sh rekt-parse.", issue));
+        }
         var where = at.Success ? $"{at.Groups[1].Value}:{at.Groups[2].Value}" : ctx.Program;
         var what = at.Success ? message[..at.Index] : message;
         return Unreadable(ctx, what.Replace("syntax error:", "Syntax error: ", StringComparison.Ordinal).Replace('-', ' '), where, issue);
