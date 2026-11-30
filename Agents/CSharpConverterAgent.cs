@@ -113,7 +113,9 @@ public class CSharpConverterAgent : AgentBase, ICodeConverterAgent, IChunkedFall
             // context budget is handed to ChunkedConversionFallback below.
             var contentToConvert = cobolFile.Content;
             var estimatedTokens = TokenHelper.EstimateTokens(contentToConvert);
-            if (estimatedTokens > 15000)
+            // Only the router's own decision says a program was misrouted; a fixed token count flagged
+            // programs it had deliberately kept whole because they fit the model's context budget.
+            if (Processes.SmartMigrationOrchestrator.WouldChunk(cobolFile, Settings))
             {
                 Logger.LogWarning(
                     "⚠️ Large file {FileName} ({Tokens} tokens) reached CSharpConverterAgent. " +

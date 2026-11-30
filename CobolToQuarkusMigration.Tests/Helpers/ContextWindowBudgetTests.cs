@@ -78,6 +78,19 @@ public sealed class ContextWindowBudgetTests
         route.RequiresChunking.Should().BeFalse();
     }
 
+    // The converters warned "should have been routed to ChunkedMigrationProcess" above a fixed 15k
+    // tokens, so programs the router had kept whole because they fit the budget were reported as
+    // misrouted. They now ask the router.
+    [Fact]
+    public void ConvertersAreToldAProgramWasMisroutedOnlyWhenTheRouterWouldHaveChunkedIt()
+    {
+        var file = LargeProgram();
+        TokenHelper.EstimateTokens(file.Content).Should().BeGreaterThan(15_000);
+
+        SmartMigrationOrchestrator.WouldChunk(file, Settings()).Should().BeFalse();
+        SmartMigrationOrchestrator.WouldChunk(file, Settings(contextWindowSize: 100_000)).Should().BeTrue();
+    }
+
     [Fact]
     public void ChunkSizesLeaveRoomForTheSharedContextInEveryChunk()
     {

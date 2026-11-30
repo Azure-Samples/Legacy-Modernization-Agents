@@ -245,6 +245,72 @@ public sealed class JavaCompileGateTests : IDisposable
         seen.RelatedFiles![account].Should().Contain("public long getAccountAccno()").And.NotContain("private long accno");
     }
 
+    // A parse error hid a constructor mismatch until the last round fixed it, so repair never saw it;
+    // and when it did, the message lacked javac's required/found lines and the shared class it named.
+    [Fact]
+    public async Task Run_ErrorsRevealedByClearingParseErrorsGetARound_WithTheNamedSharedClassConstructors()
+    {
+        var executable = await FakeMavenAsync(
+            "if grep -q SYNTAX app/Ui.java; then printf \"[ERROR] app/Ui.java:[2,1] ';' expected\\n\"; exit 1; fi\n" +
+            "if ! grep -q 'new shared.Token()' app/Ui.java; then exit 0; fi\n" +
+            "for line in 3 4; do printf \"[ERROR] app/Ui.java:[$line,30] constructor Token in class shared.Token cannot be applied to given types;\\n" +
+            "  required: long\\n  found:    no arguments\\n  reason: actual and formal argument lists differ in length\\n\"; done\nexit 1\n",
+            "findstr SYNTAX app\\Ui.java >nul\r\nif not errorlevel 1 (echo [ERROR] app/Ui.java:[2,1] ';' expected& exit /b 1)\r\n" +
+            "findstr /C:\"new shared.Token()\" app\\Ui.java >nul\r\nif errorlevel 1 exit /b 0\r\n" +
+            "for %%l in (3 4) do (\r\necho [ERROR] app/Ui.java:[%%l,30] constructor Token in class shared.Token cannot be applied to given types;\r\n" +
+            "echo [ERROR]   required: long\r\necho [ERROR]   found:    no arguments\r\n" +
+            "echo [ERROR]   reason: actual and formal argument lists differ in length\r\n)\r\nexit /b 1\r\n");
+        Directory.CreateDirectory(Path.Combine(_root, "app"));
+        Directory.CreateDirectory(Path.Combine(_root, "shared"));
+        var token = Path.Combine(_root, "shared", "Token.java");
+        await File.WriteAllTextAsync(token, "package shared;\npublic final class Token {\n    private long value;\n" +
+            "    private Token(long value) {\n        this.value = value;\n    }\n" +
+            "    public static Token fromImage(String image) {\n        return new Token(image.length());\n    }\n}\n");
+        var ui = Path.Combine(_root, "app", "Ui.java");
+        var source = Path.Combine(_root, "UI.cbl");
+        await File.WriteAllTextAsync(source, "       PROCEDURE DIVISION.");
+        const string body = "\n Object a = new shared.Token();\n Object b = new shared.Token();\n}\n";
+        await File.WriteAllTextAsync(ui, "package app;\npublic class Ui { SYNTAX" + body);
+        var requests = new List<ParityRepairRequest>();
+
+        var result = await JavaCompileGate.RunAsync(_root, new CompileGateSettings { MaxRepairRounds = 1 },
+            NullLogger.Instance, executable: executable,
+            generatedFiles: [new CodeFile { FilePath = ui, OriginalSourcePath = source }],
+            repair: request =>
+            {
+                requests.Add(request);
+                var candidate = requests.Count == 1
+                    ? "package app;\npublic class Ui {" + body
+                    : "package app;\npublic class Ui {\n Object a = shared.Token.fromImage(\"\");\n Object b = shared.Token.fromImage(\"\");\n}\n";
+                return Task.FromResult<IReadOnlyDictionary<string, string>?>(new Dictionary<string, string> { [ui] = candidate });
+            });
+
+        result.Compiled.Should().BeTrue();
+        result.RepairRounds.Should().Be(2);
+        result.Rounds[1].RolledBack.Should().BeFalse("clearing the only parse error is progress even though javac then reports more errors");
+        requests.Should().HaveCount(2);
+        requests[1].CompilerDiagnostics![0].Message.Should().Be(
+            "constructor Token in class shared.Token cannot be applied to given types; (required: long; found: no arguments; "
+            + "reason: actual and formal argument lists differ in length)");
+        requests[1].RelatedFiles![token].Should().Contain("private Token(long value)")
+            .And.Contain("public static Token fromImage(String image)").And.NotContain("private long value");
+    }
+
+    // A garbled declaration (`record Name junk(`) is the parse error under repair; requiring its first
+    // word as a type name rejected every correct fix.
+    [Fact]
+    public void Guard_DoesNotRequireAGarbledDeclarationsNameAndNamesWhatWasLost()
+    {
+        const string before = "package example; public class Svc { public record Birth junk(int day) {} public record Other(int x) {} }";
+
+        JavaCompileGate.RejectCandidate(before,
+            "package example; public class Svc { public record BirthJunk(int day) {} public record Other(int x) {} }",
+            preserveAllTypes: true).Should().BeNull();
+        JavaCompileGate.RejectCandidate(before,
+            "package example; public class Svc { public record BirthJunk(int day) {} }",
+            preserveAllTypes: true).Should().Be("type declarations lost: Other");
+    }
+
     [Fact]
     public void Guard_RejectsRemovalOfPublicField()
     {

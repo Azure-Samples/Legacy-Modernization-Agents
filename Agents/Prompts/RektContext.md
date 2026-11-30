@@ -209,6 +209,10 @@ REFERENCE these and do NOT declare them — another file owns them:
         flat, no nested classes for group items, no shortened or re-prefixed names.
       – A group item's member holds its fixed-width image (get composes its children,
         set distributes it). Items under an OCCURS are arrays; 88-levels are booleans.
+      – Every type has a public no-argument constructor that gives each member its initial
+        value (its VALUE clause, otherwise spaces or zeros); a program's working storage
+        creates its copy with `new <Type>()`. The declaring file must keep it public even
+        when the type also has other constructors or factories.
       – Every type also has `public string ToImage()` and
         `public static <Type> FromImage(string image)` (Java: toImage / fromImage): the
         record's fixed-width image, used wherever code holds the record as a string. No

@@ -43,6 +43,7 @@ public static class JavaCompileGate
             // Why a file's last candidate was not kept. A rejected or rolled-back round used to end
             // repair with rounds to spare; the next round now tries again and is told what went wrong.
             var feedback = new Dictionary<string, string>(StringComparer.Ordinal);
+            var extended = false;
             result = await BuildAsync(folder, Timeout(settings), executable, cancellationToken);
             Record(result);
             AiLoopEvents.ProgressUpdate(0, maxRounds, result.Compiled ? "First build compiled"
@@ -165,7 +166,7 @@ public static class JavaCompileGate
                     throw;
                 }
                 if (candidates.Count == 0 || !measured.Compiled && (!measured.Measured || measured.Errors.Count == 0
-                    || measured.Errors.Count >= result.Errors.Count))
+                    || measured.Errors.Count >= result.Errors.Count && SyntaxErrors(measured) >= SyntaxErrors(result)))
                 {
                     Record(measured, rolledBack: true);
                     AiLoopEvents.ProgressUpdate(round, maxRounds, $"Repair round {round} rolled back: "
@@ -184,6 +185,16 @@ public static class JavaCompileGate
                 AiLoopEvents.ProgressUpdate(round, maxRounds, measured.Compiled
                     ? $"Repair round {round}: compiled ({result.Errors.Count} error(s) before)"
                     : $"Repair round {round}: {result.Errors.Count} → {measured.Errors.Count} compile error(s)");
+                // The errors javac reports once the last parse error is gone were never shown to repair,
+                // however many rounds the parse errors took, so they get one round of their own.
+                if (!measured.Compiled && !extended && round == maxRounds
+                    && SyntaxErrors(result) > 0 && SyntaxErrors(measured) == 0)
+                {
+                    extended = true;
+                    maxRounds++;
+                    logger.LogInformation("Java compile repair: parse errors cleared in round {Round}, revealing {Count} "
+                        + "compile error(s) not yet shown to repair; allowing one more round.", round, measured.Errors.Count);
+                }
                 result = measured;
                 foreach (var file in generatedFiles ?? [])
                     if (candidates.TryGetValue(file.FilePath, out var content)) file.Content = content;
@@ -233,13 +244,17 @@ public static class JavaCompileGate
         var original = ConversionParityValidator.Tokenizer.Split(before).Code;
         var candidate = ConversionParityValidator.Tokenizer.Split(after).Code;
         if (PackageOf(before) != PackageOf(after)) return "package changed";
+        // Only a declaration javac can parse counts: a garbled one such as `record Name junk(` is the
+        // syntax error being repaired, and requiring its first word kept every correct fix out.
+        const string declared = @"(?=\s*(?:<|\(|\{|\bextends\b|\bimplements\b|\bpermits\b))";
         var types = preserveAllTypes
-            ? @"\b(?:class|interface|enum|record)\s+(\w+)"
-            : @"\bpublic\s+(?:(?:abstract|final|static)\s+)*(?:class|interface|enum|record)\s+(\w+)";
+            ? @"\b(?:class|interface|enum|record)\s+(\w+)" + declared
+            : @"\bpublic\s+(?:(?:abstract|final|static)\s+)*(?:class|interface|enum|record)\s+(\w+)" + declared;
         HashSet<string> Names(string code) => Regex.Matches(code, types)
             .Select(match => match.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
-        if (!Names(original).IsSubsetOf(Names(candidate))) return "type declarations lost";
-        const string publicTypes = @"\bpublic\s+(?:(?:abstract|final|static)\s+)*(?:class|interface|enum|record)\s+(\w+)";
+        var lost = Names(original).Except(Names(candidate)).Order(StringComparer.Ordinal).ToList();
+        if (lost.Count > 0) return "type declarations lost: " + string.Join(", ", lost);
+        const string publicTypes = @"\bpublic\s+(?:(?:abstract|final|static)\s+)*(?:class|interface|enum|record)\s+(\w+)" + declared;
         var publicBefore = Regex.Matches(original, publicTypes).Select(match => match.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
         var publicAfter = Regex.Matches(candidate, publicTypes).Select(match => match.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
         if (!publicBefore.IsSubsetOf(publicAfter)) return "public type visibility lost";
@@ -325,6 +340,8 @@ public static class JavaCompileGate
 
     internal static bool IsSyntaxError(CompilerDiagnostic diagnostic) => SyntaxMessage.IsMatch(diagnostic.Message);
 
+    private static int SyntaxErrors(JavaCompileResult build) => build.Errors.Count(IsSyntaxError);
+
     internal static IReadOnlyList<string> SyntaxBroken(JavaCompileResult before, JavaCompileResult after,
         IEnumerable<string> changedFiles, string folder)
     {
@@ -339,31 +356,60 @@ public static class JavaCompileGate
         }).ToList();
     }
 
-    // javac puts the missing name and the type it was looked up on in follow-up lines; without them
-    // every error reads only "cannot find symbol" and repair cannot tell what to rename.
+    // javac puts the missing name and the type it was looked up on, or the parameter list a call did
+    // not match, in follow-up lines; without them every error reads only "cannot find symbol" or
+    // "cannot be applied to given types" and repair cannot tell what to rename or pass.
     internal static IReadOnlyList<CompilerDiagnostic> Parse(string output, string folder) =>
         Regex.Matches(output, @"(?m)^\[ERROR\]\s+(?<file>.+?\.java):\[(?<line>\d+),(?<column>\d+)\]\s*(?<message>.+?)\r?$"
-                + @"(?:\n(?:\[ERROR\])?[ \t]+symbol:\s*(?<symbol>.+?)\r?$)?(?:\n(?:\[ERROR\])?[ \t]+location:\s*(?<location>.+?)\r?$)?")
+                + @"(?:\n(?:\[ERROR\])?[ \t]+(?<key>symbol|location|required|found|reason):\s*(?<value>.+?)\r?$)*")
             .Select(match => new CompilerDiagnostic(RelativeFile(match.Groups["file"].Value, folder),
-                int.Parse(match.Groups["line"].Value), int.Parse(match.Groups["column"].Value),
-                "javac", match.Groups["message"].Value.Trim()
-                    + (match.Groups["symbol"].Success ? ": " + Regex.Replace(match.Groups["symbol"].Value.Trim(), @"\s+", " ") : "")
-                    + (match.Groups["location"].Success ? " (location: " + Regex.Replace(match.Groups["location"].Value.Trim(), @"\s+", " ") + ")" : "")))
+                int.Parse(match.Groups["line"].Value, CultureInfo.InvariantCulture),
+                int.Parse(match.Groups["column"].Value, CultureInfo.InvariantCulture),
+                "javac", Message(match)))
             .Distinct().ToList();
 
+    private static string Message(Match match)
+    {
+        var details = match.Groups["key"].Captures.Zip(match.Groups["value"].Captures,
+                (key, value) => (Key: key.Value, Value: Regex.Replace(value.Value.Trim(), @"\s+", " ")))
+            .ToList();
+        string? Detail(string key) => details.Where(d => d.Key == key).Select(d => d.Value).FirstOrDefault();
+        var message = match.Groups["message"].Value.Trim();
+        if (Detail("symbol") is { } symbol) message += ": " + symbol;
+        if (Detail("location") is { } location) message += " (location: " + location + ")";
+        var signature = new[] { "required", "found", "reason" }
+            .Where(key => Detail(key) is not null).Select(key => key + ": " + Detail(key)).ToList();
+        return signature.Count == 0 ? message : message + " (" + string.Join("; ", signature) + ")";
+    }
+
+    // The project types an error names: the one a member was looked up on ("location: … of type a.B")
+    // and any qualified one ("constructor B in class a.B cannot be applied"), which is usually a shared
+    // copybook class whose real constructors and members the caller must use.
     internal static IEnumerable<string> ReferencedTypeFiles(string folder, IEnumerable<CompilerDiagnostic> errors) =>
         errors.SelectMany(error => Regex.Matches(error.Message, @"\(location: (?:.+? of type |class |interface )(?<type>[\w.]+)")
-                .Select(match => match.Groups["type"].Value))
+                .Select(match => match.Groups["type"].Value)
+                .Concat(Regex.Matches(error.Message, @"(?<![\w.$])(?<type>(?:[a-z_][\w$]*\.)+[A-Z][\w$]*)")
+                    .Select(match => match.Groups["type"].Value)))
             .Distinct(StringComparer.Ordinal)
             .Select(type => Path.GetFullPath(Path.Combine(folder, type.Replace('.', Path.DirectorySeparatorChar) + ".java")))
+            .Distinct(StringComparer.Ordinal)
             .Where(file => IsInside(folder, file) && File.Exists(file));
 
-    // Only the names a caller can use: the package, type headers and public member signatures, so a
-    // large shared class fits in the prompt in full instead of being cut after its first lines.
-    internal static string PublicSurface(string code) => string.Join('\n', code.Split('\n')
-        .Select(line => line.TrimEnd('\r'))
-        .Where(line => Regex.IsMatch(line, @"^\s*(package\s|public\s|protected\s)"))
-        .Select(line => Regex.Replace(line, @"\s*\{.*$", "")));
+    // Only the names a caller can use: the package, type headers, public member signatures and every
+    // constructor (a private one says the type is built through a factory), so a large shared class
+    // fits in the prompt in full instead of being cut after its first lines.
+    internal static string PublicSurface(string code)
+    {
+        var types = Regex.Matches(ConversionParityValidator.Tokenizer.Split(code).Code,
+                @"\b(?:class|record|enum)\s+(?<name>[A-Za-z_$][\w$]*)")
+            .Select(match => Regex.Escape(match.Groups["name"].Value)).Distinct().ToList();
+        var constructor = types.Count == 0 ? null
+            : new Regex(@"^\s*(?:(?:private|protected|public)\s+)?(?:" + string.Join('|', types) + @")\s*\(");
+        return string.Join('\n', code.Split('\n')
+            .Select(line => line.TrimEnd('\r'))
+            .Where(line => Regex.IsMatch(line, @"^\s*(package\s|public\s|protected\s)") || constructor?.IsMatch(line) == true)
+            .Select(line => Regex.Replace(line, @"\s*\{.*$", "")));
+    }
 
     private static string RelativeFile(string path, string folder)
     {

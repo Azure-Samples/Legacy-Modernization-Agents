@@ -39,6 +39,8 @@ public class SmartMigrationOrchestrator
         public int ChunkedFiles { get; set; }
         public int DirectFiles { get; set; }
         public long TotalChunks { get; set; }
+        /// <summary>The run finished but was marked Failed because its generated output failed validation.</summary>
+        public bool ValidationFailed { get; set; }
         public List<FileCategorizationInfo> FileCategorization { get; set; } = new();
     }
 
@@ -215,8 +217,13 @@ public class SmartMigrationOrchestrator
             }
             else
             {
-                _enhancedLogger.ShowStep(4, 4, "Migration Complete", "All files processed");
-                DisplayFinalSummary(stats);
+                var run = await _migrationRepository.GetRunAsync(runId, cancellationToken);
+                stats.ValidationFailed = string.Equals(run?.Status, "Failed", StringComparison.OrdinalIgnoreCase);
+                _enhancedLogger.ShowStep(4, 4, stats.ValidationFailed ? "Migration Finished" : "Migration Complete",
+                    stats.ValidationFailed ? "Generated output failed validation" : "All files processed");
+                foreach (var line in FinalSummaryLines(stats, outputFolder,
+                             _settings.ApplicationSettings.TargetLanguage == TargetLanguage.CSharp))
+                    Console.WriteLine(line);
             }
 
             return stats;
@@ -312,6 +319,15 @@ public class SmartMigrationOrchestrator
             ProcessingMethod = chunked ? "Chunked" : "Direct"
         };
     }
+
+    /// <summary>
+    /// Whether <see cref="CategorizeFiles"/> would have sent <paramref name="file"/> to chunked conversion
+    /// under <paramref name="settings"/>. A whole-program converter uses it to tell a misrouted program
+    /// from one the router deliberately kept whole.
+    /// </summary>
+    internal static bool WouldChunk(CobolFile file, AppSettings? settings) =>
+        Categorize(file, settings?.ChunkingSettings ?? new ChunkingSettings(), ContextWindowBudget.For(settings))
+            .RequiresChunking;
 
     /// <summary>
     /// Processes large files using ChunkedMigrationProcess, which handles both large and small files.
@@ -461,25 +477,50 @@ public class SmartMigrationOrchestrator
     }
 
     /// <summary>
-    /// Displays the final migration summary.
+    /// The final summary banner. A run whose output failed validation (exit code 5, run marked Failed)
+    /// says so and names the reports to read instead of announcing a completed migration.
     /// </summary>
-    private void DisplayFinalSummary(MigrationStats stats)
+    internal static IReadOnlyList<string> FinalSummaryLines(MigrationStats stats, string outputFolder, bool csharp)
     {
-        Console.WriteLine();
-        Console.WriteLine("╔══════════════════════════════════════════════════════════════════════╗");
-        Console.WriteLine("║                    ✅ MIGRATION COMPLETE                              ║");
-        Console.WriteLine("╠══════════════════════════════════════════════════════════════════════╣");
-        Console.WriteLine($"║  Files Processed:  {stats.TotalFiles,5}                                          ║");
-        Console.WriteLine($"║  Direct Convert:   {stats.DirectFiles,5}                                          ║");
-        Console.WriteLine($"║  Chunked Convert:  {stats.ChunkedFiles,5}                                          ║");
-        if (stats.TotalChunks > 0)
+        var lines = new List<string>
         {
-            Console.WriteLine($"║  Total Chunks:     {stats.TotalChunks,5}                                          ║");
+            "",
+            "╔══════════════════════════════════════════════════════════════════════╗",
+            stats.ValidationFailed
+                ? "║            ⚠️  MIGRATION FINISHED — VALIDATION FAILED                  ║"
+                : "║                    ✅ MIGRATION COMPLETE                              ║",
+            "╠══════════════════════════════════════════════════════════════════════╣",
+            $"║  Files Processed:  {stats.TotalFiles,5}                                          ║",
+            $"║  Direct Convert:   {stats.DirectFiles,5}                                          ║",
+            $"║  Chunked Convert:  {stats.ChunkedFiles,5}                                          ║",
+        };
+        if (stats.TotalChunks > 0)
+            lines.Add($"║  Total Chunks:     {stats.TotalChunks,5}                                          ║");
+        lines.Add("║                                                                      ║");
+        if (stats.ValidationFailed)
+        {
+            lines.Add("║  The generated code was written but did not pass validation.         ║");
+            lines.Add("║  The run is marked Failed (exit code 5).                             ║");
         }
-        Console.WriteLine("║                                                                      ║");
-        Console.WriteLine("║  ⚠️  NO CODE WAS TRUNCATED - ALL FILES FULLY CONVERTED               ║");
-        Console.WriteLine("╚══════════════════════════════════════════════════════════════════════╝");
-        Console.WriteLine();
+        else
+        {
+            lines.Add("║  ⚠️  NO CODE WAS TRUNCATED - ALL FILES FULLY CONVERTED               ║");
+        }
+        lines.Add("╚══════════════════════════════════════════════════════════════════════╝");
+        if (stats.ValidationFailed)
+        {
+            lines.Add("  See:");
+            lines.Add($"    {Path.Combine(outputFolder, "migration-report.md")} (validation section)");
+            if (csharp)
+                lines.Add($"    {Path.Combine(outputFolder, CSharpCompileGate.StatusFile)}");
+            else
+            {
+                lines.Add($"    {Path.Combine(outputFolder, "java-compile-status.json")}");
+                lines.Add($"    {Path.Combine(outputFolder, "java-build.log")}");
+            }
+        }
+        lines.Add("");
+        return lines;
     }
 
     /// <summary>

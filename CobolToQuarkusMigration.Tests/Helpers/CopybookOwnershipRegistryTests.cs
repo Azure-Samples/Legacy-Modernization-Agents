@@ -63,6 +63,22 @@ public sealed class CopybookOwnershipRegistryTests : IDisposable
         }
     }
 
+    // Converted apart, an owner gave its type only a private constructor and a factory while a user
+    // wrote `new Type()` for its working-storage copy; the build never compiled. Both are told the
+    // type has a public no-argument constructor.
+    [Fact]
+    public void OwnerAndUsersAreToldTheTypeHasAPublicNoArgumentConstructor()
+    {
+        Copybook("CONDTOK");
+        Program("CALLER", "CONDTOK");
+        var registry = Build();
+
+        foreach (var file in new[] { "CONDTOK", "CALLER" })
+            foreach (var language in new[] { "Java", "C#" })
+                registry.ToPromptBlock(file, language).Should().Contain("public no-argument constructor")
+                    .And.Contain("new <Type>()");
+    }
+
     // The exact failure measured on the estate: ORDDATAI was declared by its own converted file
     // and by eight others that copy it.
     [Fact]

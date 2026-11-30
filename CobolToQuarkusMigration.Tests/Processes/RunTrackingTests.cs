@@ -138,6 +138,29 @@ public sealed class RunTrackingTests : IDisposable
         _client.Calls.Should().Be(0);
     }
 
+    // A run marked Failed by validation (exit code 5) printed a green "MIGRATION COMPLETE" banner.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TheFinalBannerReflectsAFailedValidation(bool failed, bool csharp)
+    {
+        var output = Path.Combine(_root, "output", "generated");
+        var lines = SmartMigrationOrchestrator.FinalSummaryLines(
+            new SmartMigrationOrchestrator.MigrationStats { TotalFiles = 2, DirectFiles = 2, ValidationFailed = failed },
+            output, csharp);
+        var banner = string.Join("\n", lines);
+
+        if (!failed)
+        {
+            banner.Should().Contain("✅ MIGRATION COMPLETE").And.NotContain("VALIDATION FAILED");
+            return;
+        }
+        banner.Should().Contain("MIGRATION FINISHED — VALIDATION FAILED").And.NotContain("✅")
+            .And.Contain(Path.Combine(output, "migration-report.md"))
+            .And.Contain(Path.Combine(output, csharp ? "compile-status.json" : "java-compile-status.json"));
+    }
+
     private async Task<SqliteMigrationRepository> Repository()
     {
         var repository = new SqliteMigrationRepository(Path.Combine(_root, "migration.db"),
