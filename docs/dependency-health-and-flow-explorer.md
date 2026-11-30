@@ -1,4 +1,4 @@
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-01
 
 # Dependency Health and Semantic Flow Explorer
 
@@ -74,14 +74,32 @@ section have the sections **Verified**, **Converted with assumptions** (each ass
 and the top block reasons with an example and the fix.
 
 **Re-conversion.** `assisted-conversion-record.json` records, per converted program, its label,
-assumptions and the source, export and definition hashes it was converted with. When the evidence
-improves (a taught rule, a new copybook, DDL or contract), the next plan lists the programs whose
-label, assumptions or hashes changed under **Needs re-conversion**. Pass that list to `--program`;
-the run does not yet pick it automatically.
+assumptions, the source, export and definition hashes it was converted with, and the run that
+converted it. It also records the source folder and the target (`Java/Quarkus`, `Java/Spring` or
+`C#`). When the evidence improves (a taught rule, a new copybook, DDL or contract), the plan lists
+the programs whose label, assumptions or hashes changed under **Needs re-conversion**, with the reason.
 
-`dotnet run -- dependency-plan --source source --facts output/rekt --output <dir>` plans without
-a model (`--mode draft` for the draft plan, `--record <dir>` to compare with an earlier run) and
-says whether strict mode would pass.
+**Incremental runs.** An assisted run reads the records of the earlier runs under the same language
+folder (`output/java/*`, `output/csharp/*`) for the same source folder and target; for each program
+the newest record wins, so runs of different slices add up. A program that converts now with the
+same label, assumptions, source and evidence as at its last conversion is **unchanged**: it is not
+sent to the AI. Its generated files (from that run's `generated-source-map.json`) and that run's
+copybook classes are copied into the new run folder, so the folder is complete and the compile gate
+builds everything; copybooks this run converts replace the copied ones. If the earlier files are
+gone, the program converts again. The new record and source map keep the copied programs, so the
+next run can skip them again. The terminal, the plan, the report (**Unchanged, skipped**) and the
+portal run detail say how many programs were unchanged and skipped. When every program is
+unchanged, nothing is sent to the AI and nothing is copied; the run ends with "Nothing changed" and
+the plan says which run holds each program's output. `--reconvert-all` (or
+`CONVERSION_RECONVERT_ALL=true`, `ConversionSettings.ReconvertAll`) converts everything again.
+`--clean-output` deletes the earlier runs and so their records. Each run's `conversion-parity.json`
+covers the programs it converted; parity for an unchanged program stays in the run that converted it.
+
+`dotnet run -- dependency-plan --source source --facts output/rekt` plans without a model and
+prints the labels, counts and top reasons (`--output <dir>` also writes the plan files, `--mode draft`
+plans draft, `--record output/java` or a run folder compares with earlier runs, `--target`,
+`--programs` and `--reconvert-all` match a run) and says whether strict mode would pass.
+`./doctor.sh … --dry-run` runs it for the selection.
 
 ### Strict and draft (opt-in)
 

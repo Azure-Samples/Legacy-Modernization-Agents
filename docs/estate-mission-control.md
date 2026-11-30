@@ -1,4 +1,4 @@
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-01
 
 # Estate Mission Control and the AI Loop
 
@@ -131,7 +131,9 @@ Draft dependency-mode launches retain `dependencyMode: draft` in managed history
 `partial`, not `completed`, on exit zero. Assisted launches are `completed` only when the run's
 `assisted-conversion-plan.json` says every program is Verified; otherwise they are `partial`.
 The run detail shows the label counts and each program's assumptions and blocks
-(`GET /api/runs/managed/{runId}/assisted-plan`).
+(`GET /api/runs/managed/{runId}/assisted-plan`), "N unchanged, skipped" for programs not sent
+to the AI because nothing changed since their last conversion, and the programs converted again
+with the reason.
 
 Native history is read directly from validated immediate `output/rekt-scans/*/scan.json`
 manifests. This does not

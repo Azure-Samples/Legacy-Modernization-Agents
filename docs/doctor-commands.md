@@ -1,6 +1,6 @@
 # doctor.sh command reference
 
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-01
 
 **Always use `./doctor.sh run` to run migrations, not `dotnet run` directly.**
 
@@ -39,7 +39,7 @@ Which containers exist, their ports and volumes: see [Docker containers](../READ
 |---|---|
 | `./doctor.sh estate` | Prints the carve-out wave plan in the terminal (same data as Estate Mission Control) |
 | `./doctor.sh estate C01` | Prints one cluster and the `convert-only` command for its slice |
-| `./doctor.sh run --program X.cbl --language Java --dry-run` | Previews which programs a conversion would include, without calling a model |
+| `./doctor.sh run --program X.cbl --language Java --dry-run` | Previews which programs a conversion would include and their assisted labels, counts, top block reasons and unchanged programs, without calling a model |
 | `./doctor.sh convert-only --program A.cbl --program B.cbl` | Converts only these programs (repeat `--program` or separate with commas) |
 | `./doctor.sh run --program X.cbl --include-callees --clean-output` | Converts a program plus everything it calls, into a clean output folder |
 | `./doctor.sh reverse-eng` | Extracts business logic only (no conversion) |
@@ -279,21 +279,34 @@ Assisted conversion: 30 verified, 1 converted with assumptions, 0 blocked, 0 ski
   Details: assisted-conversion-plan.md. Generated code marks assumptions with // ASSUMPTION:.
 ```
 
+A later run converts only what changed. Programs with the same label, assumptions, source and
+evidence as at their last conversion (in any earlier run of the same source folder and target) are
+skipped, and their earlier output is copied into the new run folder:
+
+```text
+  1 unchanged, skipped (output carried from 20261201-091500). Use --reconvert-all to force.
+```
+
+If nothing changed, nothing is sent to the AI. `--reconvert-all` converts everything again.
+
 Plan without a model, and see whether strict mode would pass:
 
 ```bash
-dotnet run -- dependency-plan --source source --facts output/rekt --output output/plan
-dotnet run -- dependency-plan --source source --facts output/rekt --output output/plan --record output/java/<run>
+./doctor.sh convert-only --language Java --dry-run      # labels, counts, top reasons, unchanged programs
+dotnet run -- dependency-plan --source source --facts output/rekt
+dotnet run -- dependency-plan --source source --facts output/rekt --output output/plan --record output/java --target Java/Quarkus
 ```
 
-`--record` compares with an earlier run's `assisted-conversion-record.json` and lists the
-programs that need re-conversion. A block for stale evidence says to run `./doctor.sh rekt-parse`.
+`--record` compares with earlier runs (a run folder, or `output/java` for all of them) and lists
+the unchanged programs and those that need re-conversion. A block for stale evidence says to run
+`./doctor.sh rekt-parse`.
 
 | Setting | Default | Effect |
 |---|---|---|
 | `CONVERSION_DEPENDENCY_MODE` / `--dependency-mode` | `assisted` | `strict` refuses the run if any program is not Verified; `draft` converts only Verified programs and blocks callers of blocked callees; `partial` keeps its source-isolated meaning. |
 | `CONVERSION_ASSUMPTION_LIMIT` | `12` | Skip a program with more assumptions than this. |
 | `CONVERSION_ASSUMPTION_SHARE` | `0.5` | Skip a program when a larger share of its procedure lines are operations with unknown behaviour. |
+| `CONVERSION_RECONVERT_ALL` / `--reconvert-all` | `false` | Convert again programs unchanged since their last conversion. |
 
 Draft requires a fresh output directory and is always **partial / not verified**; missing COPY
 and unsupported dependency domains are not waived. See [dependency eligibility](dependency-health-and-flow-explorer.md#dependency-eligibility-assisted-strict-and-draft)
