@@ -166,12 +166,16 @@ public static partial class RektEvidence
 
         var byName = new Dictionary<string, List<string>>();
         foreach (var path in OriginalFiles(EstateRoot(sourceRoot, relativePath, stagingRoot) ?? sourceRoot))
-            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb")
+            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".dcl")
             {
                 var stem = PyCompat.Stem(path).ToUpperInvariant();
                 if (!byName.TryGetValue(stem, out var list)) byName[stem] = list = [];
                 list.Add(path);
             }
+        // The parser resolves X.cpy before X.dcl, so a same-named .dcl is neither a candidate nor an ambiguity.
+        foreach (var list in byName.Values)
+            if (list.Any(path => !CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsDclgen(path)))
+                list.RemoveAll(CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsDclgen);
         // Include original references for missing/placeholder diagnostics, never as exported deps.
         var native = false;
         var definitions = (JsonArray)result["definitions"]!;

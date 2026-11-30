@@ -236,10 +236,10 @@ public static class PartialTreePlan
             var copy = Regex.Match(line, @"^\s*COPY\s+['""]?([A-Z0-9-]+)['""]?(.*?)\.\s*$", RegexOptions.IgnoreCase);
             if (!copy.Success) { yield return line; continue; }
             var name = copy.Groups[1].Value;
-            var matches = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-                .Where(p => Path.GetExtension(p).Equals(".cpy", StringComparison.OrdinalIgnoreCase)
+            var matches = SourceTypeRegistry.PreferCpyOverDcl(Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+                .Where(p => SourceTypeRegistry.IsCopybook(p)
                     && Path.GetFileNameWithoutExtension(p).Equals(name, StringComparison.OrdinalIgnoreCase)
-                    && !Path.GetRelativePath(root, p).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.')))
+                    && !Path.GetRelativePath(root, p).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.'))))
                 .ToArray();
             if (matches.Length != 1 || active.Contains(matches[0]))
             {

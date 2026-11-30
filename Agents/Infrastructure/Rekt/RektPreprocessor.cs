@@ -74,7 +74,8 @@ public static class RektPreprocessor
         {
             var copyName = match.Groups[2].Value;
             var alias = Path.Combine(sourceDir, copyName[..8] + ".cpy");
-            return File.Exists(alias) || Directory.Exists(alias)
+            var dclAlias = Path.ChangeExtension(alias, ".dcl");
+            return File.Exists(alias) || Directory.Exists(alias) || File.Exists(dclAlias)
                 ? match.Groups[1].Value + copyName[..8] + match.Groups[3].Value
                 : match.Value;
         }, I);

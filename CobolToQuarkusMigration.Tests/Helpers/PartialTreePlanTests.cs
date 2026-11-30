@@ -100,6 +100,20 @@ public sealed class PartialTreePlanTests : IDisposable
         Assert.NotEmpty(plan.Routines.Single(r => r.Kind == "routine").Blockers);
     }
 
+    [Fact]
+    public void BindsDclgenMemberAndPrefersCpyWhenBothExist()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "dcl"));
+        File.WriteAllText(Path.Combine(_root, "dcl", "ROWDCL.dcl"), "       01 ROW-KEY PIC X(4).\n");
+        File.WriteAllText(Path.Combine(_root, "dcl", "BOTH.dcl"), "       01 FROM-DCL PIC X.\n");
+        File.WriteAllText(Path.Combine(_root, "BOTH.cpy"), "       01 FROM-CPY PIC X.\n");
+        var plan = Assess("           COPY ROWDCL.\n           COPY BOTH.",
+            "       MAIN SECTION.\n           MOVE SPACE TO ROW-KEY FROM-CPY.\n");
+        Assert.Equal(new[] { "BOTH.cpy", "ROWDCL.dcl" }, plan.Definitions.Select(d => Path.GetFileName(d.Path)).Order());
+        Assert.Equal(new[] { "FROM-CPY", "ROW-KEY" }, plan.Fields.Select(f => f.Name).Order());
+        Assert.DoesNotContain(plan.Warnings, w => w.Contains("COPY "));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

@@ -83,8 +83,7 @@ public class Neo4jMigrationRepository
                 foreach (var fileName in allFiles)
                 {
                     // Determine if it's a copybook based on file extension or usage
-                    var isCopybook = fileName.EndsWith(".cpy", StringComparison.OrdinalIgnoreCase) ||
-                                   fileName.EndsWith(".CPY", StringComparison.OrdinalIgnoreCase) ||
+                    var isCopybook = CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsCopybook(fileName) ||
                                    dependencyMap.ReverseDependencies.ContainsKey(fileName);
 
                     // Keyed by run: merging on fileName alone made each run take over the

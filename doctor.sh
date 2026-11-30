@@ -1206,7 +1206,7 @@ generate_migration_report() {
 .headers off
 SELECT '- **Total COBOL Files:** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id;
 SELECT '- **Programs (.cbl):** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id AND file_name LIKE '%.cbl';
-SELECT '- **Copybooks (.cpy):** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id AND file_name LIKE '%.cpy';
+SELECT '- **Copybooks (.cpy/.dcl):** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id AND (file_name LIKE '%.cpy' OR file_name LIKE '%.dcl');
 SQL
         
         echo ""
@@ -1843,7 +1843,7 @@ run_test() {
     echo ""
     echo "Checking source folders..."
     cobol_files=$(find "$REPO_ROOT/source" -name "*.cbl" 2>/dev/null | wc -l)
-    copybook_files=$(find "$REPO_ROOT/source" -name "*.cpy" 2>/dev/null | wc -l)
+    copybook_files=$(find "$REPO_ROOT/source" \( -iname "*.cpy" -o -iname "*.dcl" \) 2>/dev/null | wc -l)
     total_files=$((cobol_files + copybook_files))
     
     if [ "$total_files" -gt 0 ]; then
@@ -2445,7 +2445,7 @@ run_reverse_engineering() {
 
     # Check for COBOL files
     cobol_count=$(find "$REPO_ROOT/source" -name "*.cbl" 2>/dev/null | wc -l)
-    copybook_count=$(find "$REPO_ROOT/source" -name "*.cpy" 2>/dev/null | wc -l)
+    copybook_count=$(find "$REPO_ROOT/source" \( -iname "*.cpy" -o -iname "*.dcl" \) 2>/dev/null | wc -l)
     total_count=$((cobol_count + copybook_count))
     
     if [ "$total_count" -eq 0 ]; then
@@ -3654,7 +3654,7 @@ run_rekt_parse_impl() {
         2>/dev/null | wc -l | tr -d ' ')
     local copy_count
     copy_count=$(find "$REPO_ROOT/source" \
-        \( -name "*.cpy" -o -name "*.CPY" \) \
+        \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) \
         ! -path "*/.rekt-staging/*" \
         ! -path "*/.preprocessed/*" \
         2>/dev/null | wc -l | tr -d ' ')
@@ -3718,7 +3718,7 @@ run_rekt_parse_impl() {
         for _folder in "$REPO_ROOT"/source/*/; do
             _folder="$(basename "$_folder")"
             grep -q "^$_folder/" "$rekt_programs_file" && continue
-            if [[ -n "$(find "$REPO_ROOT/source/$_folder" -type f \( -iname '*.cpy' -o -iname '*.bms' \) \
+            if [[ -n "$(find "$REPO_ROOT/source/$_folder" -type f \( -iname '*.cpy' -o -iname '*.dcl' -o -iname '*.bms' \) \
                 ! -path '*/.preprocessed/*' -print -quit 2>/dev/null)" ]]; then
                 echo -e "  ${YELLOW}⚠️  source/$_folder has copybooks or maps but no programs, and source/ holds several estates,${NC}"
                 echo -e "     ${YELLOW}so no estate reads it. Move it into the estate folder that uses it.${NC}"
@@ -3849,7 +3849,7 @@ run_rekt_parse_impl() {
             if [[ -d "$preprocessed_dir" ]]; then
                 local preproc_count=0
                 local pp_p
-                for pp_p in cbl cob cpy; do
+                for pp_p in cbl cob cpy dcl; do
                     local hits
                     hits=$(find "$preprocessed_dir" \
                         \( -name .previous -o -name aliases \) -prune -o -type f \
@@ -3905,7 +3905,7 @@ run_rekt_parse_impl() {
         while IFS= read -r cpyfile; do
             grep -qxF "$cpyfile" "$shadowed_copybooks_file" && continue
             stage_copybook_file "$cpyfile"
-        done < <(find "$estate_dir" ${estate_find[@]+"${estate_find[@]}"} \( -name "*.cpy" -o -name "*.CPY" \) \
+        done < <(find "$estate_dir" ${estate_find[@]+"${estate_find[@]}"} \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) \
             ! -path "*/.rekt-staging/*" \
             ! -path "*/.preprocessed/*" \
             ! -path "*/.convert-*")
@@ -3924,7 +3924,7 @@ run_rekt_parse_impl() {
                     lma_cli rekt-evidence stage --derived \
                         --source "$alias_cpy" --target "$alias_target" || true
                 fi
-            done < <(find "$preprocessed_dir/aliases" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" \) -type f 2>/dev/null)
+            done < <(find "$preprocessed_dir/aliases" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) -type f 2>/dev/null)
         fi
 
         # Stage the remaining preprocessed copybooks after real copybooks without overwriting them.
@@ -3944,7 +3944,7 @@ run_rekt_parse_impl() {
                     lma_cli rekt-evidence stage --derived \
                         --source "$stub_cpy" --target "$stub_target" || true
                 fi
-            done < <(find "$preprocessed_dir" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" \) -type f 2>/dev/null)
+            done < <(find "$preprocessed_dir" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) -type f 2>/dev/null)
         fi
 
         # Collect the estate's COBOL programs while preserving their source-relative path.
@@ -3969,7 +3969,7 @@ run_rekt_parse_impl() {
 
     local staged_cbl staged_cpy
     staged_cbl=$(find "$staging_base" -type f \( -name "*.cbl" -o -name "*.CBL" -o -name "*.cob" -o -name "*.COB" \) | wc -l | tr -d ' ')
-    staged_cpy=$(find "$staging_base" -type f \( -name "*.cpy" -o -name "*.CPY" \) | wc -l | tr -d ' ')
+    staged_cpy=$(find "$staging_base" -type f \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) | wc -l | tr -d ' ')
     echo -e "  ${BLUE}Staged: ${staged_cbl} program(s), ${staged_cpy} copybook(s) → source/.rekt-staging/<estate>/${NC}"
 
     # Old evidence is preserved per source immediately before reparsing, never wiped

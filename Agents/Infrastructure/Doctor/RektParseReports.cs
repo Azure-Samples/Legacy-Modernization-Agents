@@ -107,9 +107,9 @@ public static class RektParseReports
             {
                 foreach (var name in files)
                 {
-                    if (Extension(name).Equals(".cpy", StringComparison.OrdinalIgnoreCase)) available.Add(Stem(name).ToUpperInvariant());
-                    if (name.ToLowerInvariant() is var lower && (lower.EndsWith(".cbl", StringComparison.Ordinal)
-                            || lower.EndsWith(".cob", StringComparison.Ordinal) || lower.EndsWith(".cpy", StringComparison.Ordinal)))
+                    var copybook = CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsCopybook(name);
+                    if (copybook) available.Add(Stem(name).ToUpperInvariant());
+                    if (copybook || CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsCobolProgram(name))
                     {
                         var path = Path.Join(root, name);
                         stagedSources.Add((Path.GetRelativePath(stagingDir, path).Replace(Path.DirectorySeparatorChar, '/'), path));

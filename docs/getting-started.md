@@ -149,7 +149,7 @@ Legacy-Modernization-Agents/
 ```
 
 **Workflow:**
-1. Drop COBOL files (`.cbl`, `.cpy`) and any JCL (`.jcl`, `.proc`, `.prc`, `.inc`) into `source/`
+1. Drop COBOL files (`.cbl`, `.cpy`, Db2 DCLGEN `.dcl`) and any JCL (`.jcl`, `.proc`, `.prc`, `.inc`) into `source/`
 2. Run `./doctor.sh rekt-full` to parse the COBOL and JCL before converting
 3. Run `./doctor.sh run`
 4. Choose target language (Java or C#)

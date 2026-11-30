@@ -92,6 +92,8 @@ source/*
 *.CBL
 *.cpy
 *.CPY
+*.dcl
+*.DCL
 *.cob
 *.COB
 *.cobol

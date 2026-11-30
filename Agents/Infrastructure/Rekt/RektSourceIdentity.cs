@@ -179,7 +179,7 @@ public static class RektSourceIdentity
                 var extension = Path.GetExtension(name).ToLowerInvariant();
                 if (ProgramExtensions.Contains(extension))
                     Add(programs, name.ToLowerInvariant(), relative);
-                else if (extension == ".cpy")
+                else if (extension is ".cpy" or ".dcl")
                 {
                     if (shadowed.Contains(path)) continue;
                     Add(copybooks, name.ToLowerInvariant(), relative);

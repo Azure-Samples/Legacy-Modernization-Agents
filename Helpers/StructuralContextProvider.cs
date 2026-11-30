@@ -46,7 +46,7 @@ public sealed class StructuralContextProvider
         // 1) Non-COBOL artefacts: dispatch to deterministic readers.
         var ext = Path.GetExtension(programFileName).ToLowerInvariant();
         var srcPath = Path.Combine(_repoRoot, _sourceFolder, programFileName);
-        if (ext == ".cpy" && File.Exists(srcPath))
+        if (SourceTypeRegistry.IsCopybook(programFileName) && File.Exists(srcPath))
         {
             var text = await File.ReadAllTextAsync(srcPath);
             var members = CopybookMemberContract.Parse(text, NamingHelper.DeriveClassNameFromCobolFile(programFileName));

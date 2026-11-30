@@ -32,7 +32,7 @@ esac
 
 # The shipped system copybooks are public by design; source/ ships empty.
 ALLOWED_SOURCE='^tools/system-copybooks/[^/]+\.cpy$'
-MAINFRAME_EXT='\.(cbl|cpy|cob|cobol|jcl|prc|bms|csd|ims|dbd|psb|mfs)$'
+MAINFRAME_EXT='\.(cbl|cpy|dcl|cob|cobol|jcl|prc|bms|csd|ims|dbd|psb|mfs)$'
 
 if [[ "$MODE" == "staged" ]]; then
     files="$(git diff --cached --name-only --diff-filter=ACMR)"

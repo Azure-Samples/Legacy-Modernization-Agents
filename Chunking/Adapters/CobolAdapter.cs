@@ -11,7 +11,7 @@ public class CobolAdapter : ILanguageAdapter
 {
     public string LanguageName => "COBOL";
 
-    public IReadOnlyList<string> SupportedExtensions { get; } = new[] { ".cbl", ".cob", ".cobol", ".cpy" };
+    public IReadOnlyList<string> SupportedExtensions { get; } = new[] { ".cbl", ".cob", ".cobol", ".cpy", ".dcl" };
 
     // Regex patterns for COBOL structure identification
     private static readonly Regex IdentificationDivisionRegex = new(

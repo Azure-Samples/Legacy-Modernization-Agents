@@ -1145,7 +1145,7 @@ SELECT last_insert_rowid();";
         {
             Id = n,
             Label = n,
-            IsCopybook = n.EndsWith(".cpy", StringComparison.OrdinalIgnoreCase)
+            IsCopybook = CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsCopybook(n)
         }).ToList();
 
         _logger.LogInformation("Built graph from SQLite for run {RunId}: {NodeCount} nodes, {EdgeCount} edges",
