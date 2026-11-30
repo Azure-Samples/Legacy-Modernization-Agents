@@ -347,3 +347,21 @@ test('run summary shows the recorded labels, top block reasons and the re-conver
   const verified = api.runSummary({ programs: [assistedReport().assisted.programs[0]] });
   assert.match(verified, /<strong>Verified: 1 verified/);
 });
+
+test('run summary says how many programs were unchanged and skipped', () => {
+  const { api } = fixture();
+  const plan = { ...assistedReport().assisted, carried: [{ program: 'app/LEAF.cbl', convertedIn: '20261130-120000' }] };
+  const html = api.runSummary(plan);
+  assert.match(html, /<strong>1 unchanged, skipped<\/strong>/);
+  assert.match(html, /earlier output was copied into this run/);
+  assert.match(html, /app\/LEAF\.cbl \(converted in 20261130-120000\)/);
+  const nothing = api.runSummary({ programs: [assistedReport().assisted.programs[0]], carried: [{ program: 'app/LEAF.cbl' }] });
+  assert.match(nothing, /nothing was sent to the AI/);
+  assert.match(api.runSummary({ ...assistedReport().assisted, reconvertAll: true }), /Every program was converted again/);
+  assert.doesNotMatch(api.runSummary(assistedReport().assisted), /unchanged, skipped/);
+  const changed = assistedReport().assisted;
+  changed.programs[0].reconversion = 'Source changed.';
+  changed.programs[1].reconversion = 'Not converted before.';
+  const listed = api.runSummary({ ...changed, needsReconversion: ['app/LEAF.cbl', 'app/CALLER.cbl'] });
+  assert.match(listed, /Needs re-conversion:<\/strong> app\/LEAF\.cbl — Source changed\.<\/p>/);
+});

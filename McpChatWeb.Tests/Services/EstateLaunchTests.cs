@@ -172,6 +172,27 @@ public sealed class EstateLaunchTests : IDisposable
         Assert.Equal(label, Assert.Single(manager.AssistedPlan(run)!.Programs).Label);
     }
 
+    [UnixFact]
+    public async Task AssistedRunDetailCarriesTheUnchangedProgramsForThePortal()
+    {
+        var script = Prepare();
+        var body = File.ReadAllText(script).Replace("exit 0", """
+            printf '{"programs":[{"program":"a.cbl","label":"verified"},{"program":"b.cbl","label":"verified"}],"thresholds":{"maxAssumptions":12,"maxShare":0.5},"carried":[{"program":"a.cbl","from":"/out/java/20261130-120000","convertedAt":"2026-11-30T12:00:00Z","convertedIn":"20261130-120000"}]}' > "$JAVA_OUTPUT_FOLDER/assisted-conversion-plan.json"
+            exit 0
+            """);
+        File.WriteAllText(script, body);
+        using var manager = new ProcessManager(_root, script);
+        var run = manager.StartRun("convert-only", "assisted run", extraEnv: new() { ["CONVERSION_DEPENDENCY_MODE"] = "assisted" });
+        await run.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("completed", run.Status);
+        var plan = manager.AssistedPlan(run)!;
+        Assert.Equal(["a.cbl"], plan.Unchanged);
+        Assert.False(plan.NothingToConvert);
+        var json = JsonSerializer.Serialize(plan, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Contains("\"unchanged\":[\"a.cbl\"]", json);
+        Assert.Contains("\"convertedIn\":\"20261130-120000\"", json);
+    }
+
     [Fact]
     public async Task SelectionPropagatesBlockedCalleeWithoutMislabelingIndependentCallerInventory()
     {

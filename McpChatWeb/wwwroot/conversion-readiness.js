@@ -180,6 +180,26 @@
     </section>`;
   }
   // Run detail: the labels the run's gate recorded in assisted-conversion-plan.json.
+  // Programs unchanged since their last conversion were not sent to the AI.
+  function unchangedLine(plan) {
+    const carried = plan.carried || [];
+    if (!carried.length) return plan.reconvertAll ? '<p>Every program was converted again (re-convert all).</p>' : '';
+    const converting = plan.programs.filter(p => p.label === 'verified' || p.label === 'assumptions').length;
+    const note = converting === carried.length
+      ? 'Nothing changed since their last conversion, so nothing was sent to the AI.'
+      : 'Same label, assumptions, source and evidence as their last conversion; their earlier output was copied into this run.';
+    return `<details class="dep-unchanged"><summary><strong>${carried.length} unchanged, skipped</strong></summary><p>${esc(note)}</p><ul>${carried.map(c =>
+      `<li>${esc(c.program)}${c.convertedIn ? ` (converted in ${esc(c.convertedIn)})` : ''}</li>`).join('')}</ul></details>`;
+  }
+  // Programs converted again because something changed; first conversions are not listed.
+  function reconversionLine(plan) {
+    const changed = (plan.needsReconversion || []).filter(name =>
+      plan.programs.find(p => p.program === name)?.reconversion !== 'Not converted before.');
+    return changed.length ? `<p><strong>Needs re-conversion:</strong> ${changed.map(name => {
+      const why = plan.programs.find(p => p.program === name)?.reconversion;
+      return esc(name) + (why ? ` — ${esc(why)}` : '');
+    }).join('; ')}</p>` : '';
+  }
   function runSummary(plan) {
     if (!plan?.programs?.length) return '';
     const counts = assistedCounts(plan.programs);
@@ -193,7 +213,8 @@
       <strong>${counts.verified === plan.programs.length ? 'Verified' : 'Converted with assumptions — not verified'}: ${countLine(counts)}</strong>
       ${reasons.length ? `<ul>${reasons.map(r => `<li><strong>${esc(r.title)}</strong> (${r.programs.size}): ${esc(r.example)}. ${esc(r.why)} <strong>Fix:</strong> ${esc(r.action)}</li>`).join('')}</ul>` : ''}
       ${group('verified', 'Verified')}${group('assumptions', 'Converted with assumptions')}${group('blocked', 'Blocked')}${group('skipped', 'Skipped: low confidence')}
-      ${plan.needsReconversion?.length ? `<p><strong>Needs re-conversion:</strong> ${plan.needsReconversion.map(esc).join(', ')}</p>` : ''}
+      ${unchangedLine(plan)}
+      ${reconversionLine(plan)}
     </section>`;
   }
   function details(report) {
@@ -292,5 +313,5 @@
       + `./doctor.sh convert-only --source ${quote(report.sourceFolder)} --language ${quote(language)} `
       + `--programs ${quote(programs.join(','))}`;
   }
-  window.ConversionReadiness = { states, legendKeys, state, badge, details, assistedProgram, runSummary, topReasons, attach, inputs, inputTotals, overview, diagnosticLabel, read, allows, reviewPrompts, graphColor, command };
+  window.ConversionReadiness = { states, legendKeys, state, badge, details, assistedProgram, runSummary, unchangedLine, topReasons, attach, inputs, inputTotals, overview, diagnosticLabel, read, allows, reviewPrompts, graphColor, command };
 })();
