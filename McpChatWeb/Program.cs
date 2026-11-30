@@ -112,7 +112,9 @@ var app = builder.Build();
 // Helper to resolve the migration database path consistently
 string GetMigrationDbPath()
 {
-	var envPath = Environment.GetEnvironmentVariable("MIGRATION_DB_PATH");
+	// Read through configuration so the MIGRATION_DB_PATH environment variable still wins, while
+	// test hosts can point the portal at their own database without changing process-wide state.
+	var envPath = app.Configuration["MIGRATION_DB_PATH"];
 	if (!string.IsNullOrEmpty(envPath) && File.Exists(envPath))
 	{
 		return Path.GetFullPath(envPath);
@@ -3397,9 +3399,7 @@ app.MapGet("/api/health/databases", async () =>
 	// Check SQLite connection
 	try
 	{
-		var config = app.Configuration;
-		var dbPath = config.GetValue<string>("ApplicationSettings:MigrationDatabasePath") ?? "../Data/migration.db";
-		var fullPath = Path.GetFullPath(dbPath, app.Environment.ContentRootPath);
+		var fullPath = GetMigrationDbPath();
 
 		if (File.Exists(fullPath))
 		{
