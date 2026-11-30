@@ -415,6 +415,37 @@ public sealed class TeachParserTests : IDisposable
     }
 
     [Fact]
+    public void AgreementForSourceItself_AlsoKeepsItsFileNames_SoAnotherEstateWithTheSameFoldersAsksAgain()
+    {
+        var ai = new TeachAiEndpoint("AzureOpenAI", "https://example.invalid", "model", () => null!);
+        var named = Path.Combine(_estate, "named");
+        void Write(string relative) { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(_estate, relative))!); File.WriteAllText(Path.Combine(_estate, relative), "changed contents do not matter"); }
+        Write("cbl/PROGA.cbl");
+        Write("cpy/RECA.cpy");
+        new TeachConsent(ConsentPath, _estate).Give([_estate], ai);
+        var consent = new TeachConsent(ConsentPath, _estate);
+
+        Write("cbl/PROGA.cbl");
+        Write("cbl/README.txt");
+        Write(".rekt-staging/cbl/PROGB.cbl");
+        consent.Covers([_estate], ai).Should().BeTrue("the same program and copybook names are the same estate");
+
+        Write("cpy/RECB.cpy");
+        consent.Covers([_estate], ai).Should().BeFalse("another copybook means another file list");
+        File.Delete(Path.Combine(_estate, "cpy/RECB.cpy"));
+        File.Move(Path.Combine(_estate, "cbl/PROGA.cbl"), Path.Combine(_estate, "cbl/PROGB.cbl"));
+        consent.Covers([_estate], ai).Should().BeFalse("another estate laid out as cbl/ and cpy/ has other file names");
+
+        Write("named/cbl/NAMED.cbl");
+        consent.Give([named], ai);
+        Write("named/cbl/MORE.cbl");
+        consent.Covers([named], ai).Should().BeTrue("a named estate is still kept by its folder");
+        consent.Give([named, _estate], ai);
+        Write("named/cbl/EVEN-MORE.cbl");
+        consent.Covers([named, _estate], ai).Should().BeTrue("source/ beside named estates keeps only its own files");
+    }
+
+    [Fact]
     public async Task WithoutAgreementAndWithoutATerminalNothingIsSent()
     {
         IncludeProgram();

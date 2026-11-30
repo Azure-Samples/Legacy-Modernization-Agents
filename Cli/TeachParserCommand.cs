@@ -49,7 +49,7 @@ public static class TeachParserCommand
 
             var options = new TeachRunOptions(
                 Automatic: !review,
-                Consent: new TeachConsent(TeachConsent.DefaultPath),
+                Consent: new TeachConsent(TeachConsent.DefaultPath, TeachConsent.DefaultSourceFolder),
                 Agree: agree,
                 CanAsk: !Console.IsInputRedirected,
                 JournalRoot: TeachJournal.Folder,

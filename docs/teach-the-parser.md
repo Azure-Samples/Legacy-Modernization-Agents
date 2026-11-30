@@ -42,9 +42,12 @@ The first automatic run for an estate shows one excerpt exactly as it would be s
 asks: `[y]es` sends now and in later runs, `[r]eview` switches to group-by-group for this
 run, `[n]o` sends nothing. Your answer is kept for those estate folders, what they hold
 (their top-level folders, and whether loose files sit beside them) and that endpoint in
-`Config/starforge-teach-consent.local.json`, which git ignores. A new estate folder, another
-estate copied into the same folder (for example a different single estate in `source/`) or a
-different endpoint asks again. `forget` deletes the file.
+`Config/starforge-teach-consent.local.json`, which git ignores. When `source/` itself is the
+estate, the answer also keeps a sha256 of its program and copybook file names (not their
+contents), because folders such as `cbl/` and `cpy/` look the same in every estate. A new
+estate folder, another estate copied into the same folder (for example a different single
+estate in `source/`), added or renamed files in `source/` itself, or a different endpoint asks
+again. `forget` deletes the file.
 
 ## What happens in `run`
 
