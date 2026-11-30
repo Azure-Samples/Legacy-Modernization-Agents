@@ -303,6 +303,29 @@ Rules:
   • Keep the SQL for inferred tables as written; do not add columns that the program does
     not use.
 
+## SECTION: CicsRuntimeServices
+
+
+---
+CICS RUNTIME SERVICES (generated — use these, do not write your own):
+
+This program uses the CICS commands below. Their service types are already generated in the
+shared namespace {{SharedNamespace}}; each comes with a thread-safe in-memory default.
+
+{{Services}}
+
+Rules:
+  • Inject the service interface ({{Inject}}) and call it at the point where the EXEC CICS
+    command appears. Do NOT declare, copy or change these types, or the default class.
+  • Do NOT use Redis, a message broker, a database or any other client library for these
+    commands, and do not write your own store. The project does not include them and the build fails.
+  • Pass the queue, counter and pool names as the program holds them (a literal or the field's
+    value). A record is the character image of the FROM area, cut to LENGTH when LENGTH is given.
+  • A CICS condition (QIDERR, ITEMERR, LENGERR, INVREQ, SUPPRESSED) is thrown as {{Condition}}.
+    With RESP: catch it and store its {{Resp}} in the RESP field, and store 0 (NORMAL) on
+    success. With NOHANDLE: catch it and continue. Otherwise let it propagate.
+  • MAIN, AUXILIARY and NOSUSPEND do not change the call.
+
 ## SECTION: ConversionRefusalRetry
 
 

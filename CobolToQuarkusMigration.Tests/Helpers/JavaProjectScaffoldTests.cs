@@ -228,4 +228,31 @@ public sealed class JavaProjectScaffoldTests : IDisposable
 
         File.Exists(Path.Join(_run, "com/m/app/Inqcust.java")).Should().BeTrue();
     }
+
+    // A real Java run wrote its own TS-queue store on a Redis client the project did not include, and
+    // the build failed. The CICS runtime types are now generated, but only for code that uses them.
+    [Fact]
+    public void CicsRuntimeTypesAreWrittenOnlyWhenTheCodeUsesThem()
+    {
+        var source = Path.Join(_run, "cobol");
+        Directory.CreateDirectory(source);
+        var registry = CallTargetRegistry.Build(source);
+        Write("com/m/app/Plain.java", "package com.m.app;\n\npublic class Plain {\n}\n");
+        JavaProjectScaffold.WriteCallTargetContracts(_run, registry, "com.m.shared").Should().BeEmpty();
+
+        Write("com/m/app/Lgstsq.java",
+            "package com.m.app;\n\npublic class Lgstsq {\n    @Inject ICicsTsQueueService queues;\n}\n");
+        Write("com/m/app/InMemoryCicsTsQueueService.java",
+            "package com.m.app;\n\npublic class InMemoryCicsTsQueueService implements ICicsTsQueueService {\n    int n;\n}\n");
+
+        var written = JavaProjectScaffold.WriteCallTargetContracts(_run, registry, "com.m.shared");
+
+        written.Select(Path.GetFileName).Should().BeEquivalentTo("CicsConditionException.java",
+            "ICicsTsQueueService.java", "CicsTsItem.java", "InMemoryCicsTsQueueService.java");
+        File.ReadAllText(Path.Join(_run, "com/m/app/Lgstsq.java"))
+            .Should().Contain("import com.m.shared.ICicsTsQueueService;");
+        File.Exists(Path.Join(_run, "com/m/app/InMemoryCicsTsQueueService.java")).Should().BeFalse();
+        File.ReadAllText(written.Single(f => f.EndsWith("InMemoryCicsTsQueueService.java", StringComparison.Ordinal)))
+            .Should().Contain("package com.m.shared;").And.Contain("@Singleton");
+    }
 }

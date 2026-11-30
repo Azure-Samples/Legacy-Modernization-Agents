@@ -106,10 +106,18 @@ public static class JavaProjectScaffold
     public static IReadOnlyList<string> WriteCallTargetContracts(string runFolder, CallTargetRegistry callTargets,
         string sharedPackage)
     {
-        var interfaces = callTargets.RenderJavaInterfaces(sharedPackage);
-        if (interfaces.Count == 0 || !Directory.Exists(runFolder)) return [];
-        var names = interfaces.Keys.Select(Path.GetFileNameWithoutExtension).ToList();
+        if (!Directory.Exists(runFolder)) return [];
         var sharedFolder = Path.Join(runFolder, sharedPackage.Replace('.', Path.DirectorySeparatorChar));
+        // The CICS runtime types are written only when the converted code uses them.
+        var cicsRuntime = CicsRuntimeServices.Detect(Directory
+            .EnumerateFiles(runFolder, "*.java", SearchOption.AllDirectories)
+            .Where(f => Path.GetRelativePath(runFolder, f).Split(Path.DirectorySeparatorChar)[0] != "target"
+                        && !(Path.GetDirectoryName(Path.GetFullPath(f)) == Path.GetFullPath(sharedFolder)
+                             && CicsRuntimeServices.AllTypeNames.Contains(Path.GetFileNameWithoutExtension(f))))
+            .Select(File.ReadAllText));
+        var interfaces = callTargets.RenderJavaInterfaces(sharedPackage, cicsRuntime);
+        if (interfaces.Count == 0) return [];
+        var names = interfaces.Keys.Select(Path.GetFileNameWithoutExtension).ToList();
         var generated = interfaces.Keys.Select(file => Path.GetFullPath(Path.Join(sharedFolder, file)))
             .ToHashSet(StringComparer.Ordinal);
 

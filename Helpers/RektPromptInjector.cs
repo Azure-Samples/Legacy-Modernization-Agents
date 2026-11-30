@@ -56,7 +56,7 @@ public static class RektPromptInjector
         if (runtimeProgram is not null && SourceTypeRegistry.IsCobolProgram(Path.GetFileName(runtimeProgram)))
         {
             var sourceRoot = Path.IsPathRooted(srcFolder) ? srcFolder : Path.Combine(d.FullName, srcFolder);
-            sb.Append(VerifiedRuntimeContext.Build(ConversionEligibility.FactsDirectory(d.FullName), sourceRoot, runtimeProgram));
+            sb.Append(VerifiedRuntimeContext.Build(ConversionEligibility.FactsDirectory(d.FullName), sourceRoot, runtimeProgram, targetLanguage));
             if (!verifiedDraftContext)
                 sb.Append(VerifiedCopybookContext.BuildUnconverted(ConversionEligibility.FactsDirectory(d.FullName), sourceRoot, runtimeProgram));
         }

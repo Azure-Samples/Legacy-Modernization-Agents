@@ -314,7 +314,8 @@ public sealed class CallTargetRegistry
         .ToList();
 
     /// <summary>One Java source per generated interface, keyed by file name (Java allows one public type per file).</summary>
-    public IReadOnlyDictionary<string, string> RenderJavaInterfaces(string sharedPackage)
+    public IReadOnlyDictionary<string, string> RenderJavaInterfaces(string sharedPackage,
+        IReadOnlyCollection<CicsRuntimeService>? cicsRuntime = null)
     {
         var files = GeneratedInterfaces("Java").ToDictionary(
             contract => contract.InterfaceName + ".java",
@@ -329,13 +330,17 @@ public sealed class CallTargetRegistry
         // Assisted runs add one boundary interface per program with platform operations of unknown behaviour.
         foreach (var boundary in AssistedConversionScope.Boundaries())
             files[boundary.InterfaceName + ".java"] = boundary.RenderJava(sharedPackage);
+        foreach (var (file, content) in CicsRuntimeServices.RenderJava(sharedPackage, cicsRuntime))
+            files[file] = content;
         return files;
     }
 
-    public IReadOnlyList<string> GeneratedInterfaceNames(string targetLanguage) => GeneratedInterfaces(targetLanguage)
-        .Select(c => c.InterfaceName).Concat(AssistedConversionScope.Boundaries().Select(b => b.InterfaceName)).ToList();
+    public IReadOnlyList<string> GeneratedInterfaceNames(string targetLanguage,
+        IReadOnlyCollection<CicsRuntimeService>? cicsRuntime = null) => GeneratedInterfaces(targetLanguage)
+        .Select(c => c.InterfaceName).Concat(AssistedConversionScope.Boundaries().Select(b => b.InterfaceName))
+        .Concat(CicsRuntimeServices.TypeNames(cicsRuntime)).ToList();
 
-    public string RenderCSharpInterfaces(string sharedNamespace)
+    public string RenderCSharpInterfaces(string sharedNamespace, IReadOnlyCollection<CicsRuntimeService>? cicsRuntime = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine("// Generated from the COBOL: one interface per called program whose parameters the source states.");
@@ -354,6 +359,7 @@ public sealed class CallTargetRegistry
         }
         foreach (var boundary in AssistedConversionScope.Boundaries())
             boundary.RenderCSharp(sb);
+        CicsRuntimeServices.RenderCSharp(sb, cicsRuntime);
         sb.AppendLine("}");
         return sb.ToString();
     }

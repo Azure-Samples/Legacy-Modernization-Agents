@@ -1,6 +1,6 @@
 # Explicit platform replacement contracts
 
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-01
 
 An application can replace a platform service without redistributing its SDK
 copybooks. That choice must be explicit, preserve the application's uses, and
@@ -86,9 +86,10 @@ definition of the same name still wins. The estate profiles in
 `contracts/estates/` carry the same entries because they replace the built-in
 profile.
 
-The target writes each record to its own log or destination. The site chooses
-the queue type, so no record length or data set is implied. CSSN is not listed
-because IBM does not document it in DFHDCTG.
+The target writes each record to its own log or destination through the
+generated `ICicsTdQueueService` (see [Generated CICS runtime](#generated-cics-runtime)).
+The site chooses the queue type, so no record length or data set is implied.
+CSSN is not listed because IBM does not document it in DFHDCTG.
 
 ## CICS temporary storage queues
 
@@ -101,8 +102,8 @@ program fills at run time; the latter is recorded as
 `targetResolution: {kind: runtime-data-item, operand}` and the data item is
 bound like any other CICS data operand.
 
-The converted code must use a target scratch-queue service with this
-interface:
+The converted code must use the generated `ICicsTsQueueService` (see
+[Generated CICS runtime](#generated-cics-runtime)), which has this interface:
 
 - `write(queue, record)` appends a record and returns its item number;
   `rewrite(queue, item, record)` replaces one (WRITEQ with ITEM and REWRITE).
@@ -110,7 +111,8 @@ interface:
   (NUMITEMS); the read-next position belongs to the queue, not to the task.
 - `delete(queue)` removes the whole queue.
 - A missing queue raises QIDERR and a missing item ITEMERR, which the program
-  can test with `DFHRESP(QIDERR)` or `DFHRESP(ITEMERR)`.
+  can test with `DFHRESP(QIDERR)` or `DFHRESP(ITEMERR)`. An empty record or one
+  longer than 32763 raises LENGERR, and a 32768th item ITEMERR.
 - MAIN, AUXILIARY and NOSUSPEND are storage hints and do not change results.
 
 SYSID, POOL and other options, and `READQ TD`/`DELETEQ TD`, are still refused.
@@ -132,7 +134,8 @@ Only the options IBM documents for each verb are accepted (`VALUE`,
 `COMPAREMAX`, `NOSUSPEND`, `RESP`, `RESP2`, `NOHANDLE`). `GET` and `UPDATE`
 need `VALUE`, and `DEFINE` with `MINIMUM` needs `VALUE`.
 
-The converted code must use a target counter service with this interface:
+The converted code must use the generated `ICicsCounterService` (see
+[Generated CICS runtime](#generated-cics-runtime)), which has this interface:
 
 - `define(pool, counter, value, minimum, maximum)` creates a counter;
   `delete(pool, counter)` removes it.
@@ -141,8 +144,37 @@ The converted code must use a target counter service with this interface:
   changing them.
 - `update(pool, counter, value)` and `rewind(pool, counter)` set the value.
 - Values are 4 bytes for `COUNTER` and 8 bytes for `DCOUNTER`. A counter at
-  its limit raises SUPPCOND unless `WRAP` is given, and a missing counter
-  NOTFND.
+  its limit raises SUPPRESSED (RESP2 101) unless `WRAP` or `REDUCE` is given,
+  a value outside `COMPAREMIN`/`COMPAREMAX` SUPPRESSED (RESP2 103), and a
+  missing counter INVREQ (RESP2 201), as in IBM's
+  [GET COUNTER](https://www.ibm.com/docs/en/cics-ts/6.x?topic=summary-get-counter-dcounter)
+  reference.
+
+## Generated CICS runtime
+
+When converted code refers to one of the services above, the build
+scaffolding writes it into the shared namespace, next to the call-target
+interfaces, in Java and C#:
+
+| Commands | Interface | Default |
+|----------|-----------|---------|
+| `WRITEQ`/`READQ`/`DELETEQ TS` | `ICicsTsQueueService` (`CicsTsItem`) | `InMemoryCicsTsQueueService` |
+| `WRITEQ TD` | `ICicsTdQueueService` | `InMemoryCicsTdQueueService` |
+| `DEFINE`/`GET`/`QUERY`/`UPDATE`/`REWIND`/`DELETE COUNTER` | `ICicsCounterService` (`CicsCounterValue`) | `InMemoryCicsCounterService` |
+
+Conditions are thrown as `CicsConditionException` with the CICS `RESP` and
+`RESP2` values, so a `RESP` option stores the code and its absence lets the
+condition propagate. The converter prompt names these types for each program
+whose evidence binds a TS queue, TD queue or counter, and tells the model not
+to declare its own or to use Redis, a broker or another client library. A copy
+the model declares anyway is removed before the build.
+
+The defaults are thread-safe and keep data in memory, so they are correct for
+one running instance only. The Java ones are `@Singleton` CDI beans. Running
+more than one instance, or keeping data across a restart, needs a shared store
+(a database table, Redis or similar) behind the same interface: register it as
+the preferred bean (`@Alternative @Priority` in Quarkus, `@Primary` in Spring,
+or the DI registration in .NET). The converted programs do not change.
 
 ## Terminal RECEIVE without a map and HANDLE AID
 

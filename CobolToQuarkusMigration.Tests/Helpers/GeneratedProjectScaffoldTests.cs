@@ -167,4 +167,22 @@ public sealed class GeneratedProjectScaffoldTests : IDisposable
 
         ProjectText().Should().Contain("<TargetFramework>net8.0</TargetFramework>");
     }
+
+    [Fact]
+    public void CicsRuntimeTypesJoinTheContractsFileWhenTheCodeUsesThem()
+    {
+        var cobol = Path.Join(_run, "cobol");
+        Directory.CreateDirectory(cobol);
+        Source("Lgacnum.cs", "namespace X;\npublic class Lgacnum { public Lgacnum(ICicsCounterService counters) { } }");
+        Source("Mine.cs", "namespace X;\npublic sealed class InMemoryCicsCounterService\n{\n    int n;\n}\npublic class Keep { }\n");
+
+        GeneratedProjectScaffold.Write(_run, "Estate", callTargets: CallTargetRegistry.Build(cobol), sharedNamespace: "X.Shared");
+
+        var contracts = File.ReadAllText(Path.Join(_run, GeneratedProjectScaffold.CallTargetContractsFile));
+        contracts.Should().Contain("public interface ICicsCounterService")
+            .And.Contain("public class InMemoryCicsCounterService").And.Contain("class CicsConditionException")
+            .And.NotContain("ICicsTsQueueService");
+        File.ReadAllText(Path.Join(_run, "Mine.cs")).Should().NotContain("InMemoryCicsCounterService")
+            .And.Contain("public class Keep");
+    }
 }
