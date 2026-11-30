@@ -283,6 +283,33 @@ public abstract class AgentBase
     }
 
     /// <summary>
+    /// Asks once more when the model declined to convert, quoting its reply back with the platform
+    /// semantics it treated as missing. Returns the retry only when it is a conversion; otherwise the
+    /// original reply, which then becomes the visible diagnostic stub.
+    /// </summary>
+    protected async Task<string> RetryIfModelDeclinedAsync(
+        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier)
+    {
+        // A reply cut off before its type declaration is truncated, not declined; continuation handles it.
+        if (!ConversionOutputGuard.StatesRefusal(reply)
+            && !(ConversionOutputGuard.LooksLikeRefusal(reply) && ProviderReportedNormalEnd(contextIdentifier)))
+            return reply;
+
+        Logger.LogWarning("[{Agent}] {File}: the model declined to convert; asking once more", AgentName, contextIdentifier);
+        var (retry, usedFallback, _) = await ExecuteWithFallbackAsync(
+            systemPrompt, userPrompt + ConversionOutputGuard.RefusalRetryPrompt(language, reply), contextIdentifier);
+        if (!usedFallback && ConversionOutputGuard.DeclaresType(retry) && !ConversionOutputGuard.StatesRefusal(retry))
+        {
+            Logger.LogInformation("[{Agent}] {File}: converted on the second request", AgentName, contextIdentifier);
+            return retry;
+        }
+
+        Logger.LogWarning("[{Agent}] {File}: the model declined again; keeping its reasons as a diagnostic stub",
+            AgentName, contextIdentifier);
+        return reply;
+    }
+
+    /// <summary>
     /// Executes a chat completion with fallback handling for common errors.
     /// Returns a tuple of (response, usedFallback, fallbackReason).
     /// </summary>

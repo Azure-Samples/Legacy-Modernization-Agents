@@ -111,9 +111,10 @@ public static class JavaProjectScaffold
         {
             var text = File.ReadAllText(file);
             var updated = GeneratedInterfaceDeclarations.RemoveFrom(text, names);
-            if (!TypeDeclaration.IsMatch(updated))
+            if (updated != text && !TypeDeclaration.IsMatch(updated))
             {
-                // The file held nothing but a model's copy of a generated interface.
+                // The file held nothing but a model's copy of a generated interface. A file that never
+                // declared a type, such as a diagnostic stub, is the visible record of a failed conversion.
                 File.Delete(file);
                 continue;
             }

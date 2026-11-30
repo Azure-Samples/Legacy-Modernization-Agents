@@ -1,5 +1,6 @@
 namespace CobolToQuarkusMigration.Agents;
 
+using CobolToQuarkusMigration.Helpers;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -14,6 +15,34 @@ internal static class ConversionOutputGuard
 
     internal static bool DeclaresType(string? code) =>
         !string.IsNullOrEmpty(code) && TypeDeclaration.IsMatch(code);
+
+    // How a strict model words a refusal: "conversion is blocked by missing runtime contracts",
+    // "ORDVALID conversion is blocked by two dependencies".
+    private static readonly Regex RefusalStatement = new(
+        @"\bconversion\s+(?:is\s+|was\s+|remains\s+)?blocked\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>The reply says, in so many words, that the model declined to convert.</summary>
+    internal static bool StatesRefusal(string? reply) =>
+        !string.IsNullOrWhiteSpace(reply) && RefusalStatement.IsMatch(reply);
+
+    /// <summary>
+    /// A reply worth one more attempt: text that declares no type at all, or one that states a refusal.
+    /// An empty reply is a budget or provider failure, which the fallback path handles.
+    /// </summary>
+    internal static bool LooksLikeRefusal(string? reply) =>
+        !string.IsNullOrWhiteSpace(reply) && (!DeclaresType(reply) || StatesRefusal(reply));
+
+    private const int QuotedRefusalLimit = 4000;
+
+    /// <summary>The follow-up appended to the original request when the model declined to convert.</summary>
+    internal static string RefusalRetryPrompt(string language, string reply) =>
+        Environment.NewLine + PromptLoader.LoadSectionValidated("RektContext", "ConversionRefusalRetry",
+            new Dictionary<string, string>
+            {
+                ["Language"] = language,
+                ["Reply"] = reply.Length <= QuotedRefusalLimit ? reply.Trim() : reply[..QuotedRefusalLimit].TrimEnd() + " …",
+            });
 
     internal static string ExtractFencedCode(string input, params string[] languageMarkers)
     {

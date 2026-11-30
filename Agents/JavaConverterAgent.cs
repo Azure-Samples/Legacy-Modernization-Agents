@@ -159,6 +159,8 @@ public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverter
                 return CreateFallbackJavaFile(cobolFile, cobolAnalysis, fallbackReason ?? "Unknown error");
             }
 
+            javaCode = await RetryIfModelDeclinedAsync(systemPrompt, userPrompt, javaCode, "Java", cobolFile.FileName);
+
             stopwatch.Stop();
             EnhancedLogger?.LogBehindTheScenes("AI_PROCESSING", "JAVA_CONVERSION_COMPLETE",
                 $"Completed Java conversion of {cobolFile.FileName} in {stopwatch.ElapsedMilliseconds}ms");
@@ -452,6 +454,8 @@ public class {{className}} {
                 var trimmedReason =
                     !hasClassFinal && !hasPkgFinal && opensFinal == 0
                         ? "EMPTY_LLM_RESPONSE — model returned no usable output (often: hit output-token budget, REKT context missing for deps-only programs, or provider rate-limit)."
+                    : !hasClassFinal && ConversionOutputGuard.StatesRefusal(input)
+                        ? "MODEL_DECLINED — the model refused to convert, also when asked a second time; its reasons are preserved below."
                     : !hasClassFinal
                         ? "NO_CLASS_KEYWORD — model emitted prose or a non-Java code block."
                     : "BRACE_IMBALANCE — opens=" + opensFinal + " closes=" + closesFinal + ".";

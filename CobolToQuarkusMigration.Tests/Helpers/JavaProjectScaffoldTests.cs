@@ -173,4 +173,20 @@ public sealed class JavaProjectScaffoldTests : IDisposable
             .And.Contain("private final IInqcustService inqcust");
         File.Exists(Path.Join(_run, "com/m/app/IInqcustService.java")).Should().BeFalse();
     }
+
+    [Fact]
+    public void ADiagnosticStubWithoutATypeSurvivesTheInterfaceCleanup()
+    {
+        var source = Path.Join(_run, "cobol");
+        Directory.CreateDirectory(source);
+        File.WriteAllText(Path.Join(source, "CALLER.cbl"),
+            "       PROCEDURE DIVISION.\n           EXEC CICS LINK PROGRAM('INQCUST') END-EXEC\n");
+        File.WriteAllText(Path.Join(source, "INQCUST.cbl"),
+            "       LINKAGE SECTION.\n       01 DFHCOMMAREA.\n          COPY INQCUSTZ.\n       PROCEDURE DIVISION USING DFHCOMMAREA.\n");
+        Write("com/m/app/Inqcust.java", "// CONVERSION DID NOT PRODUCE USABLE JAVA\n/*\npackage com.m.app;\n*/\n");
+
+        JavaProjectScaffold.WriteCallTargetContracts(_run, CallTargetRegistry.Build(source), "com.m.shared");
+
+        File.Exists(Path.Join(_run, "com/m/app/Inqcust.java")).Should().BeTrue();
+    }
 }

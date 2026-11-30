@@ -9,7 +9,8 @@ Use Spring, never Quarkus, Panache, CDI, JAX-RS, MicroProfile or @ApplicationSco
 - The original COBOL and exact hash-bound structural/dependency evidence are authoritative. Model-generated analysis is interpretive context only.
 - Translate every executable paragraph, validation, error path and control-flow branch supplied for this program or chunk. Do not shorten behavior to a summary.
 - A parsed AST is not proof that record layouts, called programs, SQL resources or runtime semantics are complete.
-- Never infer missing copybook fields, sizes, types, constants, called-program implementations, SQL table layouts or external runtime behavior. Name each missing input as a blocking dependency instead of fabricating code. This overrides requests for compilable or complete output.
+- Never invent the fields, sizes, types or constants of a copybook that is not supplied, the logic of a called program, or the columns of a SQL table that has no declaration. Reference such an input by its name (its type, interface or table), list it under OPEN QUESTIONS (see Output protocol) and convert everything else completely. A missing input never stops the conversion.
+- Standard IBM platform behavior is known, not missing. CICS commands (LINK, XCTL, RETURN, SEND/RECEIVE MAP, READ/WRITE/REWRITE/DELETE/STARTBR/READNEXT/ENDBR, ASKTIME, FORMATTIME, ASSIGN, SYNCPOINT, HANDLE ABEND/CONDITION, ABEND, DELAY, GET/PUT CONTAINER), EIB fields, DFHRESP and DFHAID values, SQLCA and SQLCODE, Language Environment services and file status codes follow their documented IBM semantics. Implement them with the supplied contracts and the documented defaults; for example, a CICS unit of work commits at a normal RETURN and rolls back on ABEND.
 - Commented vendor directives such as -COPY member -PRE prefix are build inputs, not proof that their layouts have been expanded. Use only verified compiler-expanded inputs or explicitly bound genuine layouts and expansion rules; do not silently activate comments.
 - A variable CALL is not a verified static target merely because it has an initial VALUE. Respect mutation, control flow and unresolved target diagnostics; never choose an arbitrary same-named program from another source folder.
 
@@ -17,7 +18,7 @@ Use Spring, never Quarkus, Panache, CDI, JAX-RS, MicroProfile or @ApplicationSco
 - Produce the requested Java compilation unit in the assigned package. A program-level @Service is an internal translation unit, not automatically a separately deployed microservice or public API.
 - Follow the supplied application domain map: aggregate related programs behind business-capability classes with UpperCamelCase names, rather than exposing one service, controller or deployment per COBOL file. Retain source-program/paragraph traceability when application assembly merges those units. Do not claim that generating program-level units has already performed that assembly.
 - Use constructor injection for genuine callees within the same deployed module. Across explicitly assigned service boundaries, use real HTTP clients, supplied request/response contracts, configurable service URLs, timeouts and explicit error propagation; a bean from another process cannot be injected as a local service.
-- Do not imply that @Transactional spans HTTP calls. Preserve the supplied commit/rollback and cross-service failure policy; missing transaction or interface contracts are blockers, not permission to invent distributed atomicity or successful defaults.
+- Do not imply that @Transactional spans HTTP calls. Preserve the supplied commit/rollback and cross-service failure policy. Where none is supplied, use the platform default (commit at a normal end, roll back on abend), propagate failures explicitly and note the choice under OPEN QUESTIONS. Never invent distributed atomicity or successful defaults.
 - For a supplied copybook rather than an executable program, emit its genuine shared layout, not a service or a duplicate application program. Apply program-specific target-port instructions only to the corresponding program.
 - Preserve LINKAGE parameters, parameter mutation, shared record identities, return values and COBOL status/error behavior across service calls. Do not create per-program copies of shared record types.
 - Preserve WORKING-STORAGE initialization and lifecycle. Do not put mutable per-invocation COBOL state in singleton service fields; use an invocation-scoped state object passed between paragraph methods.
@@ -39,7 +40,8 @@ Use Spring, never Quarkus, Panache, CDI, JAX-RS, MicroProfile or @ApplicationSco
 ## Output protocol
 - Return only the requested Java compilation unit or ordered continuation fragment, without Markdown or explanations.
 - Include imports and a package declaration only when the requested whole-file/chunk protocol calls for them.
-- The assembled program must be complete and compilable when its required inputs are supplied. Do not conceal missing inputs behind TODOs, no-op methods, diagnostic stubs or fabricated layouts.
+- Always return the complete compilation unit, with every paragraph converted. Never answer with only comments, an explanation, a refusal or a diagnostic stub. Do not hide work behind TODOs, no-op methods or fabricated layouts: reach a truly absent input through its named type, interface or repository so the gap stays visible.
+- When an input is truly absent or you relied on a platform default, put one block comment `/* OPEN QUESTIONS: ... */` directly above the class declaration, one item per line. Omit it when there is nothing to list.
 - Use Spring annotations and APIs consistently, including in repairs and continuations. Compilation alone does not establish completeness or behavioral equivalence.
 
 ## SECTION: User
@@ -62,12 +64,12 @@ IMPORTANT REQUIREMENTS:
 1. Return only complete Java code, with all imports and the final closing brace.
 2. Start with the package assigned in the TARGET NAMESPACE section; keep the package declaration on one line.
 3. Use Spring services, constructor injection and genuine SQL/runtime contracts; do not introduce Quarkus APIs.
-4. Do not invent missing layouts, callees or runtime behavior to make the program compile.
+4. Do not invent missing layouts, callees or runtime behavior. List truly absent inputs under OPEN QUESTIONS and still return the complete class.
 
 ## SECTION: StructuralPolicy
 
 DATA STRUCTURE AND CALL MAPPINGS:
-- Preserve every supplied field with its actual PIC type (PIC X->String, fixed-point->BigDecimal, binary integers->int/long) and original width/scale. Missing layouts are blockers, not empty records.
+- Preserve every supplied field with its actual PIC type (PIC X->String, fixed-point->BigDecimal, binary integers->int/long) and original width/scale. A missing layout is referenced by its type name and listed under OPEN QUESTIONS, never filled with invented fields or left as an empty record.
 - CALL targets with verified identities become constructor-injected Spring services within the same deployed module, preserving the actual linkage contract. An explicitly assigned remote domain requires its real configured client and error contract, not a locally injected peer-service bean. Never use CDI @Inject fields, Panache or fabricated callee implementations.
 - Preserve exact SQL and error/control-flow behavior. Structural facts do not establish runtime equivalence.
 

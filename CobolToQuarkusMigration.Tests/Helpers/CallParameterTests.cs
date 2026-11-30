@@ -43,6 +43,19 @@ public class CallParameterTests
             .Should().Equal(new CallParameter("DFHCOMMAREA", "dfhcommarea", "Updacc"));
 
     [Fact]
+    public void ABareCopyOfARecordCopybookTypesTheParameter() =>
+        CallTargetRegistry.UsingParameters(
+                "       LINKAGE SECTION.\n           COPY ORDREC.\n           COPY VALRES.\n" +
+                "       PROCEDURE DIVISION USING ORDER-RECORD VALIDATION-RESULT.\n",
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["ORDER-RECORD"] = "Ordrec", ["VALIDATION-RESULT"] = "Valres", ["OTHER-RECORD"] = "Other",
+                })
+            .Should().Equal(
+                new CallParameter("ORDER-RECORD", "orderRecord", "Ordrec"),
+                new CallParameter("VALIDATION-RESULT", "validationResult", "Valres"));
+
+    [Fact]
     public void AProgramWithoutUsingHasNoParameters() =>
         CallTargetRegistry.UsingParameters("       PROCEDURE DIVISION.\n       MAIN.\n").Should().BeEmpty();
 
@@ -108,6 +121,22 @@ public class CallParameterTests
         {
             CallTargetRegistry.Build(dir).Contracts.Should().ContainSingle(c => c.Target == "EXT")
                 .Which.Parameters.Should().BeEmpty();
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void TheGeneratedInterfaceTypesCopiedRecordsAndPassesWrittenOutRecordsMutably()
+    {
+        var dir = Folder(
+            ("ORDREC.cpy", "       01  ORDER-RECORD.\n           05 ORD-ID PIC 9(6).\n"),
+            ("ORDVALID.cbl", "       LINKAGE SECTION.\n           COPY ORDREC.\n       01  RESULT-AREA.\n           05 R PIC X.\n" +
+                "       PROCEDURE DIVISION USING ORDER-RECORD RESULT-AREA.\n           GOBACK.\n"),
+            ("ORDBATCH.cbl", "       PROCEDURE DIVISION.\n           CALL 'ORDVALID' USING ORDER-RECORD RESULT-AREA.\n"));
+        try
+        {
+            CallTargetRegistry.Build(dir).RenderJavaInterfaces("com.modernized.shared")["IOrdvalidService.java"]
+                .Should().Contain("void ExecuteAsync(Ordrec orderRecord, StringBuilder resultArea);");
         }
         finally { Directory.Delete(dir, true); }
     }

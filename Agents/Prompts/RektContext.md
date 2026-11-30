@@ -264,9 +264,33 @@ REFERENCE these and do NOT declare them (another program declares them):
     it is given and the caller reads them afterwards. When the caller holds an area as a
     string image, convert around the call:
       var area = T.FromImage(image); await x.ExecuteAsync(area, …); image = area.ToImage();
-  • Inject the interface (Java: @Inject; C#: constructor injection) and call its method at
+  • A StringBuilder parameter is a LINKAGE record written out in the called program itself
+    (no copybook type). It carries the record's character image: the caller fills it, the
+    called program reads and updates it in place, and the caller reads it back after the call.
+  • Inject the interface by constructor injection and call its method at
     the point where the COBOL CALL or EXEC CICS LINK appears.
   • Do NOT inline the called program's logic.
+
+## SECTION: ConversionRefusalRetry
+
+
+---
+YOUR PREVIOUS REPLY DECLINED TO CONVERT THIS PROGRAM:
+
+{{Reply}}
+
+That is not an accepted answer. Return the complete {{Language}} compilation unit now, with every
+paragraph converted.
+  • Standard IBM platform behavior is known, not missing: CICS commands, EIB fields, DFHRESP and
+    DFHAID values, SQLCA and SQLCODE, Language Environment services and file status codes follow
+    their documented semantics. Implement them with those semantics and the documented defaults.
+  • A program listed under CALL TARGET CONTRACTS is reached through its interface; its
+    implementation is not needed to convert this program.
+  • A copybook listed with its members is supplied: use the members, conditions and accessors as
+    listed.
+  • Anything still truly absent: reference it by name, never invent its fields, and list it with
+    your assumptions in one /* OPEN QUESTIONS: ... */ comment directly above the class declaration.
+  • Do not answer with comments, an explanation or a refusal.
 
 ## SECTION: NamespacePolicy
 

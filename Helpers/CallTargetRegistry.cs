@@ -131,7 +131,7 @@ public sealed class CallTargetRegistry
                     CallerPrograms = byPrograms,
                     CallerCopybooks = byCopybooks,
                     Parameters = programs.TryGetValue(target, out var source)
-                        ? TypedByCallers(UsingParameters(source), target,
+                        ? TypedByCallers(UsingParameters(source, recordTypes), target,
                             orderedPrograms.Select(c => programs[c]), recordTypes)
                         : AgreedCallSiteParameters(
                             target,
@@ -174,6 +174,10 @@ public sealed class CallTargetRegistry
         @"^\s*COPY\s+[""']?(?<copybook>[A-Za-z0-9][A-Za-z0-9_-]*)[""']?[^.]*\.\s*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex LinkageCopy = new(
+        @"\bCOPY\s+[""']?(?<copybook>[A-Za-z0-9][A-Za-z0-9_-]*)[""']?\s*\.",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex CopyRenamingRecord = new(
         @"\bCOPY\s+[""']?(?<copybook>[A-Za-z0-9][A-Za-z0-9_-]*)[""']?\s+REPLACING\s+[A-Za-z0-9][A-Za-z0-9-]*\s+BY\s+(?<name>[A-Za-z0-9][A-Za-z0-9-]*)\s*\.",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -182,7 +186,8 @@ public sealed class CallTargetRegistry
     /// The entry point's parameters: the USING list, each typed by the copybook its LINKAGE record
     /// consists of. Callers and callee both read them from here, so neither invents a signature.
     /// </summary>
-    public static IReadOnlyList<CallParameter> UsingParameters(string programText)
+    public static IReadOnlyList<CallParameter> UsingParameters(
+        string programText, IReadOnlyDictionary<string, string>? recordTypes = null)
     {
         var code = CodeArea(programText);
         var procedure = ProcedureUsing.Match(code);
@@ -198,6 +203,15 @@ public sealed class CallTargetRegistry
         // COPY X REPLACING <record> BY <parameter> makes the copybook's record the parameter.
         foreach (Match renamed in CopyRenamingRecord.Matches(linkage))
             records.TryAdd(renamed.Groups["name"].Value, ToPascalCase(renamed.Groups["copybook"].Value));
+
+        // A bare COPY X in LINKAGE whose copybook starts with 01 <record> makes that record the parameter.
+        if (recordTypes is not null)
+        {
+            var copied = LinkageCopy.Matches(linkage).Select(m => ToPascalCase(m.Groups["copybook"].Value))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var (record, type) in recordTypes)
+                if (copied.Contains(type)) records.TryAdd(record, type);
+        }
 
         var arguments = procedure.Success ? Arguments(procedure.Groups["args"].Value) : ["DFHCOMMAREA"];
         return arguments
@@ -339,7 +353,10 @@ public sealed class CallTargetRegistry
     {
         var cs = ConversionNamespacePolicy.IsCSharp(targetLanguage);
         var parameters = contract.Parameters
-            .Select(p => (p.TypeName ?? (cs ? "string" : "String")) + " " + p.Name)
+            // COBOL passes USING areas by reference: the callee changes the caller's storage. A record
+            // with no copybook type travels as its character image in a mutable StringBuilder, since an
+            // immutable string parameter would silently drop every change the callee makes.
+            .Select(p => (p.TypeName ?? (cs ? "System.Text.StringBuilder" : "StringBuilder")) + " " + p.Name)
             .ToList();
         if (cs) parameters.Add("CancellationToken cancellationToken = default");
         return (cs ? "Task " : "void ") + contract.MethodName + "(" + string.Join(", ", parameters) + ")";
