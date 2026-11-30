@@ -210,6 +210,17 @@ Keep the `## SECTION:` headings and placeholders such as `{{CodebaseProfile}}`; 
 
 Copybooks are always carried in by the programs that COPY them. Output goes to `output/<language>/<run>/` with `compile-status.json`, `conversion-parity.json` and a migration report; the **🔁 AI Loop** tab shows each model call, retry and quality gate. See [Working with generated output](docs/using-generated-output.md) and the [doctor.sh command reference](docs/doctor-commands.md).
 
+**Which programs are sent to the AI.** Before any model call, the conversion gate reads the parser evidence and gives each selected program one label. This default mode is called `assisted`:
+
+| Label | Meaning | What happens |
+|---|---|---|
+| **Verified** | The parser proved every dependency: copybooks, callees, files, Db2 tables, CICS and MQ. | Converts as usual. |
+| **Converted with assumptions** | Everything can be read, but some behaviour is not known. Examples: a valid CICS command without a contract yet, a file or transaction missing from the CSD, a dynamic CALL, a Db2 table with no DDL, or a callee that is not converted. | Converts. Each unknown operation becomes a call to a generated boundary interface, and the code marks it with `// ASSUMPTION:`. The AI must not invent that behaviour. The run is never reported as Verified. |
+| **Blocked** | The program cannot be converted safely: unreadable code, a missing copybook, an EXEC CICS command IBM does not define, or evidence that does not match the source. | Not sent to the AI. The plan says what is wrong, where, why, and how to fix it. A blocked callee does not block its callers. |
+| **Skipped: low confidence** | More than 12 assumptions, or more than half of its procedure lines touch unknown behaviour. | Not sent. Listed for a person to check. |
+
+`./doctor.sh` and the CLI print the counts and the top block reasons; `assisted-conversion-plan.md` and the migration report list every assumption and block. `--dependency-mode strict` (refuse the run if any program is not Verified), `draft` and `partial` remain available. See [Dependency eligibility](docs/dependency-health-and-flow-explorer.md#dependency-eligibility-assisted-strict-and-draft).
+
 [Getting started](docs/getting-started.md) covers Windows, Copilot sign-in details, manual setup without the wizard, the folder layout and what a run generates.
 
 ---
@@ -532,7 +543,7 @@ Values load in the order `appsettings.json` → `ai-config.local.env` → enviro
 | [Customizing agent behavior](docs/customizing-agent-prompts.md) | Prompt templates per agent, DDD example, service-oriented Spring output |
 | [File splitting and naming](docs/file-splitting-and-naming.md) | Split strategies, naming conversion, Spring and source-isolated partial conversion |
 | [Estate Mission Control and the AI Loop](docs/estate-mission-control.md) | Deterministic clusters, carve scores and waves for converting the estate slice by slice, and a per-run view of model calls, retries, fallbacks and quality gates |
-| [Dependency Health & Semantic Flow Explorer](docs/dependency-health-and-flow-explorer.md) | Deterministic parse-fidelity, topology and JCL chain surfaces for deciding conversion order; strict versus draft dependency eligibility |
+| [Dependency Health & Semantic Flow Explorer](docs/dependency-health-and-flow-explorer.md) | Deterministic parse-fidelity, topology and JCL chain surfaces for deciding conversion order; assisted (default), strict and draft dependency eligibility |
 | [Ask the Report](docs/ask-the-report.md) | Portal chat answering from a reverse-engineering report, and saved chats |
 | [Reverse Engineering Process Architecture](docs/REVERSE_ENGINEERING_ARCHITECTURE.md) | Reverse engineering reports, sample output, glossary, process flow and database schema |
 | [Legacy Modernization Flow](docs/legacy-modernization-flow.md) | How a run moves from COBOL through reverse engineering to generated code |

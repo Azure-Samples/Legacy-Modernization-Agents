@@ -130,7 +130,7 @@ cat output/rekt/missing-copybooks.txt # add these to source/ and run rekt-full a
 
 `rekt-parse` and `rekt-full` parse with Starforge, the .NET parser in `Parser/`. It runs on the host: no Docker and no Java for the parse; `rekt-full` still needs Docker for the Neo4j load. Output goes to `output/rekt/` with the same layout and file names as before, so later stages run unchanged. The Java REKT parser and its `cobol-rekt` container were removed; `PARSER_ENGINE=rekt` or `both` from an older configuration prints a notice and parses with Starforge, and any other value except `starforge` stops the command with exit code 1. Evidence an older REKT parse wrote is still read.
 
-Each `*-deps.json` names `"dependencyProducer": "starforge"` and holds Starforge's own syntax nodes. Each node gives the file, line and column range it was parsed from and the SHA-256 of that text. The dependency evidence gate checks these against the source: source hashes, COPY and CALL resolution, presence and absence evidence, file bindings and runtime contracts. Strict and `draft` conversion work for every program whose dependencies Starforge can prove:
+Each `*-deps.json` names `"dependencyProducer": "starforge"` and holds Starforge's own syntax nodes. Each node gives the file, line and column range it was parsed from and the SHA-256 of that text. The dependency evidence gate checks these against the source: source hashes, COPY and CALL resolution, presence and absence evidence, file bindings and runtime contracts. A program whose dependencies Starforge can prove is **Verified** (strict and `draft` accept it too); valid commands it cannot prove yet become assumptions in the default assisted mode:
 
 - COPY (including `COPY ... REPLACING`), static CALL and CALL targets documented in the target-port profile, also when the CALL names a data item that holds a single unchanged literal
 - batch file I/O (OPEN, READ, WRITE, REWRITE, DELETE, START, CLOSE) bound to its SELECT and FD
@@ -266,15 +266,38 @@ See [Speed Profiles](speed-profiles.md) for the environment variables each profi
 ./doctor.sh chunking-health  # Check smart chunking configuration
 ```
 
-## Explicit partial draft conversion
+## Which programs convert: assisted (default), strict and draft
 
-Strict dependency verification remains the default. To convert only independently justified
-whole programs while retaining explicit blocked plans, use `--dependency-mode draft` on the
-.NET migration CLI, or `CONVERSION_DEPENDENCY_MODE=draft` with existing launch commands.
-Mission Control and estate slice launches expose the same explicit policy. Draft requires a
-fresh output directory and is always **partial / not verified**; missing COPY and unsupported
-dependency domains are not waived. See [dependency eligibility](dependency-health-and-flow-explorer.md#dependency-eligibility-strict-versus-explicit-draft)
-for the plan artifact, corrective-action contract, read-only planning API and current routine-isolation limits.
+Before any model call the gate labels each selected program **Verified**, **Converted with
+assumptions**, **Blocked** or **Skipped: low confidence**. This `assisted` mode is the default.
+Verified and Converted-with-assumptions programs convert, callees first. Blocked and skipped
+programs are not sent; a blocked callee does not block its callers. The run prints the counts
+and the top block reasons, each with an example and the fix:
+
+```text
+Assisted conversion: 30 verified, 1 converted with assumptions, 0 blocked, 0 skipped (low confidence).
+  Details: assisted-conversion-plan.md. Generated code marks assumptions with // ASSUMPTION:.
+```
+
+Plan without a model, and see whether strict mode would pass:
+
+```bash
+dotnet run -- dependency-plan --source source --facts output/rekt --output output/plan
+dotnet run -- dependency-plan --source source --facts output/rekt --output output/plan --record output/java/<run>
+```
+
+`--record` compares with an earlier run's `assisted-conversion-record.json` and lists the
+programs that need re-conversion. A block for stale evidence says to run `./doctor.sh rekt-parse`.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `CONVERSION_DEPENDENCY_MODE` / `--dependency-mode` | `assisted` | `strict` refuses the run if any program is not Verified; `draft` converts only Verified programs and blocks callers of blocked callees; `partial` keeps its source-isolated meaning. |
+| `CONVERSION_ASSUMPTION_LIMIT` | `12` | Skip a program with more assumptions than this. |
+| `CONVERSION_ASSUMPTION_SHARE` | `0.5` | Skip a program when a larger share of its procedure lines are operations with unknown behaviour. |
+
+Draft requires a fresh output directory and is always **partial / not verified**; missing COPY
+and unsupported dependency domains are not waived. See [dependency eligibility](dependency-health-and-flow-explorer.md#dependency-eligibility-assisted-strict-and-draft)
+for every block and assumption kind, the plan files, the read-only planning API and the limits.
 
 ## Reverse engineering only
 

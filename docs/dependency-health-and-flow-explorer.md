@@ -10,10 +10,82 @@ It is a **preview feature**, like the REKT scan it reads from. Five subviews are
 
 ---
 
-## Dependency eligibility: strict versus explicit draft
+## Dependency eligibility: assisted, strict and draft
 
-Fidelity and AST presence are inspection signals, **not conversion authorization**.
-The default strict local gate still rejects any incomplete dependency domain, diagnostic,
+Fidelity and AST presence are inspection signals, **not conversion authorization**. The gate
+reads each selected program's parser evidence before any model call. Choose the mode with
+`--dependency-mode`, `CONVERSION_DEPENDENCY_MODE` or `ConversionSettings.DependencyMode`.
+
+### Assisted (default)
+
+Assisted converts what can be converted safely, says what it assumed, and blocks only what
+cannot be converted. Each program gets exactly one label:
+
+| Label | Sent to the AI | Meaning |
+|---|---|---|
+| **Verified** | yes | Complete evidence; the same programs strict mode would pass. |
+| **Converted with assumptions** | yes | Only assumable gaps (below). Every assumption is listed in the plan, the prompt, the code and the report. |
+| **Blocked** | no | At least one hard block, shown with what, where, why and the fix. |
+| **Skipped: low confidence** | no | Only assumable gaps, but too many of them. Listed with the reasons for a person to check. |
+
+**Hard blocks** (the program is not sent):
+
+| Category | Examples | Fix |
+|---|---|---|
+| Code the parser could not read | syntax errors, a `PROGRAM-ID` with no closing period the parser did not repair | Fix the source at the line given, or teach Starforge the construct (`./doctor.sh teach-parser`), then `./doctor.sh rekt-parse`. |
+| Missing copybook | any `COPY` that was not found, read or verified; a BMS map not found | Add the copybook to the source folder or an include path, then re-parse. |
+| Invalid CICS | an `EXEC CICS` verb or option IBM does not define, unbalanced options | Correct the command, then re-parse. A valid IBM command that is only not mapped yet is **not** a block. |
+| Stale evidence | no evidence, or the source changed after it was parsed | Run `./doctor.sh rekt-parse`, then plan again. |
+| Inconsistent evidence | identity, schema or hash mismatch that a re-parse does not explain, placeholders, ambiguous targets, a file that is not a program | Check the file and the evidence named in the block. |
+
+**Assumable gaps** (the program converts):
+
+| Kind | Examples | How it converts |
+|---|---|---|
+| Platform operation with unknown behaviour | a valid CICS command without a contract yet (`START`, `GETMAIN`, `SYNCPOINT ROLLBACK`, …), a file, queue or transaction missing from the CSD, MQ calls | A call to the generated `I<Program>PlatformBoundary` method. The method's comment says "behaviour unknown" with the operation and operands. |
+| Dynamic CALL | `CALL WS-PGM` whose target the parser cannot resolve | A boundary method for the call. |
+| Inferred Db2 table | a table with no DDL and no DCLGEN | Columns are inferred from the program's SQL and host variables and marked "inferred". |
+| Callee not converted | a callee that is blocked, skipped, not selected or has no source | The caller converts and calls it through its call-target interface (`I<Callee>Service`). A blocked callee never blocks its caller. |
+| Parser repair | the parser repaired the source (for example it assumed a missing period after `PROGRAM-ID`, listed in `<program>.report/parse-warnings.json`) | Converts from the repaired reading; fix the source to remove the assumption. |
+
+A caller of a program converted with assumptions gets a note ("converts in this run with its own
+assumptions"). Gaps that the evidence lists for indirect callees are judged on the direct callee.
+
+The converter prompt lists each assumption and the boundary interface. The AI must call the
+boundary method and must not invent the behaviour. Generated Java and C# mark every such call
+with `// ASSUMPTION:` so you can find them with `grep -rn "// ASSUMPTION:"`. Runs with
+assumptions are reported as **Converted with assumptions**, never Verified. Parity does not count
+behaviour that is an explicit assumption as missing; everything else is measured as before.
+
+**Low confidence.** A program is skipped when it has more than `CONVERSION_ASSUMPTION_LIMIT`
+assumptions (default **12**), or when more than `CONVERSION_ASSUMPTION_SHARE` of its procedure
+lines are operations with unknown behaviour (default **0.5**). Settings: `ConversionSettings.AssumptionLimit`
+and `AssumptionShare`. A dozen boundary methods is about what a reviewer can check in one sitting;
+above half the logic, the AI would mostly be writing glue around unknowns. Notes about converted
+callees do not count. Parser repairs count toward the limit, not the share.
+
+**Order.** Programs convert leaves first (callees before callers; cycles are broken by name), so
+call-target interfaces come from converted code where possible.
+
+**Files.** The run writes `assisted-conversion-plan.json` and `assisted-conversion-plan.md` to the
+output folder before any model call. The plan and the migration report's **Assisted conversion**
+section have the sections **Verified**, **Converted with assumptions** (each assumption),
+**Blocked** (what, where, why, fix), **Skipped: low confidence** and **Needs re-conversion**. The terminal summary shows counts per label
+and the top block reasons with an example and the fix.
+
+**Re-conversion.** `assisted-conversion-record.json` records, per converted program, its label,
+assumptions and the source, export and definition hashes it was converted with. When the evidence
+improves (a taught rule, a new copybook, DDL or contract), the next plan lists the programs whose
+label, assumptions or hashes changed under **Needs re-conversion**. Pass that list to `--program`;
+the run does not yet pick it automatically.
+
+`dotnet run -- dependency-plan --source source --facts output/rekt --output <dir>` plans without
+a model (`--mode draft` for the draft plan, `--record <dir>` to compare with an earlier run) and
+says whether strict mode would pass.
+
+### Strict and draft (opt-in)
+
+`strict` rejects any incomplete dependency domain, diagnostic,
 missing/stale hash, invalid artifact or placeholder contamination for the selected batch.
 
 Explicit `--dependency-mode draft` (or `CONVERSION_DEPENDENCY_MODE=draft`, or
@@ -40,7 +112,7 @@ No eligible programs means a persisted blocked plan and zero model conversion ca
 Unsupported SQL/CICS/file-I/O coverage never becomes ready merely by choosing draft.
 
 Portal launch requests (`/api/runs/start`, `/api/estate/slice/convert`) accept
-`dependencyMode: "strict" | "draft"`; Mission Control's policy selector supplies explicit opt-in.
+`dependencyMode: "assisted" | "strict" | "draft"` (default `assisted`); Mission Control's policy selector chooses it.
 `GET /api/estate/draft-plan` without a scan ID remains a read-only assessment of the **configured local source and
 `output/rekt` evidence**, explicitly not a historical graph snapshot. It makes no model calls,
 parser executions or graph mutations. Graph diagnostics alone cannot establish either strict

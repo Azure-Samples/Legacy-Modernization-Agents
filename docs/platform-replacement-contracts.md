@@ -181,6 +181,28 @@ transaction after the interval (now when none is given), with no data passed.
 `FROM`, `LENGTH`, `TERMID`, `USERID`, `SYSID`, `REQID`, `QUEUE`, `CHANNEL`
 and the other options are refused.
 
+## Platform operations without a contract (assisted mode)
+
+A valid IBM CICS command or option that no contract covers yet, an MQ call, a file, queue or
+transaction missing from the CSD, and a dynamic CALL whose target is unknown do not block a
+program in the default assisted mode. They are assumptions, and they go through the same
+scaffold as call-target interfaces (`I<Callee>Service`): one generated interface per program,
+`I<Program>PlatformBoundary`, with one method per distinct operation.
+
+```java
+public interface ILgwebst5PlatformBoundary {
+    // ASSUMPTION: behaviour unknown: Exec Cics Start Transid('SSST') After Minutes(1) Resp(WS-RESP) . (genapp/cbl/lgwebst5.cbl:761)
+    int cicsStartSsst(Object... operands);
+}
+```
+
+C# uses `int CicsStartSsst(params object[] operands)`. The return value is a CICS-style response
+code (0 = NORMAL). The prompt tells the AI to call the method with the operation's operands, to
+mark the call with `// ASSUMPTION:` and not to invent what it does. Implement the interface when
+the behaviour is known, or add a contract or CSD definition and re-parse; the program then plans as
+Verified and is listed under **Needs re-conversion**. An EXEC CICS command or option IBM does not
+define is still a hard block. See [dependency eligibility](dependency-health-and-flow-explorer.md#dependency-eligibility-assisted-strict-and-draft).
+
 ## Unresolved application AID semantics
 
 `UNRESOLVED_CICS_AID_SEMANTIC` identifies a condition involving standalone
