@@ -21,6 +21,19 @@ public class LlmErrorClassifierTests
     }
 
     [Theory]
+    [InlineData("This model's maximum context length is 128000 tokens. However, you requested 142900 tokens.")]
+    [InlineData("Request exceeds the model's prompt budget after reserving output (504290 tokens; limit 272000).")]
+    public void PromptTooLarge_IsNotMistakenForARateLimitOrOutageByDigitsInsideATokenCount(string message)
+    {
+        var ex = new InvalidOperationException(message);
+
+        LlmErrorClassifier.IsRateLimit(ex).Should().BeFalse();
+        LlmErrorClassifier.IsTransient(ex).Should().BeFalse();
+        LlmErrorClassifier.IsPromptTooLarge(ex).Should().BeTrue();
+        LlmErrorClassifier.IsRateLimit(new InvalidOperationException("HTTP 429: slow down")).Should().BeTrue();
+    }
+
+    [Theory]
     [InlineData("Request too large for gpt-4o on tokens per min (TPM): Limit 30000, Requested 45000.")]
     [InlineData("The operation timed out.")]
     public void PromptTooLarge_IsNotARateLimitOrAnOrdinaryFailure(string message)

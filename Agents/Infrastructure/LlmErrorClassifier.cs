@@ -28,12 +28,16 @@ public static class LlmErrorClassifier
 
             var message = e.Message.ToLowerInvariant();
             if (message.Contains("rate limit") || message.Contains("ratelimit") ||
-                message.Contains("429") || message.Contains("too many requests") ||
+                StatusCodeInMessage(message, "429") || message.Contains("too many requests") ||
                 message.Contains("toomanyrequests") || message.Contains("quota exceeded"))
                 return true;
         }
         return false;
     }
+
+    // A status code only as a number of its own: "you requested 142900 tokens" is not a 429.
+    private static bool StatusCodeInMessage(string message, string code) =>
+        Regex.IsMatch(message, $@"(?<![\d.,]){code}(?![\d.,]\d|\d)");
 
     /// <summary>True for failures worth retrying soon: timeouts, dropped connections, 5xx.</summary>
     public static bool IsTransient(Exception ex)
@@ -51,9 +55,9 @@ public static class LlmErrorClassifier
         return message.Contains("timeout") ||
                message.Contains("temporarily unavailable") ||
                message.Contains("service unavailable") ||
-               message.Contains("502") ||
-               message.Contains("503") ||
-               message.Contains("504") ||
+               StatusCodeInMessage(message, "502") ||
+               StatusCodeInMessage(message, "503") ||
+               StatusCodeInMessage(message, "504") ||
                message.Contains("connection") ||
                // The Copilot CLI reports a network that is missing or not yet back as a failure
                // to reach the model catalogue. A laptop waking from sleep produces exactly this,
