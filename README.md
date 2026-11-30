@@ -131,7 +131,7 @@ No settings are needed to understand an estate. Each estate's CICS definitions (
 |---|---|
 | `--parallel N` (or `REKT_PARSE_JOBS=N`) | Parse 1–16 programs at once. 2–4 is a good choice. Results are identical to a sequential scan |
 | `./doctor.sh rekt-parse` / `rekt-ingest` | Run only the parse half or only the Neo4j load |
-| `./doctor.sh rekt-status` | Container, graph and export status |
+| `./doctor.sh rekt-status` | Neo4j, graph and parse output status |
 | `REKT_VERBOSE=true` | Also stream the parser's own output (normally kept in `output/rekt/**/*.parse.log`) |
 | `./doctor.sh teach-parser` | Teach Starforge your site's own COBOL words with your own AI endpoint; asks once per estate before sending, then saves only rules that pass their check (`--review` to decide each step). See [Teach the parser](docs/teach-the-parser.md) |
 | `REKT_NO_BMS_MAPS=true` | Do not generate symbolic map copybooks from BMS mapsets |

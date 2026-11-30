@@ -201,7 +201,7 @@ assembly and matching `wwwroot/ai-loop.js`. Building in an isolated artifacts di
 not update an already-running process. Do not overwrite its runtime directory. At an approved
 maintenance point, deploy the validated build/static assets together, preserve the repository
 root/configuration, and start the replacement using the normal operator service procedure.
-No scan, JVM, graph mutation or model call is needed to activate or inspect existing history.
+No scan, graph mutation or model call is needed to activate or inspect existing history.
 To validate a build without touching the running service, publish it to a separate
 directory first. From the repository root, with the existing service's environment
 preserved and **only after the operator releases the existing listener**:
