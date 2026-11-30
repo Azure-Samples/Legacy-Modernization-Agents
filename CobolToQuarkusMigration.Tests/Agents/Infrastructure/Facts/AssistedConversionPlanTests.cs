@@ -225,6 +225,25 @@ public sealed class AssistedConversionPlanTests : IDisposable
     }
 
     [Fact]
+    public void SourceTheParserRepairedIsAnAssumptionNotVerified()
+    {
+        var file = Source("MAIN.cbl");
+        DependencyEvidenceFixture.Write(_root, SourceRoot, "MAIN.cbl");
+        var warnings = Path.Combine(Path.GetDirectoryName(DependencyEvidenceGate.GetEvidencePath(FactsRoot, "MAIN.cbl"))!, "parse-warnings.json");
+        File.WriteAllText(warnings, """[{"code":"program-id-period-assumed","severity":"WARNING","message":"Period assumed after PROGRAM-ID MAIN at MAIN.cbl line 2"}]""");
+        var program = AssistedConversionPlanner.Assess(new(FactsRoot), FactsRoot, [file], SourceRoot).Programs.Single();
+        program.Label.Should().Be(AssistedLabels.Assumptions);
+        var repair = program.Assumptions.Should().ContainSingle().Subject;
+        repair.Kind.Should().Be(AssumptionKinds.ParserRepair);
+        repair.What.Should().Be("Period assumed after PROGRAM-ID MAIN at MAIN.cbl line 2.");
+        repair.Where.Should().Be("MAIN.cbl:2");
+
+        File.WriteAllText(warnings, "{");
+        AssistedConversionPlanner.Assess(new(FactsRoot), FactsRoot, [file], SourceRoot).Programs.Single()
+            .Blocks.Should().ContainSingle().Which.Category.Should().Be(BlockCategories.InconsistentEvidence);
+    }
+
+    [Fact]
     public void CalleesConvertBeforeCallersAndCyclesBreakAlphabetically()
     {
         var plans = new List<AssistedProgramPlan>

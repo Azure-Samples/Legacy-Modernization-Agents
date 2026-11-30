@@ -98,6 +98,8 @@ public static class AssistedConversionPlanner
             assumptions.Remove(general.Key);
             assumptions[specific.Key] = Merge(specific, general);
         }
+        foreach (var repair in ParserRepairs(factsDirectory, identity, blocks))
+            assumptions[repair.Key] = repair;
         if (blocks.Count == 0 && assumptions.Count == 0 && consequences > 0)
             blocks.Add(new(BlockCategories.InconsistentEvidence, "Incomplete coverage with no recorded cause", identity,
                 "The evidence says coverage is incomplete but names nothing that is missing, so there is nothing to assume.",
@@ -115,6 +117,37 @@ public static class AssistedConversionPlanner
             AcceptedIssues = blocks.Count > 0 ? [] : accepted,
         };
         return Judge(plan, thresholds);
+    }
+
+    // Repairs the parser made to read broken source (e.g. an assumed period). The code converts as
+    // the parser read it, so each repair is an explicit assumption until the source is fixed.
+    internal static IEnumerable<ConversionAssumption> ParserRepairs(string factsDirectory, string identity, List<HardBlock> blocks)
+    {
+        var path = Path.Combine(Path.GetDirectoryName(DependencyEvidenceGate.GetEvidencePath(factsDirectory, identity))!, "parse-warnings.json");
+        if (!File.Exists(path)) return [];
+        IReadOnlyList<string> warnings;
+        try { warnings = RektParseDiagnostics.ParserWarnings(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            blocks.Add(new(BlockCategories.InconsistentEvidence, "Unreadable parser warnings", path,
+                "The parser's warning file cannot be read, so it is unknown what the parser repaired.",
+                "Run ./doctor.sh rekt-parse again; if it stays, report it as a parser bug.", ex.Message));
+            return [];
+        }
+        return warnings.Select(warning =>
+        {
+            var at = System.Text.RegularExpressions.Regex.Match(warning, @" at \S+ line (\d+)");
+            var line = at.Success ? int.Parse(at.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+            var key = "parser-repair:" + System.Text.RegularExpressions.Regex.Replace(
+                (at.Success ? warning[..at.Index] : warning).ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
+            return new ConversionAssumption(AssumptionKinds.ParserRepair, key, warning.TrimEnd('.') + ".",
+                line > 0 ? $"{identity}:{line.ToString(CultureInfo.InvariantCulture)}" : identity,
+                "Converted as the parser read it. Fix the source so the next parse needs no repair.")
+            {
+                Operation = warning,
+                Raw = [warning],
+            };
+        });
     }
 
     internal static ConversionAssumption Merge(ConversionAssumption known, ConversionAssumption more)

@@ -85,6 +85,13 @@ public static class AssistedConversionScope
             foreach (var other in others)
                 otherText.AppendLine(CultureInfo.InvariantCulture, $"  • {other.What}{(other.Where is null ? "" : $" ({other.Where})")}");
         }
+        var repairs = plan.Assumptions.Where(a => a.Kind == AssumptionKinds.ParserRepair).ToList();
+        if (repairs.Count > 0)
+        {
+            otherText.AppendLine("Source the parser repaired (convert it as repaired; no code change needed):");
+            foreach (var repair in repairs)
+                otherText.AppendLine(CultureInfo.InvariantCulture, $"  • {repair.What}{(repair.Where is null ? "" : $" ({repair.Where})")}");
+        }
         return Environment.NewLine + Helpers.PromptLoader.LoadSectionValidated("RektContext", "AssistedAssumptions",
             new Dictionary<string, string>
             {

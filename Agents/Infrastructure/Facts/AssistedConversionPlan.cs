@@ -30,6 +30,7 @@ public static class AssumptionKinds
     public const string DynamicCall = "dynamic-call";
     public const string InferredDb2 = "inferred-db2";
     public const string UncheckedSql = "unchecked-sql";
+    public const string ParserRepair = "parser-repair";
     public const string CalleeNotConverted = "callee-not-converted";
     public const string CalleeWithAssumptions = "callee-with-assumptions";
 
@@ -39,6 +40,7 @@ public static class AssumptionKinds
         DynamicCall => "Called program not known until run time",
         InferredDb2 => "Db2 table without DDL (columns inferred)",
         UncheckedSql => "SQL the parser does not check yet (converted as written)",
+        ParserRepair => "Source the parser repaired (fix the source)",
         CalleeNotConverted => "Called program not converted yet",
         CalleeWithAssumptions => "Called program converts with its own assumptions",
         _ => kind,
