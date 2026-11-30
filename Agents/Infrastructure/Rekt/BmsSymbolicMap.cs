@@ -474,7 +474,7 @@ public static class BmsSymbolicMap
                       "DSATTS", "MAPATTS", "COLOR", "HILIGHT", "OUTLINE", "PS", "SOSI", "TRANSP", "VALIDN"],
         ["DFHMDI"] = ["SIZE", "COLUMN", "LINE", "CTRL", "TIOAPFX", "EXTATT", "DSATTS", "MAPATTS",
                       "COLOR", "HILIGHT", "OUTLINE", "PS", "SOSI", "TRANSP", "VALIDN"],
-        ["DFHMDF"] = ["POS", "LENGTH", "OCCURS", "PICIN", "PICOUT", "INITIAL", "ATTRB",
+        ["DFHMDF"] = ["POS", "LENGTH", "OCCURS", "PICIN", "PICOUT", "INITIAL", "XINIT", "ATTRB",
                       "JUSTIFY", "COLOR", "HILIGHT", "OUTLINE", "PS", "SOSI", "TRANSP", "VALIDN"],
         ["END"] = [],
     };

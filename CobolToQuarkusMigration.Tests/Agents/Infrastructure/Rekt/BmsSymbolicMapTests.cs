@@ -214,16 +214,18 @@ public sealed class BmsSymbolicMapTests : IDisposable
         result.StdErr.Should().Contain("remains partial");
     }
 
-    [Fact]
-    public void QuoteInTheRemarkAfterAClosedOperand_KeepsTheLayoutComplete()
+    [Theory]
+    [InlineData("INITIAL='ORDMAP '", "INITIAL='ORDMAP '    '")]
+    [InlineData("ATTRB=(NORM,NUM)", "ATTRB=(NORM,NUM),XINIT='F0F0'")]
+    public void CardTextThatDoesNotChangeStorage_KeepsTheLayoutComplete(string from, string to)
     {
-        File.WriteAllText(Path.Join(_source, "bms", "ordset.bms"),
-            Mapset.Replace(Card("         DFHMDF POS=(1,1),LENGTH=7,INITIAL='ORDMAP '"),
-                Card("         DFHMDF POS=(1,1),LENGTH=7,INITIAL='ORDMAP '    '")));
+        File.WriteAllText(Path.Join(_source, "bms", "ordset.bms"), Mapset.Replace(from, to));
 
         var result = RunCli();
 
-        PyJson.Str(Json(Path.Join(_out, "ORDSET.cpy.bms-layout.json"))["status"]).Should().Be("complete");
+        var proof = Json(Path.Join(_out, "ORDSET.cpy.bms-layout.json"));
+        PyJson.Str(proof["status"]).Should().Be("complete");
+        proof["maps"]![0]!["byteLength"]!.GetValue<int>().Should().Be(207);
         result.StdErr.Should().NotContain("remains partial");
     }
 
