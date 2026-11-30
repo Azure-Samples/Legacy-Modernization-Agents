@@ -233,7 +233,8 @@ public sealed class RektEstateReader
         else if (scanEntries.Count == 0 && !File.Exists(ScanCacheDbPath))
             note = $"Scan cache not found: {ScanCacheDbPath}. Parse fidelity falls back to artifacts on disk.";
 
-        return new RektEstate(RepoRoot, sourceRoot, rektDir, programs, ReadMissingCopybooks(), note);
+        return new RektEstate(RepoRoot, sourceRoot, rektDir, programs, ReadMissingCopybooks(), note,
+            EnumerateBmsMapsetStems(sourceRoot));
     }
 
     private async Task<Dictionary<string, RektScanEntry>> LoadScanEntriesAsync(
@@ -495,6 +496,13 @@ public sealed class RektEstateReader
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return new List<string>(); }
     }
+
+    private static HashSet<string> EnumerateBmsMapsetStems(string root) =>
+        Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Where(path => Path.GetExtension(path).Equals(".bms", StringComparison.OrdinalIgnoreCase)
+                && !SourceTypeRegistry.IsScratchPath(Path.GetRelativePath(root, path)))
+            .Select(path => Path.GetFileNameWithoutExtension(path))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     private static IEnumerable<string> EnumerateCopybookRelativePaths(string root) =>
         SourceTypeRegistry.EnumerateCopybookFiles(root)

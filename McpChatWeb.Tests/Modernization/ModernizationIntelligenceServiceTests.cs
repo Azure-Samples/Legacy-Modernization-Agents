@@ -53,6 +53,38 @@ public class ModernizationIntelligenceServiceTests
         Assert.Equal(0, health.Programs.Single(p => p.Basename == "ACCOUNT.cbl").MissingCopybookCount);
     }
 
+    // Preprocessing generates a symbolic map copybook from each *.bms mapset, so the parse
+    // reports such programs as Full; counting the map as absent showed them as partial.
+    [Fact]
+    public async Task DependencyHealth_CopyOfABmsMapsetIsNotAMissingCopybook()
+    {
+        using var fixture = new EstateFixture();
+        fixture.AddProgram("cobol/MENU.cbl", CopyingProgram("MENU", "MENUMAP"))
+               .AddProgram("cobol/ORDER.cbl", CopyingProgram("ORDER", "ORDERREC"))
+               .AddJcl("bms/MENUMAP.bms", "MENUMAP  DFHMSD TYPE=MAP,LANG=COBOL\n");
+        await fixture.AddScanEntryAsync("MENU.cbl", RektParseOutcome.Full, RektScanConfidence.High);
+        await fixture.AddScanEntryAsync("ORDER.cbl", RektParseOutcome.Full, RektScanConfidence.High);
+
+        var health = await ServiceFor(fixture).GetDependencyHealthAsync();
+
+        var menu = health.Programs.Single(p => p.Basename == "MENU.cbl");
+        Assert.Equal(0, menu.MissingCopybookCount);
+        Assert.Equal("full", menu.ParseFidelity);
+        var order = health.Programs.Single(p => p.Basename == "ORDER.cbl");
+        Assert.Equal("partial", order.ParseFidelity);
+        Assert.Equal("ORDERREC", Assert.Single(health.MissingCopybooks).Copybook);
+    }
+
+    private static string CopyingProgram(string programId, string copybook) => $"""
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. {programId}.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               COPY {copybook}.
+               PROCEDURE DIVISION.
+                   STOP RUN.
+        """;
+
     [Fact]
     public async Task Topology_ResolvesCallAndCopyEdges()
     {
