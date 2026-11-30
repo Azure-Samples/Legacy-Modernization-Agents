@@ -152,6 +152,22 @@ public sealed class ParityRepairAgentTests : IDisposable
     }
 
     [Fact]
+    public void Focus_MergeAddsAnOverloadWithOtherParameterTypesInsteadOfReplacingIt()
+    {
+        const string original = "package demo;\n\npublic class Poster {\n    private void post(int code) {\n        log(code);\n    }\n\n    void send(java.util.List<String> lines) {\n    }\n}\n";
+        var files = new Dictionary<string, string> { ["/out/Poster.java"] = original };
+
+        var merged = ParityRepairFocus.Merge(files, new Dictionary<string, string>
+        {
+            ["/out/Poster.java"] = "public void post(String text) {\n    log(text);\n}\n\nvoid send(List<String> lines) {\n    flush(lines);\n}"
+        }, out _)!["/out/Poster.java"];
+
+        merged.Should().Contain("private void post(int code)").And.Contain("log(code);")
+            .And.Contain("public void post(String text)").And.Contain("flush(lines);");
+        Regex.Matches(merged, @"void send\(").Should().ContainSingle("a qualified spelling of the same types replaces");
+    }
+
+    [Fact]
     public async Task Repair_SendsFocusedPromptForLargeProgramsAndReturnsMergedWholeFiles()
     {
         Environment.SetEnvironmentVariable("REPO_ROOT", _root);

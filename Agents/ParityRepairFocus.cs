@@ -653,8 +653,8 @@ internal static class ParityRepairFocus
         return null;
     }
 
-    // Same name and parameter types first; an unambiguous name and arity match also counts, so a
-    // changed parameter spelling (List<X> vs java.util.List<X>) replaces instead of duplicating.
+    // Same name and parameter types first; types that differ only by qualification (List<X> vs
+    // java.util.List<X>) also count when unambiguous. Any other overload is added, never replaced.
     private static JavaMember? FindExisting(JavaType target, JavaMember member, List<JavaMember> reply)
     {
         switch (member.Kind)
@@ -666,15 +666,19 @@ internal static class ParityRepairFocus
                 var exact = target.Members.FirstOrDefault(m =>
                     m.Kind == MemberKind.Method && m.Name == member.Name && m.Parameters == member.Parameters);
                 if (exact is not null) return exact;
-                var byArity = target.Members.Where(m =>
-                    m.Kind == MemberKind.Method && m.Name == member.Name && m.Arity == member.Arity).ToList();
-                var replyByArity = reply.Count(m =>
-                    m.Kind == MemberKind.Method && m.Name == member.Name && m.Arity == member.Arity);
-                return byArity.Count == 1 && replyByArity == 1 ? byArity[0] : null;
+                var unqualified = Unqualified(member.Parameters);
+                var byTypes = target.Members.Where(m => m.Kind == MemberKind.Method && m.Name == member.Name
+                    && Unqualified(m.Parameters) == unqualified).ToList();
+                var replyByTypes = reply.Count(m => m.Kind == MemberKind.Method && m.Name == member.Name
+                    && Unqualified(m.Parameters) == unqualified);
+                return byTypes.Count == 1 && replyByTypes == 1 ? byTypes[0] : null;
             default:
                 return null;
         }
     }
+
+    private static string Unqualified(string parameters) =>
+        Regex.Replace(parameters, @"(?<![\w$])(?:[A-Za-z_$][\w$]*\.)+(?=[A-Za-z_$])", "");
 
     private static int FirstNonWhitespace(string text, int from, int to)
     {
