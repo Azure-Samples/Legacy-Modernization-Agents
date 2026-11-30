@@ -81,6 +81,7 @@ document.addEventListener('DOMContentLoaded', loadScanRuns);
 
 function switchDashboard(tabName) {
   if (tabName !== 'ailoop') window.aiLoopView?.deactivate();
+  if (tabName !== 'tokenusage') window.tokenUsageView?.deactivate();
   document.querySelectorAll('.dashboard-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.tab === tabName);
   });
@@ -91,6 +92,7 @@ function switchDashboard(tabName) {
     modernization: ['modernization-intelligence-container'],
     estate: ['estate-mission-control-container'],
     ailoop: ['ai-loop-container'],
+    tokenusage: ['token-usage-container'],
     ast: ['ast-explorer-container'],
     programs: ['program-picker-container'],
     missing: ['missing-copybooks-container'],
@@ -181,6 +183,11 @@ function switchDashboard(tabName) {
   if (tabName === 'ailoop') {
     if (!window.aiLoopView) window.aiLoopView = new AiLoopView('ai-loop-root');
     window.aiLoopView.loadAndRender();
+  }
+
+  if (tabName === 'tokenusage') {
+    if (!window.tokenUsageView) window.tokenUsageView = new TokenUsageView('token-usage-root');
+    window.tokenUsageView.loadAndRender();
   }
 
   if (tabName === 'modernization') {

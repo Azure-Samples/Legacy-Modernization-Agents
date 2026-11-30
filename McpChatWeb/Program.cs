@@ -105,6 +105,7 @@ builder.Services.AddSingleton<McpChatWeb.Services.ConversionParityReader>();
 builder.Services.AddSingleton<McpChatWeb.Services.ModernizationIntelligenceService>();
 builder.Services.AddSingleton<McpChatWeb.Services.EstateGraphService>();
 builder.Services.AddSingleton<McpChatWeb.Services.AiLoopReader>();
+builder.Services.AddSingleton<McpChatWeb.Services.TokenUsageReader>();
 
 builder.Services.AddOpenApi();
 
@@ -5566,7 +5567,8 @@ app.MapPost("/api/prompts/enhance-all", async () =>
 			{
 				Console.WriteLine($"🧠 Calling {aiModelUsed} for prompt enhancement via SDK...");
 
-				var aiResponse = await aiClient.GetResponseAsync(
+				var aiResponse = await CobolToQuarkusMigration.Helpers.AiUsageLog.ForRepository(RepositoryRoot.Resolve()).RecordAsync(
+					CobolToQuarkusMigration.Helpers.AiUsageLog.PromptStudio, null, "PromptEnhancer", aiModelUsed ?? "unknown", aiClient,
 					new[] { new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.User, aiRequestSb.ToString()) },
 					new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = configMaxOutputTokens });
 
@@ -5822,7 +5824,8 @@ Return ONLY a JSON object (no markdown fences):
 
 		try
 		{
-			var aiResponse = await scoreClient.GetResponseAsync(
+			var aiResponse = await CobolToQuarkusMigration.Helpers.AiUsageLog.ForRepository(RepositoryRoot.Resolve()).RecordAsync(
+				CobolToQuarkusMigration.Helpers.AiUsageLog.PromptStudio, null, "PromptScorer", scoreModelUsed ?? "unknown", scoreClient!,
 				new[] { new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.User, scorePrompt) },
 				new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = 2000 });
 
@@ -6542,6 +6545,7 @@ app.MapGet("/api/reports/available", () =>
 app.MapModernizationEndpoints();
 app.MapEstateEndpoints();
 app.MapAiLoopEndpoints();
+app.MapTokenUsageEndpoints();
 app.MapRektGraphEndpoints();
 
 // Warm the estate graph and readiness cache so Estate Mission Control opens with coloured rings.

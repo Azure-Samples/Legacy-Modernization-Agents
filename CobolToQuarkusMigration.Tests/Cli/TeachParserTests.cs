@@ -175,6 +175,25 @@ public sealed class TeachParserTests : IDisposable
     }
 
     [Fact]
+    public async Task EachSentGroupIsRecordedAsAUsageLineForThatTeachSession()
+    {
+        IncludeProgram();
+        var journalRoot = Path.Combine(_root, "journal");
+        var usageLog = new CobolToQuarkusMigration.Helpers.AiUsageLog(Path.Combine(_root, "metrics"));
+
+        await Run("y\ny\n", IncludeAnswer, options: Review(journalRoot) with { UsageLog = usageLog });
+
+        var session = Path.GetFileName(Path.GetDirectoryName(
+            Directory.GetFiles(journalRoot, TeachJournal.FileName, SearchOption.AllDirectories).Single()));
+        var line = JsonNode.Parse(File.ReadAllLines(usageLog.FilePath("teach")).Should().ContainSingle().Subject)!;
+        line["session"]!.GetValue<string>().Should().Be(session);
+        line["agent"]!.GetValue<string>().Should().Be("TeachParser");
+        line["model"]!.GetValue<string>().Should().Be("test-model");
+        line["success"]!.GetValue<bool>().Should().BeTrue();
+        line["inputTokens"].Should().BeNull("the fake endpoint reported no usage");
+    }
+
+    [Fact]
     public async Task QuittingIsRecordedAsStoppedWithNothingSent()
     {
         IncludeProgram();

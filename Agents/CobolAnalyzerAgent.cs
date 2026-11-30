@@ -429,13 +429,15 @@ public class CobolAnalyzerAgent : ICobolAnalyzerAgent
         _chatLogger?.LogUserMessage(AgentName, context, userPrompt, systemPrompt, requestId);
         var stopwatch = Stopwatch.StartNew();
         long? input = null, output = null;
+        UsageDetails? usage = null;
         var outcomeRecorded = false;
         try
         {
             string text;
             if (_useResponsesApi && _responsesClient is not null)
             {
-                text = await _responsesClient.GetResponseAutoAsync(systemPrompt, userPrompt, cancellationToken);
+                text = await _responsesClient.GetResponseAutoAsync(systemPrompt, userPrompt, cancellationToken,
+                    reported => (usage, input, output) = (reported, reported.InputTokenCount, reported.OutputTokenCount));
             }
             else if (_chatClient is not null)
             {
@@ -450,6 +452,7 @@ public class CobolAnalyzerAgent : ICobolAnalyzerAgent
                 text = ExtractResponseText(response);
                 input = response.Usage?.InputTokenCount;
                 output = response.Usage?.OutputTokenCount;
+                usage = response.Usage;
                 DetectTruncation(response, text, tokens, effort, context);
             }
             else
@@ -457,7 +460,7 @@ public class CobolAnalyzerAgent : ICobolAnalyzerAgent
                 throw new InvalidOperationException("No API client configured");
             }
             AiLoopEvents.Call(AgentName, ProviderName, _modelId, context, stopwatch.ElapsedMilliseconds, true,
-                systemPrompt.Length + userPrompt.Length, text.Length, input, output, null, requestId);
+                systemPrompt.Length + userPrompt.Length, text.Length, input, output, null, requestId, usage: usage);
             outcomeRecorded = true;
             reservation?.Commit((int)((input ?? estimated) + (output ?? TokenHelper.EstimateTokens(text))));
             _chatLogger?.LogAIResponse(AgentName, context, text, requestId: requestId);
@@ -470,7 +473,7 @@ public class CobolAnalyzerAgent : ICobolAnalyzerAgent
             if (!outcomeRecorded)
                 AiLoopEvents.Call(AgentName, ProviderName, _modelId, context, stopwatch.ElapsedMilliseconds, false,
                     systemPrompt.Length + userPrompt.Length, 0, input, output, ex.GetType().Name, requestId,
-                    ex is OperationCanceledException);
+                    ex is OperationCanceledException, usage);
             throw;
         }
     }

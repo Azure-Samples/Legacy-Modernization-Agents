@@ -34,6 +34,8 @@ public sealed class McpServer
     private readonly IChatClient? _chatClient;
     private readonly ResponsesApiClient? _responsesClient;
     private readonly string? _modelId;
+    // Portal chat runs outside any conversion run, so its usage is kept apart from the run metrics.
+    private readonly AiUsageLog _usageLog = AiUsageLog.ForRepository();
     private readonly BusinessLogicExtractorAgent? _extractorAgent;
     private readonly ProfileManager _profileManager;
 
@@ -866,7 +868,8 @@ public sealed class McpServer
             new(ChatRole.User, prompt)
         };
 
-        var response = await _chatClient!.GetResponseAsync(messages, new ChatOptions { MaxOutputTokens = maxOutputTokens });
+        var response = await _usageLog.RecordAsync(AiUsageLog.Chat, null, "ReportChat", _modelId ?? "unknown", _chatClient!,
+            messages, new ChatOptions { MaxOutputTokens = maxOutputTokens });
         var text = ExtractResponseText(response);
         return string.IsNullOrWhiteSpace(text) ? $"Unable to generate response. FinishReason: {response.FinishReason}" : text;
     }
@@ -981,7 +984,8 @@ public sealed class McpServer
             MaxOutputTokens = maxOutputTokens
         };
 
-        var response = await _chatClient!.GetResponseAsync(messages, chatOptions);
+        var response = await _usageLog.RecordAsync(AiUsageLog.Chat, null, "PortalChat", _modelId ?? "unknown", _chatClient!,
+            messages, chatOptions);
         var messageContent = ExtractResponseText(response);
         
         if (string.IsNullOrWhiteSpace(messageContent))

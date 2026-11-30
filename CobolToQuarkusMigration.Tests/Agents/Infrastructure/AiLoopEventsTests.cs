@@ -428,7 +428,39 @@ public sealed class AiLoopEventsTests : IDisposable
             AiLoopEvents.LlmRequestStarted, AiLoopEvents.LlmCall);
         events[1].GetProperty("error").GetString().Should().Be("ReasoningExhaustionException");
         events[4].GetProperty("requestId").GetString().Should().Be(events[3].GetProperty("requestId").GetString());
-        events[4].GetProperty("inputTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        // The exhausted attempt still consumed tokens; both calls carry what the service reported.
+        events[1].GetProperty("inputTokens").GetInt64().Should().Be(10);
+        events[1].GetProperty("reasoningTokens").GetInt64().Should().Be(100);
+        events[4].GetProperty("inputTokens").GetInt64().Should().Be(10);
+        events[4].GetProperty("outputTokens").GetInt64().Should().Be(3);
+        events[4].GetProperty("reasoningTokens").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task ReportedUsageDetailsAreRecordedAndMissingOnesStayNull()
+    {
+        MetricsSink.CurrentRunId = 424260;
+        var usage = new UsageDetails
+        {
+            InputTokenCount = 120, OutputTokenCount = 30, CachedInputTokenCount = 100, ReasoningTokenCount = 7,
+            AdditionalCounts = new() { [LlmUsage.CopilotCostMicrosKey] = 330_000, [LlmUsage.CopilotNanoAiuKey] = 2_500_000_000 },
+        };
+        var agent = new ProbeAgent(new ScriptedClient(
+            () => new ChatResponse(new ChatMessage(ChatRole.Assistant, "a")) { FinishReason = ChatFinishReason.Stop, Usage = usage },
+            () => new ChatResponse(new ChatMessage(ChatRole.Assistant, "b")) { FinishReason = ChatFinishReason.Stop }));
+
+        await agent.Ask("A.cbl");
+        await agent.Ask("B.cbl");
+
+        var calls = Events(424260).Where(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCall).ToList();
+        calls.Should().HaveCount(2);
+        calls[0].GetProperty("cacheReadTokens").GetInt64().Should().Be(100);
+        calls[0].GetProperty("reasoningTokens").GetInt64().Should().Be(7);
+        calls[0].GetProperty("cost").GetDouble().Should().Be(0.33);
+        calls[0].GetProperty("nanoAiu").GetInt64().Should().Be(2_500_000_000);
+        calls[0].GetProperty("cacheWriteTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        foreach (var field in new[] { "inputTokens", "outputTokens", "cacheReadTokens", "reasoningTokens", "cost", "nanoAiu" })
+            calls[1].GetProperty(field).ValueKind.Should().Be(JsonValueKind.Null, field);
     }
     [Fact]
     public async Task CancellationIsRecordedWithoutExceptionContentAndPropagates()

@@ -14,6 +14,7 @@
   </script>
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="ai-loop.css">
+  <link rel="stylesheet" href="token-usage.css">
   <link rel="stylesheet" href="ast-evidence.css">
   <script type="text/javascript" src="https://unpkg.com/vis-network@9.1.2/standalone/umd/vis-network.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked@11.1.0/marked.min.js"></script>
@@ -354,6 +355,7 @@
         <button class="dashboard-tab" data-tab="services" onclick="switchDashboard('services')">🏗️ Architecture</button>
         <button class="dashboard-tab" data-tab="estate" onclick="switchDashboard('estate')">🛰 Estate Mission Control</button>
         <button class="dashboard-tab" data-tab="ailoop" onclick="switchDashboard('ailoop')">🔁 AI Loop</button>
+        <button class="dashboard-tab" data-tab="tokenusage" onclick="switchDashboard('tokenusage')">📊 Token usage</button>
         <button class="dashboard-tab" data-tab="modernization" onclick="switchDashboard('modernization')">🧭 Modernization Intelligence</button>
         <button class="dashboard-tab" data-tab="ast" onclick="switchDashboard('ast')">🌳 AST Explorer</button>
         <button class="dashboard-tab" data-tab="programs" onclick="switchDashboard('programs')">🎯 Convert Programs</button>
@@ -609,6 +611,10 @@
       <!-- AI Loop — per-agent model calls and quality gates for a run -->
       <div id="ai-loop-container" class="dashboard-panel" style="display: none;">
         <div id="ai-loop-root" style="height:100%;overflow:auto;"></div>
+      </div>
+      <!-- Token usage — tokens the AI providers reported, per run, agent and period -->
+      <div id="token-usage-container" class="dashboard-panel" style="display: none;">
+        <div id="token-usage-root" style="height:100%;overflow:auto;"></div>
       </div>
       <!-- Modernization Intelligence — deterministic decision surface -->
       <div id="modernization-intelligence-container" class="dashboard-panel" style="display: none;">
@@ -1365,6 +1371,7 @@ curl http://localhost:5028/api/data-retrieval-guide</code></pre>
   <script src="lib/cytoscape/cytoscape-fcose.js"></script>
   <script src="estate-mission-control.js"></script>
   <script src="ai-loop.js"></script>
+  <script src="token-usage.js"></script>
   <script src="program-picker.js"></script>
   <script src="missing-copybooks.js"></script>
   <script src="program-explorer.js"></script>
