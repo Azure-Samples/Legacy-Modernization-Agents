@@ -36,8 +36,9 @@ resolve_sqlite3() {
     [ -n "$SQLITE3_CMD" ]
 }
 
-# Get repository root (directory containing this script)
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Get repository root (directory containing this script). -P resolves symlinks (macOS /tmp is
+# /private/tmp) so the paths the parser records match the real paths conversion compares against.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=tools/lib/ports.sh
 source "$REPO_ROOT/tools/lib/ports.sh"
 # shellcheck source=tools/lib/lma-cli.sh
