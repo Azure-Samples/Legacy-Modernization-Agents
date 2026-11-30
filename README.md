@@ -474,7 +474,7 @@ How `rekt-full` and a conversion work inside, storage and the agents: see [Archi
 
 ## Portal
 
-`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028. Its tabs show the dependency graph, the REKT architecture, Estate Mission Control, the AI Loop, token usage, modernization intelligence, the AST Explorer, Convert Programs, the Program Explorer and missing copybooks. The tabs that read parse results need `./doctor.sh rekt-full` first.
+`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028. Its tabs show the dependency graph, Estate Mission Control, the AI Loop, token usage, modernization intelligence, the AST Explorer, Convert Programs, the Program Explorer and missing copybooks. The tabs that read parse results need `./doctor.sh rekt-full` first.
 
 - [Portal](docs/portal.md) - every tab, the AST Explorer, Convert Programs and the demo recordings
 - [Estate Mission Control and the AI Loop](docs/estate-mission-control.md) - clusters, carve scores, waves and per-run model activity
