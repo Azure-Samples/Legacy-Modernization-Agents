@@ -25,7 +25,7 @@ public static class DependencyPlanCommand
         command.SetHandler(async (string sourceRoot, string factsRoot, string outputRoot, string planMode, string? recordPath) =>
         {
             if (planMode is not ("assisted" or "draft"))
-                throw new ArgumentException("--mode must be 'assisted' or 'draft'.");
+                throw new ArgumentException("--mode must be 'assisted' or 'draft'; the assisted plan also says whether strict would pass.");
             sourceRoot = Path.GetFullPath(sourceRoot);
             factsRoot = Path.GetFullPath(factsRoot);
             outputRoot = Path.GetFullPath(outputRoot);
@@ -46,6 +46,9 @@ public static class DependencyPlanCommand
                 assisted.Save(outputRoot);
                 foreach (var line in AssistedConversionReport.TerminalSummary(assisted))
                     Console.WriteLine(line);
+                Console.WriteLine(assisted.Verified
+                    ? "Strict mode would also pass: every program is Verified."
+                    : "Strict mode would refuse this run: not every program is Verified.");
                 Console.WriteLine("No model calls.");
                 return;
             }
