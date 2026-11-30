@@ -62,7 +62,7 @@ cp -R /tmp/carddemo/app/. source/carddemo/
 ./doctor.sh rekt-full --parallel 4
 ```
 
-As published, most programs read **Full**. The known exceptions:
+As published (checked on 2026-11-30 against upstream `59cc6c2`), 36 of the 44 programs read **Full**. The other 8 are **Partial** for these reasons:
 
 - The three MQ programs (`COPAUA0C`, `COACCT01`, `CODATE01`) copy the IBM MQ copybooks (`CMQV`, `CMQMDV` and others), which are IBM licensed and not part of CardDemo. They stay **Partial** unless you add them from an MQ installation.
 - Five online programs (`COCRDLIC`, `COACTVWC`, `COCRDSLC`, `COCRDUPC` and `COTRTLIC` in the Db2 variant) move a field attribute (`DFHBMDAR`) into a colour field of the output map (`...C OF ...O`) instead of the attribute field of the input map (`...A OF ...I`). `COCRDLIC` also has a stray `I` on its own line (line 790 of the current upstream file). These are source bugs; Starforge reports them and does not guess around them, so the programs stay **Partial** until the lines are corrected.
