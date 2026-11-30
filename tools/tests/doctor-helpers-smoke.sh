@@ -38,6 +38,18 @@ else
     pass "doctor.sh is checked out with LF line endings"
 fi
 
+# A path list reaches .NET split by Path.PathSeparator: ';' and Windows paths on Git Bash.
+# shellcheck source=../lib/lma-cli.sh
+source "$REPO_ROOT/tools/lib/lma-cli.sh"
+list_expected="/c/a b/X.cpy:/c/Y.cpy"
+[[ -z "$_LMA_CLI_CYGPATH" ]] || list_expected='C:\a b\X.cpy;C:\Y.cpy'
+list_actual="$(lma_cli_native_path_list "/c/a b/X.cpy:/c/Y.cpy")"
+if [[ "$list_actual" == "$list_expected" && "$(lma_cli_native_arg "$list_actual")" == "$list_expected" ]]; then
+    pass "path lists convert as a whole and pass through untouched afterwards"
+else
+    fail "path lists convert as a whole and pass through untouched afterwards (got '$list_actual')"
+fi
+
 # Port lookup and cleanup work with lsof or, on Git Bash, netstat/taskkill.
 port="${DOCTOR_SMOKE_PORT:-58731}"
 # Perl ships with Linux, macOS and Git for Windows, so it gives a listener everywhere.

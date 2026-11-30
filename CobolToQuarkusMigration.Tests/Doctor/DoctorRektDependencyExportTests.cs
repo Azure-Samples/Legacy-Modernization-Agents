@@ -266,12 +266,47 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         Write("region one/resources.yaml", "resourceDefinitions:\n");
         Write("region-two/resources.yaml", "resourceDefinitions:\n");
 
-        var (_, exports) = RunDoctor(cicsDefinitions: "/source/region one/resources.yaml:/source/region-two/resources.yaml");
+        var (current, exports) = RunDoctor(cicsDefinitions: "/source/region one/resources.yaml:/source/region-two/resources.yaml");
 
-        DoctorFixture.After(exports.Should().ContainSingle().Which, "--cics-definitions").Should().Be(
-            DoctorFixture.Posix(Path.Join(Source, "region one/resources.yaml")) + ":"
-            + DoctorFixture.Posix(Path.Join(Source, "region-two/resources.yaml")));
+        current["exportExitCode"]!.GetValue<int>().Should().Be(0);
+        AllAfter(exports.Should().ContainSingle().Which, "--cics-definitions").Should().SatisfyRespectively(
+            first => DoctorFixture.ShouldBeSamePath(first, Path.Join(Source, "region one/resources.yaml")),
+            second => DoctorFixture.ShouldBeSamePath(second, Path.Join(Source, "region-two/resources.yaml")));
     }
+
+    // Git Bash converts each path argument alone; a ':'-joined list reached the parser as one broken path (exit 2).
+    [Fact]
+    public void Doctor_PassesEachFoundDefinitionFileSeparately_AndBindsEveryDb2Declaration()
+    {
+        Write(Relative, Program("PROG", "           EXEC SQL DELETE FROM ACCOUNT WHERE ID = :WS-ID END-EXEC.\n"
+            + "           EXEC SQL DELETE FROM CUSTOMER WHERE ID = :WS-ID END-EXEC.\n")
+            .Replace("WORKING-STORAGE SECTION.\n", "WORKING-STORAGE SECTION.\n       01 WS-ID PIC X(8).\n"));
+        var declarations = new[] { "ACCOUNT", "CUSTOMER" }.Select(table => Write($"estate/db2/{table}.cpy",
+            $"           EXEC SQL DECLARE {table} TABLE\n           ( ID CHAR(8) NOT NULL )\n           END-EXEC.\n")).ToList();
+        var catalogs = new[] { "a", "b" }.Select(name => Write($"estate/cics/{name}.yaml", "resourceDefinitions:\n")).ToList();
+        var jobs = new[] { "DEFA", "DEFB" }.Select(name => Write($"estate/jcl/{name}.jcl",
+            $"//{name} JOB\n//S1 EXEC PGM=IDCAMS\n//SYSIN DD *\n  DEFINE CLUSTER (NAME(TEST.{name}) RECORDSIZE(80 80))\n/*\n")).ToList();
+
+        var (current, exports) = RunDoctor(callee: false);
+
+        current["exportExitCode"]!.GetValue<int>().Should().Be(0, File.ReadAllText(Path.Join(RektOutput, Relative + ".parse.log")));
+        var export = exports.Should().ContainSingle().Which;
+        foreach (var (flag, files) in new[] { ("--sql-declarations", declarations), ("--cics-definitions", catalogs), ("--vsam-definitions", jobs) })
+            AllAfter(export, flag).Should().SatisfyRespectively(
+                first => DoctorFixture.ShouldBeSamePath(first, files[0]),
+                second => DoctorFixture.ShouldBeSamePath(second, files[1]));
+        current["coverage"]!["EXEC_SQL"]!.GetValue<string>().Should().Be("complete");
+        var bound = current["definitions"]!.AsArray().Select(item => item!.AsObject())
+            .Where(item => item["kind"]!.GetValue<string>() == "SQL_DECLARATION").ToList();
+        bound.Select(item => item["name"]!.GetValue<string>()).Should().BeEquivalentTo("ACCOUNT", "CUSTOMER");
+        foreach (var item in bound)
+            DoctorFixture.ShouldBeSamePath(item["path"]!.GetValue<string>(),
+                DoctorFixture.RealPath(declarations.Single(path => path.Contains(item["name"]!.GetValue<string>(), StringComparison.Ordinal))));
+    }
+
+    private static List<string> AllAfter(IReadOnlyList<string> args, string flag) =>
+        args.Select((arg, index) => (arg, index)).Where(pair => pair.arg == flag && pair.index + 1 < args.Count)
+            .Select(pair => args[pair.index + 1]).ToList();
 
     [Fact]
     public void FilteredNativeProgress_CountsSelectedProgramsNotDependencySearchContext()

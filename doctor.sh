@@ -3523,6 +3523,18 @@ starforge_host_paths() {
     fi
 }
 
+# Appends <option> <file> to the caller's profile_args once per file of a ':'-joined list. On Git Bash
+# each path must reach cygpath alone; a joined list comes out as one broken path.
+starforge_add_list_args() {
+    local option="$1" item
+    local -a items=()
+    [[ -z "$2" ]] || IFS=':' read -r -a items <<< "$2"
+    for item in ${items[@]+"${items[@]}"}; do
+        [[ -z "$item" ]] || profile_args+=("$option" "$item")
+    done
+    return 0
+}
+
 # Dependency export: the same search view, staging and
 # contracts, but the native export comes from Starforge's own parse (host paths, no container).
 starforge_export_dependencies() {
@@ -3536,11 +3548,12 @@ starforge_export_dependencies() {
     local cics_definitions vsam_definitions
     cics_definitions="$(starforge_host_paths "$(rekt_cics_resources_for "$estate")")"
     vsam_definitions="$(starforge_host_paths "$(rekt_vsam_definitions_for "$estate")")"
-    [[ -z "$cics_definitions" ]] || profile_args+=(--cics-definitions "$cics_definitions")
-    [[ -z "$vsam_definitions" ]] || profile_args+=(--vsam-definitions "$vsam_definitions")
-    local sql_declarations
+    starforge_add_list_args --cics-definitions "$cics_definitions"
+    starforge_add_list_args --vsam-definitions "$vsam_definitions"
+    local sql_declarations sql_host_paths=""
     sql_declarations="$(rekt_sql_declarations_for "$estate")"
-    [[ -z "$sql_declarations" ]] || profile_args+=(--sql-declarations "$(starforge_host_paths "$sql_declarations")")
+    [[ -z "$sql_declarations" ]] || sql_host_paths="$(starforge_host_paths "$sql_declarations")"
+    starforge_add_list_args --sql-declarations "$sql_host_paths"
     [[ -z "${REKT_PLATFORM_CONTRACTS:-}" ]] || profile_args+=(--platform-contracts "$(rekt_platform_contracts_for "$estate" host)")
     if [[ "${rekt_commarea_pass:-false}" == true && -f "$REPO_ROOT/output/rekt/$estate/.commarea-closure.json" ]]; then
         profile_args+=(--commarea-closure "$REPO_ROOT/output/rekt/$estate/.commarea-closure.json")
@@ -3558,22 +3571,22 @@ starforge_export_dependencies() {
         export_status=24
     fi
     (
+        local -a evidence_args=()
         if [[ "${REKT_PLATFORM_CONTRACTS+x}" == x ]]; then
             export REKT_PLATFORM_CONTRACTS="$(rekt_platform_contracts_for "$estate" host)"
         fi
         if [[ -n "$dependency_profile" ]]; then
             export REKT_DEPENDENCY_PROFILE="$dependency_profile"
         fi
-        if [[ -n "$sql_declarations" ]]; then
-            export REKT_SQL_DECLARATIONS="$(starforge_host_paths "$sql_declarations")"
-        else
-            unset REKT_SQL_DECLARATIONS
+        if [[ -n "$sql_host_paths" ]]; then
+            evidence_args+=(--sql-declarations "$(lma_cli_native_path_list "$sql_host_paths")")
         fi
+        unset REKT_SQL_DECLARATIONS
         lma_cli_run "$_LMA_CLI_ASSEMBLY" rekt-evidence write \
             --source-root "$REPO_ROOT/source" --relative-path "$rel_program" \
             --staging-root "$estate_staging" --parser-source-root "$REPO_ROOT/source" \
             --output-root "$REPO_ROOT/output/rekt" --engine starforge \
-            --export-exit-code "$export_status"
+            --export-exit-code "$export_status" ${evidence_args[@]+"${evidence_args[@]}"}
     ) || return 1
     return "$export_status"
 }
