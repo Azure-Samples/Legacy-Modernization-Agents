@@ -3383,7 +3383,7 @@ app.MapGet("/api/health/databases", async () =>
 	var result = new
 	{
 		sqlite = new { connected = false, status = "Unknown", path = "" },
-		neo4j = new { connected = false, status = "Unknown", uri = "" },
+		neo4j = new { connected = false, status = "Unknown", uri = "", hint = "" },
 		aiModel = new { connected = false, status = "Unknown", modelId = "", codexModelId = "" }
 	};
 
@@ -3456,15 +3456,16 @@ app.MapGet("/api/health/databases", async () =>
 
 	// Check Neo4j connection (disabled due to stability issues - will show as disconnected)
 	var config2 = app.Configuration;
-	var neo4jUri = config2.GetValue<string>("ApplicationSettings:Neo4j:Uri") ?? "bolt://localhost:7687";
+	var neo4jUri = Neo4jHealth.WithoutCredentials(config2.GetValue<string>("ApplicationSettings:Neo4j:Uri") ?? "bolt://localhost:7687");
+
+	// The browser port is not part of the bolt URI; doctor.sh exports it when moved.
+	var neo4jHttpPort = Environment.GetEnvironmentVariable("NEO4J_HTTP_PORT") is { Length: > 0 } httpPort ? httpPort : "7474";
 
 	// Check Neo4j connection with a simple HTTP check to the browser endpoint
 	try
 	{
 		using var httpClient = new HttpClient();
 		httpClient.Timeout = TimeSpan.FromSeconds(2);
-		// The browser port is not part of the bolt URI; doctor.sh exports it when moved.
-		var neo4jHttpPort = Environment.GetEnvironmentVariable("NEO4J_HTTP_PORT") is { Length: > 0 } httpPort ? httpPort : "7474";
 		var neo4jHttpResponse = await httpClient.GetAsync($"http://{new Uri(neo4jUri).Host}:{neo4jHttpPort}");
 		
 		if (neo4jHttpResponse.IsSuccessStatusCode)
@@ -3472,7 +3473,7 @@ app.MapGet("/api/health/databases", async () =>
 			result = new
 			{
 				sqlite = result.sqlite,
-				neo4j = new { connected = true, status = "Connected (HTTP OK)", uri = neo4jUri },
+				neo4j = new { connected = true, status = "Connected (HTTP OK)", uri = neo4jUri, hint = "" },
 				aiModel = result.aiModel
 			};
 		}
@@ -3481,7 +3482,7 @@ app.MapGet("/api/health/databases", async () =>
 			result = new
 			{
 				sqlite = result.sqlite,
-				neo4j = new { connected = false, status = $"HTTP {(int)neo4jHttpResponse.StatusCode}", uri = neo4jUri },
+				neo4j = new { connected = false, status = $"HTTP {(int)neo4jHttpResponse.StatusCode}", uri = neo4jUri, hint = Neo4jHealth.NotReachableHint },
 				aiModel = result.aiModel
 			};
 		}
@@ -3491,7 +3492,7 @@ app.MapGet("/api/health/databases", async () =>
 		result = new
 		{
 			sqlite = result.sqlite,
-			neo4j = new { connected = false, status = $"Not reachable: {ex.GetType().Name}", uri = neo4jUri },
+			neo4j = new { connected = false, status = Neo4jHealth.NotReachableStatus(neo4jUri, neo4jHttpPort, ex), uri = neo4jUri, hint = Neo4jHealth.NotReachableHint },
 			aiModel = result.aiModel
 		};
 	}

@@ -288,7 +288,7 @@ flowchart LR
 
 - **Everything but the model runs locally.** Source code leaves the machine only inside the prompts sent to the provider you configured.
 - **One Neo4j instance** (`:7687`) holds both the REKT graph (parse trees and control flow) and the migration graph (dependencies found during a run). Every node is keyed by its run, so runs and scans sit side by side without overwriting each other. The port and container name can be changed in `Config/ai-config.local.env`.
-- **The portal runs on the host** (`dotnet run --project McpChatWeb`). `docker-compose.yml` also has a `portal` service if you want it in a container.
+- **The portal runs on the host** (`./doctor.sh portal`). `docker-compose.yml` also has a `portal` service if you want it in a container. See [Docker containers](#docker-containers).
 - **Estate Mission Control and `jcl`** need neither a model nor Docker.
 - **No Python.** The prerequisites are the .NET SDK, Docker and Bash. Every helper `doctor.sh` and `tools/*.sh` call is a command of the same .NET CLI.
 
@@ -348,18 +348,39 @@ See [Architecture](docs/architecture.md) for agent inputs and outputs, storage a
 
 ### Docker containers
 
-`docker-compose.yml` defines two services. `doctor.sh` starts the ones a command needs; you rarely run `docker compose` yourself.
+`docker-compose.yml` defines two services. Only Neo4j is needed; the portal normally runs on the host. The model, the parser and the CLI never run in a container.
 
-| Service (default container name) | Image | Job | Started by | Ports | Data |
-|---|---|---|---|---|---|
-| `neo4j` (`cobol-migration-neo4j`) | `neo4j:5.15.0` with APOC and Graph Data Science | The single graph database. Holds the REKT graph (parse trees, control flow, data layout, JCL facts) written by `graph-ingest`, and the dependency graph (CALL, COPY, file and SQL edges) written during a conversion. The portal's graph tabs, the AST Explorer and the conversion's REKT context read from it. | `setup` (pull), `rekt-full`, `run`, `convert-only`, `reverse-eng` | `127.0.0.1:7474` (browser), `127.0.0.1:7687` (Bolt) | Volumes `graph_data`, `graph_logs`, `graph_import` |
-| `portal` (`cobol-migration-portal`) | Built from the root `Dockerfile` (.NET 10 CLI + `McpChatWeb`) | Optional containerized portal. By default the portal runs on the host instead (`./doctor.sh portal`); use this service only to run it in Docker. | `docker compose up -d portal` | `5028` | Mounts `Data/`, `Logs/` and `Config/` |
+| Container (default name) | Purpose | Ports (host → container) | Volumes / mounts | Started by |
+|---|---|---|---|---|
+| `cobol-migration-neo4j` (service `neo4j`, image `neo4j:5.15.0` with APOC and Graph Data Science) | The single graph database. Holds the REKT graph (parse trees, control flow, data layout, JCL facts) written by `graph-ingest`, and the dependency graph (CALL, COPY, file and SQL edges) written during a conversion. The portal's graph tabs, the AST Explorer and the conversion's REKT context read from it. | `127.0.0.1:7474` → `7474` (HTTP, Neo4j Browser), `127.0.0.1:7687` → `7687` (Bolt) | Volumes `graph_data` → `/data`, `graph_logs` → `/logs`, `graph_import` → `/var/lib/neo4j/import` | `./doctor.sh rekt-full` and `rekt-ingest` (start it and wait until it is healthy), or `docker compose up -d neo4j` (see below). `./doctor.sh setup` only pulls the image. |
+| `cobol-migration-portal` (service `portal`) | Optional containerized portal, built from the root `Dockerfile` (.NET 10 CLI + `McpChatWeb`). It reaches Neo4j as `bolt://neo4j:7687` on the compose network. | `5028` → `5028` | Binds `Data/`, `Logs/` and `Config/` (they must exist) | `docker compose up -d portal` only. |
 
-- **The model is never in a container.** Prompts go from the host CLI (or the portal) to the configured provider.
-- **Passwords and names** come from `Config/ai-config.local.env`: `NEO4J_PASSWORD` is required, and container names and host ports can be overridden (`NEO4J_CONTAINER`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `PORTAL_CONTAINER`, `MCP_WEB_PORT`) to run two checkouts side by side.
-- **No parser container.** COBOL is parsed by Starforge (`Parser/`), a .NET project that runs on the host; there is no Java and no parser image.
-- **Status:** `./doctor.sh rekt-status` shows Neo4j, graph and parse output status; `docker compose ps` lists them.
+- **Portal without a container:** `./doctor.sh portal` runs the portal on the host at http://localhost:5028. This is the default way to run it.
+- **Volume names:** Docker prefixes volumes with the compose project name, which is the checkout folder name, for example `<folder>_graph_data`.
+- **Password:** `NEO4J_PASSWORD` in `Config/ai-config.local.env` is required. Neo4j stores the password in `graph_data` on first start and ignores later changes; `./doctor.sh` reports a mismatch.
+- **Starting Neo4j yourself:** `docker compose` does not read `Config/ai-config.local.env`, so load it first: `set -a; source Config/ai-config.local.env; set +a; docker compose up -d neo4j`. `doctor.sh` does this for you.
+- **Who needs Neo4j running:** `run`, `convert-only` and `reverse-eng` use Neo4j when it is reachable but do not start it; without it they continue with SQLite only. Without it the portal shows the Neo4j dot red, and the AST Explorer cannot load files because it reads them from Neo4j.
+- **Status:** `./doctor.sh rekt-status` shows Neo4j, graph and parse output status; `docker compose ps` lists the containers.
+- **No parser, Java or Python container.** COBOL is parsed by Starforge (`Parser/`), a .NET project that runs on the host. The old `cobol-rekt` container from earlier versions is no longer used; if a stopped one is still listed by `docker ps -a`, remove it with `docker rm <name>`.
 - **Dev container:** `.devcontainer/` is a separate VS Code development environment (.NET 10, Node, Azure CLI, GitHub CLI, Docker-in-Docker) that runs the services above inside it. See [.devcontainer/README.md](.devcontainer/README.md).
+
+#### Running a second checkout side by side
+
+Two checkouts on one machine would both claim the default names and ports. Give the second one its own values in its `Config/ai-config.local.env`:
+
+```bash
+NEO4J_CONTAINER="cobol-migration-neo4j-second"
+NEO4J_HTTP_PORT="7475"
+NEO4J_BOLT_PORT="7688"
+PORTAL_CONTAINER="cobol-migration-portal-second"   # only for the portal container
+MCP_WEB_PORT="5029"                                # the portal's port
+```
+
+`doctor.sh` reads these values and passes them to `docker compose`. Neo4j and the portal must use the same ports:
+
+- The portal does not read `Config/ai-config.local.env` for these values; it takes them from its settings and environment. The Neo4j dot and the migration graph use `ApplicationSettings:Neo4j:Uri` (default `bolt://localhost:7687` in `McpChatWeb/appsettings.json` and `Config/appsettings.json`), and the dot probes the HTTP port from the `NEO4J_HTTP_PORT` environment variable (default 7474). The AST Explorer and REKT graph tabs use the `ApplicationSettings__Neo4j__Uri` or `NEO4J_URI` environment variable, otherwise `bolt://localhost:<NEO4J_BOLT_PORT>`.
+- `./doctor.sh portal` exports `NEO4J_BOLT_PORT` and `NEO4J_HTTP_PORT`, and sets `ApplicationSettings__Neo4j__Uri=bolt://localhost:<NEO4J_BOLT_PORT>` when the Bolt port is not 7687 and that variable is not already set. Start the portal this way.
+- If you start the portal another way (for example `dotnet run --project McpChatWeb`), set `ApplicationSettings__Neo4j__Uri` and `NEO4J_HTTP_PORT` yourself. Otherwise the portal looks on the default ports: the Neo4j dot turns red and the AST Explorer cannot load files. The dot's tooltip names the address it tried and how to fix it.
 
 How `rekt-full` and a conversion work inside, storage and the agents: see [Architecture](docs/architecture.md).
 
@@ -400,7 +421,7 @@ Values load in the order `appsettings.json` → `ai-config.local.env` → enviro
 
 | Issue | Solution |
 |-------|----------|
-| Neo4j connection refused | Load `NEO4J_PASSWORD` from `Config/ai-config.local.env`, then run `docker-compose up -d neo4j` |
+| Neo4j connection refused, or the portal's Neo4j dot is red | Load `Config/ai-config.local.env` (`set -a; source Config/ai-config.local.env; set +a`), then run `docker compose up -d neo4j`. If you moved its ports, start the portal with `./doctor.sh portal` so it uses the same ones; see [Docker containers](#docker-containers). The dot's tooltip names the address it tried |
 | Azure API error | Check `Config/ai-config.local.env` credentials or run `az login` |
 | No output generated | Ensure COBOL files are in `source/` |
 | Portal won't start, or opens on another port | The portal uses port 5028 unless `MCP_WEB_PORT` is set in `Config/ai-config.local.env`; remove that line so every checkout uses 5028. `./doctor.sh portal` stops whatever listens on that port before it starts |
