@@ -90,6 +90,22 @@ public sealed class EstateEvidenceScopeTests : IDisposable
         EstateEvidenceScope.Resolve(Estate, FactsRoot, null).Widened.Should().BeFalse();
     }
 
+    [Fact]
+    public void ASymlinkedSourceFolder_MatchesEvidenceRecordedWithTheRealPath()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Source("bank/cobol/MAIN.cbl");
+        DependencyEvidenceFixture.Write(_root, SourceRoot, "bank/cobol/MAIN.cbl");
+        var link = Path.Combine(_root, "linked-source");
+        Directory.CreateSymbolicLink(link, SourceRoot);
+
+        var scope = EstateEvidenceScope.Resolve(Path.Combine(link, "bank"), FactsRoot, null);
+
+        scope.Widened.Should().BeTrue();
+        scope.SourceRoot.Should().Be(SourceRoot);
+        scope.Selection.Should().BeEquivalentTo("bank/cobol/MAIN.cbl");
+    }
+
     private void Source(string relative)
     {
         var path = Path.Combine(SourceRoot, relative);

@@ -1,4 +1,5 @@
 using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
+using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
 using CobolToQuarkusMigration.Models;
 
 namespace CobolToQuarkusMigration.Helpers;
@@ -29,7 +30,8 @@ public sealed record EstateEvidenceScope(string SourceRoot, IReadOnlyList<string
 
     public static EstateEvidenceScope Resolve(string sourceRoot, string factsDirectory, IReadOnlyList<string>? selection)
     {
-        var root = Path.GetFullPath(sourceRoot);
+        // The parse records real paths (macOS /tmp is /private/tmp), so compare against the real folder.
+        var root = Directory.Exists(sourceRoot) ? PyCompat.Resolve(sourceRoot) : Path.GetFullPath(sourceRoot);
         var unchanged = new EstateEvidenceScope(sourceRoot, selection ?? [], null);
         if (!Directory.Exists(root) || !Directory.Exists(factsDirectory)) return unchanged;
 

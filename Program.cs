@@ -1,4 +1,5 @@
-﻿using CobolToQuarkusMigration.Helpers;
+﻿using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
+using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
 using CobolToQuarkusMigration.Persistence;
 using CobolToQuarkusMigration.Processes;
@@ -613,6 +614,9 @@ internal static class Program
 
             if (!string.IsNullOrEmpty(settings.ApplicationSettings.CobolSourceFolder))
             {
+                // Parser evidence records real paths; a symlinked checkout (macOS /tmp) must compare the same form.
+                if (Directory.Exists(settings.ApplicationSettings.CobolSourceFolder))
+                    settings.ApplicationSettings.CobolSourceFolder = PyCompat.Resolve(settings.ApplicationSettings.CobolSourceFolder);
                 var repositoryRoot = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
                 var scope = EstateEvidenceScope.Resolve(settings.ApplicationSettings.CobolSourceFolder,
                     ConversionEligibility.FactsDirectory(repositoryRoot),
