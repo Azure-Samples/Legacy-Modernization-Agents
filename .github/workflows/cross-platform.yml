@@ -61,7 +61,7 @@ jobs:
       - name: REKT preprocessing and dependency export scripts
         run: >-
           dotnet test CobolToQuarkusMigration.Tests -p:CopilotSkipCliDownload=true --nologo
-          --filter "FullyQualifiedName~CobolToQuarkusMigration.Tests.Rekt.PreprocessForRektScriptTests|FullyQualifiedName~CobolToQuarkusMigration.Tests.Doctor.DoctorRektDependencyExportTests"
+          --filter "FullyQualifiedName~CobolToQuarkusMigration.Tests.Rekt.PreprocessForRektScriptTests|FullyQualifiedName~CobolToQuarkusMigration.Tests.Doctor.DoctorRektDependencyExportTests|FullyQualifiedName~CobolToQuarkusMigration.Tests.Doctor.DoctorParserEngineTests.LooseRootProgram_EmitsAloneAndDoesNotResolveCopybooksFromAnEstateFolder"
 
       - name: Starforge parser
         run: |
