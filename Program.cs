@@ -140,7 +140,8 @@ internal static class Program
         programsOption.AddAlias("-programs");
         rootCommand.AddOption(programsOption);
         var dependencyModeOption = new Option<string?>("--dependency-mode",
-            "Dependency policy: strict (default), draft (eligible whole programs), or partial (source-isolated Spring routines; not verified).");
+            "Dependency policy: assisted (default: converts Verified programs and programs with listed assumptions, blocks the rest with reasons), "
+            + "strict (every program must be Verified), draft (eligible whole programs), or partial (source-isolated Spring routines; not verified).");
         rootCommand.AddOption(dependencyModeOption);
 
         var configOption = new Option<string>("--config", () => "Config/appsettings.json", "Path to the configuration file")
@@ -761,6 +762,25 @@ internal static class Program
             // Holds business logic extracted during reverse engineering to be passed into migration
             ReverseEngineeringResult? reverseEngResultForMigration = null;
 
+            // Reverse engineering reads every program and needs complete evidence; an assisted run with
+            // assumptions or blocks converts without it rather than failing before any conversion.
+            if (!skipReverseEngineering && !reverseEngineerOnly && ConversionEligibility.IsAssisted(settings.ConversionSettings))
+            {
+                var preview = ConversionEligibility.Preview(
+                    await fileHelper.ScanDirectoryForCobolFilesAsync(settings.ApplicationSettings.CobolSourceFolder),
+                    Path.GetFullPath(settings.ApplicationSettings.CobolSourceFolder),
+                    ConversionEligibility.FactsDirectory(RepositoryRootLocator.ConfiguredOrCurrentDirectory()),
+                    settings.ConversionSettings);
+                if (!preview.Verified)
+                {
+                    skipReverseEngineering = true;
+                    reuseRe = false;
+                    var notVerified = preview.Programs.Count(program => program.Label != CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedLabels.Verified);
+                    Console.WriteLine($"ℹ️  Skipping reverse engineering: {notVerified} of {preview.Programs.Count} program(s) are not Verified, " +
+                        "and reverse engineering needs complete evidence for every program. Conversion continues in assisted mode.");
+                }
+            }
+
             // Step 1: Run reverse engineering if requested (and not skipped)
             if (!skipReverseEngineering || reverseEngineerOnly)
             {
@@ -1034,6 +1054,9 @@ internal static class Program
                         ? "Source-isolated partial conversion generated — NOT VERIFIED. See partial-tree-plan.json; excluded routines are not implemented."
                         : ConversionEligibility.IsDraft(settings.ConversionSettings)
                         ? "Partial draft generated — NOT VERIFIED. See draft-conversion-plan.json for eligible and blocked programs."
+                        : ConversionEligibility.IsAssisted(settings.ConversionSettings)
+                            && CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedConversionPlan.Load(outputFolder) is { Verified: false } assistedPlan
+                        ? AssistedRunOutcome.Message(assistedPlan)
                         : "Migration process completed successfully."
                     : $"Migration finished with failed validation (exit code {Environment.ExitCode}); inspect the migration report.");
                 Console.WriteLine($"  📊 {(ConversionEligibility.IsDraft(settings.ConversionSettings) ? "Selected-input routing (not converted output)" : "Stats")}: {migrationStats.TotalFiles} files ({migrationStats.DirectFiles} direct, {migrationStats.ChunkedFiles} chunked)");

@@ -246,7 +246,10 @@ public class ChunkedMigrationProcess
             cobolFiles = ConversionEligibility.Select(cobolFiles, _sourceRoot,
                 ConversionEligibility.FactsDirectory(repositoryRoot), outputFolder,
                 _settings.ConversionSettings, _existingDependencyMap);
-            if (ConversionEligibility.IsDraft(_settings.ConversionSettings))
+            if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { } assistedPlan)
+                foreach (var line in AssistedRunOutcome.TerminalSummary(assistedPlan))
+                    _enhancedLogger.ShowWarning(line);
+            if (ConversionEligibility.IsSubset(_settings.ConversionSettings))
             {
                 _existingDependencyMap = null;
                 (smallFiles, largeFiles) = CategorizeBySize(cobolFiles);
@@ -385,7 +388,7 @@ public class ChunkedMigrationProcess
 
             var allFiles = smallFileResults.Concat(assembledFiles).ToList();
             await SaveOutputFilesAsync(allFiles, outputFolder);
-            if (!ConversionEligibility.IsDraft(_settings.ConversionSettings))
+            if (!ConversionEligibility.IsSubset(_settings.ConversionSettings))
                 JclJobGeneration.Run(_settings.JclJobs, cobolSourceFolder, outputFolder, _settings.ApplicationSettings.TargetLanguage, _logger);
 
             if (_settings.ApplicationSettings.TargetLanguage == TargetLanguage.CSharp)
@@ -465,17 +468,28 @@ public class ChunkedMigrationProcess
                 progressCallback?.Invoke(failure, 6, 6, 100);
                 return;
             }
+            var assisted = AssistedRunOutcome.Active(_settings.ConversionSettings);
+            if (assisted is not null)
+            {
+                AssistedRunOutcome.Record(assisted, outputFolder);
+                foreach (var line in AssistedRunOutcome.TerminalSummary(assisted))
+                    _enhancedLogger.ShowWarning(line);
+            }
             _enhancedLogger.ShowDashboardSummary(runId, targetName,
-                ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial — NOT VERIFIED" : "Completed", "Done", 100);
-            var terminalStatus = ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial" : "Completed";
+                ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial — NOT VERIFIED"
+                : assisted is not null ? AssistedRunOutcome.DashboardStatus(assisted) : "Completed", "Done", 100);
+            var terminalStatus = ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial"
+                : assisted is not null ? AssistedRunOutcome.TerminalStatus(assisted) : "Completed";
             await _migrationRepository.CompleteRunAsync(runId, terminalStatus,
-                terminalStatus == "Partial" ? "Draft subset; not verified. See draft-conversion-plan.json." : runType);
+                assisted is { Verified: false } ? AssistedRunOutcome.Message(assisted)
+                : terminalStatus == "Partial" ? "Draft subset; not verified. See draft-conversion-plan.json." : runType);
             AiLoopEvents.Finished(runId, terminalStatus.ToLowerInvariant(), startTime);
 
             _enhancedLogger.ShowSuccess(
                 $"Chunked migration completed: {allFiles.Count} files generated");
 
-            progressCallback?.Invoke(terminalStatus == "Partial" ? "Partial draft — not verified" : "Migration completed successfully", 6, 6, 100);
+            progressCallback?.Invoke(assisted is { Verified: false } ? "Converted with assumptions — not verified"
+                : terminalStatus == "Partial" ? "Partial draft — not verified" : "Migration completed successfully", 6, 6, 100);
         }
         catch (Exception ex)
         {
@@ -853,12 +867,17 @@ public class ChunkedMigrationProcess
         report.AppendLine("## 📊 Chunking Statistics");
         if (ConversionEligibility.IsDraft(_settings.ConversionSettings))
             report.AppendLine("\n> PARTIAL DRAFT — NOT VERIFIED. Results cover only eligible whole programs. Blocked areas have no generated implementation. See draft-conversion-plan.json; routine impact is not measured. JCL entry points are not generated.\n");
+        else if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { Verified: false } assistedPlan)
+            report.AppendLine($"\n> CONVERTED WITH ASSUMPTIONS — NOT VERIFIED. {AssistedRunOutcome.Message(assistedPlan)} Search the code for `// ASSUMPTION:`.\n");
         report.AppendLine($"- **Total Files**: {cobolFiles.Count}");
         report.AppendLine($"- **Chunked Files**: {chunkedResults.Count}");
         report.AppendLine($"- **Total Chunks Processed**: {chunkedResults.Sum(r => r.Result.TotalChunks)}");
         report.AppendLine($"- **Successful Chunks**: {chunkedResults.Sum(r => r.Result.SuccessfulChunks)}");
         report.AppendLine($"- **Failed Chunks**: {chunkedResults.Sum(r => r.Result.FailedChunks)}");
         report.AppendLine();
+
+        if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { } assistedReport)
+            AssistedRunOutcome.AppendReport(assistedReport, report);
 
         // Per-file breakdown
         if (chunkedResults.Any())

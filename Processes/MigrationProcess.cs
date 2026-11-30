@@ -306,7 +306,10 @@ public class MigrationProcess
             cobolFiles = ConversionEligibility.Select(cobolFiles, sourceRoot,
                 ConversionEligibility.FactsDirectory(repositoryRoot), javaOutputFolder,
                 _settings.ConversionSettings, _existingDependencyMap);
-            if (ConversionEligibility.IsDraft(_settings.ConversionSettings))
+            if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { } assistedPlan)
+                foreach (var line in AssistedRunOutcome.TerminalSummary(assistedPlan))
+                    _enhancedLogger.ShowWarning(line);
+            if (ConversionEligibility.IsSubset(_settings.ConversionSettings))
             {
                 _existingDependencyMap = null;
                 PromptLoader.CodebaseProfile = PromptLoader.GenerateCodebaseProfile(cobolFiles);
@@ -471,7 +474,7 @@ public class MigrationProcess
             // on to use, which on a measured run accounted for 1028 of 1140 compiler errors. The
             // usings and package references are read out of the generated code and written beside
             // it, so the folder can be built without one being written by hand.
-            if (!ConversionEligibility.IsDraft(_settings.ConversionSettings))
+            if (!ConversionEligibility.IsSubset(_settings.ConversionSettings))
                 JclJobGeneration.Run(_settings.JclJobs, cobolSourceFolder, javaOutputFolder, targetLang, _logger);
 
             if (targetLang == TargetLanguage.CSharp)
@@ -573,21 +576,33 @@ public class MigrationProcess
                 progressCallback?.Invoke(failure, totalSteps, totalSteps);
                 return;
             }
+            var assisted = AssistedRunOutcome.Active(_settings.ConversionSettings);
+            if (assisted is not null)
+            {
+                AssistedRunOutcome.Record(assisted, javaOutputFolder);
+                foreach (var line in AssistedRunOutcome.TerminalSummary(assisted))
+                    _enhancedLogger.ShowWarning(line);
+            }
             _enhancedLogger.ShowSuccess(ConversionEligibility.IsDraft(_settings.ConversionSettings)
-                ? "Partial draft generated — NOT VERIFIED; see draft-conversion-plan.json." : "Migration process completed successfully!");
+                ? "Partial draft generated — NOT VERIFIED; see draft-conversion-plan.json."
+                : assisted is not null ? AssistedRunOutcome.Message(assisted) : "Migration process completed successfully!");
             _enhancedLogger.ShowDashboardSummary(runId, targetName,
-                ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "PARTIAL — NOT VERIFIED" : "COMPLETED", "Finished", 100);
+                ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "PARTIAL — NOT VERIFIED"
+                : assisted is not null ? AssistedRunOutcome.DashboardStatus(assisted) : "COMPLETED", "Finished", 100);
 
             var totalTime = DateTime.UtcNow - startTime;
             _enhancedLogger.LogBehindTheScenes("MIGRATION", "COMPLETION",
                 $"Total migration completed in {totalTime.TotalSeconds:F1} seconds");
             _logger.LogInformation("Total migration time: {TotalTime}", totalTime);
-            var terminalStatus = ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial" : "Completed";
-            await _migrationRepository.CompleteRunAsync(runId, terminalStatus,
-                terminalStatus == "Partial" ? "Draft subset; not verified. See draft-conversion-plan.json." : runType);
+            var terminalStatus = ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial"
+                : assisted is not null ? AssistedRunOutcome.TerminalStatus(assisted) : "Completed";
+            var terminalMessage = assisted is { Verified: false } ? AssistedRunOutcome.Message(assisted)
+                : terminalStatus == "Partial" ? "Draft subset; not verified. See draft-conversion-plan.json." : runType;
+            await _migrationRepository.CompleteRunAsync(runId, terminalStatus, terminalMessage);
             AiLoopEvents.Finished(runId, terminalStatus.ToLowerInvariant(), startTime);
 
-            progressCallback?.Invoke(terminalStatus == "Partial" ? "Partial draft — not verified" : "Migration completed successfully", totalSteps, totalSteps);
+            progressCallback?.Invoke(assisted is { Verified: false } ? "Converted with assumptions — not verified"
+                : terminalStatus == "Partial" ? "Partial draft — not verified" : "Migration completed successfully", totalSteps, totalSteps);
         }
         catch (Exception ex)
         {
@@ -650,12 +665,17 @@ public class MigrationProcess
         report.AppendLine("## 📊 Migration Overview");
         if (ConversionEligibility.IsDraft(_settings.ConversionSettings))
             report.AppendLine("\n> PARTIAL DRAFT — NOT VERIFIED. Results cover only eligible whole programs. Blocked areas have no generated implementation. See draft-conversion-plan.json; routine impact is not measured. JCL entry points are not generated.\n");
+        else if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { Verified: false } assistedPlan)
+            report.AppendLine($"\n> CONVERTED WITH ASSUMPTIONS — NOT VERIFIED. {AssistedRunOutcome.Message(assistedPlan)} Search the code for `// ASSUMPTION:`.\n");
         report.AppendLine($"- **Source Files**: {cobolFiles.Count} COBOL files");
         report.AppendLine($"- **Generated Files**: {generatedFiles.Count} {langName} files");
         report.AppendLine($"- **Dependencies Found**: {dependencyMap.Dependencies.Count}");
         report.AppendLine($"- **Copybooks Analyzed**: {dependencyMap.Metrics.TotalCopybooks}");
         report.AppendLine($"- **Average Dependencies per Program**: {dependencyMap.Metrics.AverageDependenciesPerProgram:F1}");
         report.AppendLine();
+
+        if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { } assistedReport)
+            AssistedRunOutcome.AppendReport(assistedReport, report);
 
         // Report unusable files without discarding successful conversions.
         var brokenFiles = new List<(string cobol, string javaPath, string reason)>();
