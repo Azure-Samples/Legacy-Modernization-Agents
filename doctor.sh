@@ -3282,7 +3282,8 @@ rekt_cics_resources_for() {
 }
 
 # Db2 table declarations follow the estate: an explicit REKT_SQL_DECLARATIONS wins ("none" turns them
-# off); otherwise the estate's non-program members holding EXEC SQL DECLARE ... TABLE are used.
+# off); otherwise the estate's non-program members holding EXEC SQL DECLARE ... TABLE or CREATE TABLE DDL
+# (.sql/.ddl files, SPUFI input, JCL instream data) are used. A DECLARE TABLE wins over DDL for the same table.
 rekt_sql_declarations_for() {
     local estate="$1" dir="$1" prefix="/source/$1/"
     if [[ "${REKT_SQL_DECLARATIONS+x}" == x ]]; then
@@ -3295,7 +3296,7 @@ rekt_sql_declarations_for() {
         return 0
     fi
     (cd "$REPO_ROOT/source/$dir" && find . -path '*/.*' -prune -o -type f -print0 \
-        | xargs -0 grep -liE 'EXEC[[:space:]]+SQL[[:space:]]+DECLARE[[:space:]]+[^[:space:]]+[[:space:]]+TABLE' 2>/dev/null \
+        | xargs -0 grep -liE 'EXEC[[:space:]]+SQL[[:space:]]+DECLARE[[:space:]]+[^[:space:]]+[[:space:]]+TABLE|CREATE[[:space:]]+(GLOBAL[[:space:]]+TEMPORARY[[:space:]]+)?TABLE([[:space:]]|$)' 2>/dev/null \
         | while IFS= read -r file; do
             grep -qiE 'PROCEDURE[[:space:]]+DIVISION' "$file" || printf '%s\n' "$file"
         done | LC_ALL=C sort | sed "s|^\./|$prefix|" | paste -sd: -)

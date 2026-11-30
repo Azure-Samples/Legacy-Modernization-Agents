@@ -11,8 +11,8 @@ namespace Starforge.Cobol.Native;
 // it may statically CALL); CopybookRoot is the folder copybooks resolve from. Profile is the target-port
 // profile whose runtimeContracts document CALL targets that have no COBOL source. CicsDefinitions are the
 // region's resource definitions (DFHCSDUP extracts or resourceDefinitions YAML) and VsamDefinitions the JCL whose
-// IDCAMS steps define the clusters behind CICS files. SqlDeclarations are members holding DECLARE TABLE
-// statements the programs use without INCLUDE-ing them. PlatformContracts is the platform replacement profile the
+// IDCAMS steps define the clusters behind CICS files. SqlDeclarations are members holding DECLARE TABLE or CREATE
+// TABLE statements the programs use without INCLUDE-ing them. PlatformContracts is the platform replacement profile the
 // staged DFHAID/DFHBMSCA projections were generated from; without it the projection's own sidecar names it.
 // CommareaClosure is the estate's COMMAREA closure, built from every program's commareaInventory.
 public sealed record NativeExportOptions(

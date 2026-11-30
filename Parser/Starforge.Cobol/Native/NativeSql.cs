@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Starforge.Cobol.Exec;
 using Starforge.Cobol.Lexing;
 using Starforge.Cobol.Semantics;
@@ -9,10 +11,11 @@ namespace Starforge.Cobol.Native;
 // The target-port profile fields an SQL relation qualification cites.
 internal sealed record SqlProfile(string Path, string Sha256, string Name, string Kind, string? Schema);
 
-// One DECLARE TABLE parsed from an explicit SQL catalog file (a member no program COPYs or INCLUDEs).
-internal sealed record SqlCatalogDeclaration(string Name, JsonObject Node, string Path, string Sha256);
+// One table declaration from an explicit SQL catalog file (a member no program COPYs or INCLUDEs): a DECLARE TABLE,
+// or a CREATE TABLE when Created is set; Line is where the statement starts.
+internal sealed record SqlCatalogDeclaration(string Name, JsonObject Node, string Path, string Sha256, bool Created = false, int Line = 0);
 
-internal sealed class SqlCatalog
+internal sealed partial class SqlCatalog
 {
     private readonly List<SqlCatalogDeclaration> _declarations;
 
@@ -20,45 +23,62 @@ internal sealed class SqlCatalog
 
     public IReadOnlyList<SqlCatalogDeclaration> Declarations => _declarations;
 
-    // Each file goes through the same front end as programs, so its declarations are Starforge parse trees
-    // rooted in the catalog file; a declaration whose range cannot be bound is left out.
+    // DECLARE TABLE goes through the same front end as programs, so its declarations are Starforge parse trees
+    // rooted in the catalog file; a declaration whose range cannot be bound is left out. DDL is read by SqlDdl.
     public static SqlCatalog Load(CobolFrontEnd frontEnd, IEnumerable<string> paths)
     {
         var declarations = new List<SqlCatalogDeclaration>();
         foreach (var path in paths.Select(Path.GetFullPath).Distinct(StringComparer.Ordinal).OrderBy(p => p, StringComparer.Ordinal))
         {
-            var result = frontEnd.Process(path);
-            var roots = new SyntaxRoots(result);
             var sha = NativeSyntax.FileSha256(path);
-            var tokens = result.Tokens;
-            for (var i = 0; i < tokens.Count; i++)
+            var text = Encoding.Latin1.GetString(File.ReadAllBytes(path));
+            if (ExecSql().IsMatch(text))
             {
-                if (tokens[i].Kind != TokenKind.ExecBlock
-                    || (result.ParsedExecs.TryGetValue(i, out var parsed) ? parsed : ExecParser.Parse(tokens, i)) is not SqlStatement
-                    {
-                        Status: ExecStatus.Parsed, StatementKind: SqlStatementKind.DeclareTable,
-                    } sql)
-                {
-                    continue;
-                }
+                Declared(frontEnd, path, sha, declarations);
+            }
 
-                var problems = roots.Problems.Count;
-                try
-                {
-                    var tree = NativeSql.Tree(roots, tokens.Text(i), tokens[i].Start, sql);
-                    if (roots.Problems.Count == problems && tree.Declaration is { } node && tree.Declared is { } name)
-                    {
-                        declarations.Add(new SqlCatalogDeclaration(name, node, path, sha));
-                    }
-                }
-                catch (NativeSql.Problem)
-                {
-                }
+            if (SqlDdl.Mentions(text))
+            {
+                declarations.AddRange(SqlDdl.Read(path, text).Select(t => new SqlCatalogDeclaration(t.Name, t.Node, path, sha, Created: true, t.Line)));
             }
         }
 
         return new SqlCatalog(declarations);
     }
+
+    private static void Declared(CobolFrontEnd frontEnd, string path, string sha, List<SqlCatalogDeclaration> declarations)
+    {
+        var result = frontEnd.Process(path);
+        var roots = new SyntaxRoots(result);
+        var tokens = result.Tokens;
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            if (tokens[i].Kind != TokenKind.ExecBlock
+                || (result.ParsedExecs.TryGetValue(i, out var parsed) ? parsed : ExecParser.Parse(tokens, i)) is not SqlStatement
+                {
+                    Status: ExecStatus.Parsed, StatementKind: SqlStatementKind.DeclareTable,
+                } sql)
+            {
+                continue;
+            }
+
+            var problems = roots.Problems.Count;
+            try
+            {
+                var tree = NativeSql.Tree(roots, tokens.Text(i), tokens[i].Start, sql);
+                if (roots.Problems.Count == problems && tree.Declaration is { } node && tree.Declared is { } name)
+                {
+                    declarations.Add(new SqlCatalogDeclaration(name, node, path, sha));
+                }
+            }
+            catch (NativeSql.Problem)
+            {
+            }
+        }
+    }
+
+    [GeneratedRegex(@"EXEC\s+SQL\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ExecSql();
 }
 
 // EXEC SQL blocks as native EXEC_SQL statements. syntax is the statement's flat token list; semanticSyntax
@@ -228,38 +248,72 @@ internal sealed class NativeSql
         }
     }
 
-    // A relation binds to the program's own DECLARE TABLE, else to an explicit catalog declaration; either may
-    // spell it schema-qualified when the schema is the profile's default SQL schema.
+    // A relation binds to the program's own DECLARE TABLE, else to an explicit catalog DECLARE TABLE, else to a catalog
+    // CREATE TABLE; any may spell it schema-qualified when the schema is the profile's default SQL schema.
     private JsonObject Relation(JsonObject binding, string name, Dictionary<(SqlStatementKind, string), List<JsonObject>> declarations)
     {
         var qualified = _profile?.Schema is { Length: > 0 } schema && !name.Contains('.') ? schema + "." + name : null;
         if (Single(declarations, SqlStatementKind.DeclareTable, name) is { } own)
         {
             binding["definitionSyntax"] = own.DeepClone();
-            return binding;
+            return Noted(binding, name, qualified, own);
         }
 
         if (qualified is not null && Single(declarations, SqlStatementKind.DeclareTable, qualified) is { } ownQualified)
         {
             binding["definitionSyntax"] = ownQualified.DeepClone();
             binding["qualification"] = Qualification();
-            return binding;
+            return Noted(binding, name, qualified, ownQualified);
         }
 
-        var exact = _catalog.Declarations.Where(d => d.Name == name).ToList();
-        var matches = exact.Count > 0 || qualified is null ? exact : _catalog.Declarations.Where(d => d.Name == qualified).ToList();
-        if (matches.Count != 1)
-        {
-            throw new Problem((matches.Count == 0 ? "relation:" : "relation-ambiguous:") + name);
-        }
-
+        var (match, exact) = Catalog(name, qualified, created: false) ?? Catalog(name, qualified, created: true)
+            ?? throw new Problem("relation:" + name);
         binding["definitionScope"] = "explicit-sql-catalog";
-        binding["definitionSyntax"] = matches[0].Node.DeepClone();
-        binding["sourcePath"] = matches[0].Path;
-        binding["sourceSha256"] = matches[0].Sha256;
-        if (exact.Count == 0)
+        binding["definitionSyntax"] = match.Node.DeepClone();
+        binding["sourcePath"] = match.Path;
+        binding["sourceSha256"] = match.Sha256;
+        if (!exact)
         {
             binding["qualification"] = Qualification();
+        }
+
+        return match.Created ? binding : Noted(binding, name, qualified, match.Node);
+    }
+
+    // The exact name wins over the profile-qualified one. Several members that create the same table with the same
+    // columns (a DDL file and the job that runs it) are one table, bound to the first by path.
+    private (SqlCatalogDeclaration Match, bool Exact)? Catalog(string name, string? qualified, bool created)
+    {
+        var pool = _catalog.Declarations.Where(d => d.Created == created).ToList();
+        var exact = pool.Where(d => d.Name == name).ToList();
+        var matches = exact.Count > 0 || qualified is null ? exact : pool.Where(d => d.Name == qualified).ToList();
+        if (matches.Count == 0)
+        {
+            return null;
+        }
+
+        if (matches.Count > 1 && !(created && matches.Skip(1).All(m => SqlDdl.SameColumns(m.Node, matches[0].Node))))
+        {
+            throw new Problem("relation-ambiguous:" + name);
+        }
+
+        return (matches[0], exact.Count > 0);
+    }
+
+    // A DECLARE TABLE wins over CREATE TABLE DDL for the same table; where their columns differ the binding says so,
+    // without blocking, so the evidence shows which one the conversion used.
+    private JsonObject Noted(JsonObject binding, string name, string? qualified, JsonObject declare)
+    {
+        var declared = References(declare, null).Where(r => (string?)r["role"] == "declaration").Select(r => (string?)r["name"]).FirstOrDefault();
+        var conflicts = _catalog.Declarations
+            .Where(d => d.Created && (d.Name == name || d.Name == qualified || d.Name == declared))
+            .Select(d => SqlDdl.Conflict(name, declare, d.Node, d.Path, d.Line))
+            .OfType<string>()
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (conflicts.Count > 0)
+        {
+            binding["declarationConflicts"] = new JsonArray(conflicts.Select(c => (JsonNode)JsonValue.Create(c)!).ToArray());
         }
 
         return binding;
@@ -483,7 +537,7 @@ internal sealed class NativeSql
             .ToList();
     }
 
-    private static IEnumerable<string> Leaves(JsonNode? node)
+    internal static IEnumerable<string> Leaves(JsonNode? node)
     {
         if (node is not JsonObject obj)
         {

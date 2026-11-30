@@ -53,7 +53,7 @@ Good things to show: the CICS transaction and screen map in Estate Mission Contr
 
 ## AWS CardDemo
 
-Copy the whole `app/` folder. Each subfolder (`cbl`, `cpy`, `bms`, `jcl`, `csd` and the Db2, IMS and MQ variants) is picked up automatically, and the CICS CSD files, Db2 DCLGEN members and IDCAMS VSAM definitions are found without settings.
+Copy the whole `app/` folder. Each subfolder (`cbl`, `cpy`, `bms`, `jcl`, `csd` and the Db2, IMS and MQ variants) is picked up automatically, and the CICS CSD files, Db2 DCLGEN members, Db2 `CREATE TABLE` DDL and IDCAMS VSAM definitions are found without settings.
 
 ```bash
 git clone --depth 1 https://github.com/aws-samples/aws-mainframe-modernization-carddemo /tmp/carddemo

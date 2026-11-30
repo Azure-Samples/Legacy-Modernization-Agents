@@ -184,6 +184,13 @@ public static partial class RektEvidence
             (native, definitions) = NativeBindings(exportDocument, sourceRoot, relativePath, stagingRoot, parserSourceRoot, errors,
                 dependencyProfile, sqlDeclarations);
             result["definitions"] = definitions;
+            // A DECLARE TABLE that differs from CREATE TABLE DDL for the same table is reported, not blocking.
+            var conflicts = Items(exportDocument, "dependencyDialectStatements")
+                .SelectMany(statement => Items(statement, "resourceBindings"))
+                .SelectMany(binding => Items(binding, "declarationConflicts"))
+                .Select(item => item is JsonValue value && value.TryGetValue<string>(out var note) ? note : null)
+                .OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            if (conflicts.Count > 0) result["sqlDeclarationConflicts"] = ToArray(conflicts);
             var (closureDefinitions, closureProblem) = CommareaClosureBindings(exportDocument!, outputRoot, relativePath);
             foreach (var definition in closureDefinitions) definitions.Add(definition);
             if (closureProblem is not null) errors.Add(closureProblem);

@@ -57,12 +57,12 @@ public sealed class NativeExportTests : IDisposable
         _estate.Write("src/MAIN.cbl", lines.ToArray());
     }
 
-    private JsonObject Export(bool profile = false, string? closure = null) => NativeExporter.Export(new NativeExportOptions(
+    private JsonObject Export(bool profile = false, string? closure = null, IReadOnlyList<string>? sql = null) => NativeExporter.Export(new NativeExportOptions(
         ProgramPath,
         Path.Join(_estate.Root, "src"),
         ProfilePath: profile ? Path.Join(_estate.Root, "profile.json") : null,
         CicsDefinitions: [Path.Join(_estate.Root, "defs.csd")],
-        SqlDeclarations: [Path.Join(_estate.Root, "decl", "CONTDECL.cpy")],
+        SqlDeclarations: sql ?? [Path.Join(_estate.Root, "decl", "CONTDECL.cpy")],
         CommareaClosure: closure));
 
     private static List<string> Diagnostics(JsonObject document) =>
@@ -456,6 +456,49 @@ public sealed class NativeExportTests : IDisposable
         Main([Fixed.A("01 WS-ID PIC X(8).")], ["EXEC SQL DELETE FROM OTHERTAB WHERE ID = :WS-ID END-EXEC.", "GOBACK."]);
 
         Diagnostics(Export()).Should().Equal("starforge-unsupported:sql:DELETE:relation:OTHERTAB");
+    }
+
+    private void DeleteFrom(string table) =>
+        Main([Fixed.A("01 WS-ID PIC X(8).")], [$"EXEC SQL DELETE FROM {table} WHERE ID = :WS-ID END-EXEC.", "GOBACK."]);
+
+    [Fact]
+    public void SqlDelete_BindsACreateTableFromJclDdl()
+    {
+        DeleteFrom("ORDERS");
+        var ddl = _estate.Write("jcl/DDL.jcl", "//DDL  EXEC PGM=IKJEFT01", "//SYSIN DD *", "  CREATE TABLE <DBID>.orders", "   ( ID CHAR(8) NOT NULL );", "/*");
+
+        var document = Export(sql: [ddl]);
+
+        Diagnostics(document).Should().BeEmpty();
+        var relation = Bindings(Statement(document, "DELETE"), "SQL_RELATION").Single();
+        ((string)relation["sourcePath"]!).Should().Be(ddl);
+        ((string)relation["definitionSyntax"]!["node"]!).Should().Be("SqlDeclareTable");
+        relation.ContainsKey("declarationConflicts").Should().BeFalse();
+    }
+
+    [Fact]
+    public void SqlDelete_PrefersDeclareTable_AndNotesADifferingCreateTable()
+    {
+        DeleteFrom("CONTROL");
+        var ddl = _estate.Write("ddl/CONTROL.ddl", "CREATE TABLE CONTROL (ID CHAR(10) NOT NULL);");
+
+        var relation = Bindings(Statement(Export(sql: [Path.Join(_estate.Root, "decl", "CONTDECL.cpy"), ddl]), "DELETE"), "SQL_RELATION").Single();
+
+        ((string)relation["sourcePath"]!).Should().EndWith("CONTDECL.cpy");
+        relation["declarationConflicts"]!.AsArray().Select(n => (string)n!).Should()
+            .Equal("CONTROL: DECLARE TABLE differs from CREATE TABLE at CONTROL.ddl:1: column ID CHAR(8) vs CHAR(10)");
+    }
+
+    [Fact]
+    public void SqlDelete_CreateTablesThatDisagree_AreAmbiguous_AndOnesThatAgreeAreOneTable()
+    {
+        DeleteFrom("PROD.ORDERS");
+        var first = _estate.Write("ddl/A.ddl", "CREATE TABLE PROD.ORDERS (ID CHAR(8) NOT NULL);");
+        var same = _estate.Write("ddl/B.sql", "CREATE TABLE PROD.ORDERS (ID CHARACTER(08) NOT NULL WITH DEFAULT) IN DB.TS;");
+        var other = _estate.Write("ddl/C.sql", "CREATE TABLE PROD.ORDERS (ID CHAR(9) NOT NULL);");
+
+        ((string)Bindings(Statement(Export(sql: [same, first]), "DELETE"), "SQL_RELATION").Single()["sourcePath"]!).Should().Be(first);
+        Diagnostics(Export(sql: [first, other])).Should().Equal("starforge-unsupported:sql:DELETE:relation-ambiguous:PROD.ORDERS");
     }
 
     private static readonly string[] CursorStorage =

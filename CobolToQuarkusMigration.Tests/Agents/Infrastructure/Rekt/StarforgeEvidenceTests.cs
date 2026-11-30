@@ -226,6 +226,51 @@ public sealed class StarforgeEvidenceTests : RektEvidenceFixture
         Problems(Gate(sqlDeclarations: catalog)).Should().BeEmpty();
     }
 
+    private const string DdlJob = """
+        //DDL      EXEC PGM=IKJEFT01
+        //SYSTSIN  DD *
+          RUN PROGRAM(DSNTIAD) PLAN(DSNTIA13)
+        /*
+        //SYSIN    DD *
+          CREATE TABLE <DBID>.control                   -- placeholder schema
+                 ( id   CHAR(10) NOT NULL WITH DEFAULT,
+                   PRIMARY KEY (id) )
+                 IN <DBID>.TS01 ;
+        /*
+        """;
+
+    [Fact]
+    public void SqlRelationBoundToCreateTableInJcl_IsComplete()
+    {
+        Write("estate/PROG.cbl", SqlProgram + "\n");
+        var job = Write("jcl/DDL.jcl", DdlJob + "\n");
+        var document = Export([job]);
+        var binding = Objects(FirstStatement(document, "DELETE")["resourceBindings"])
+            .Single(item => (string?)item["kind"] == "SQL_RELATION");
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        ((string?)binding["sourcePath"]).Should().Be(job);
+        var evidence = Gate(sqlDeclarations: job);
+        Problems(evidence).Should().BeEmpty();
+        Objects(evidence["definitions"]).Should().Contain(item => (string?)item["kind"] == "SQL_DECLARATION" && (string?)item["name"] == "CONTROL");
+        evidence.ContainsKey("sqlDeclarationConflicts").Should().BeFalse();
+    }
+
+    [Fact]
+    public void DeclareTableThatDiffersFromCreateTable_IsUsed_AndTheEvidenceSaysSo()
+    {
+        Write("estate/PROG.cbl", SqlProgram + "\n");
+        var catalog = Write("sql/CONTROL.cpy", SqlCatalog + "\n");
+        var job = Write("jcl/DDL.jcl", DdlJob + "\n");
+        Export([catalog, job]);
+
+        var evidence = Gate(sqlDeclarations: catalog + Path.PathSeparator + job);
+
+        Problems(evidence).Should().BeEmpty();
+        Strings(evidence["sqlDeclarationConflicts"]).Should()
+            .Equal("CONTROL: DECLARE TABLE differs from CREATE TABLE at DDL.jcl:6: column ID CHAR(8) vs CHAR(10)");
+    }
+
     [Fact]
     public void SqlCatalogThatIsNotConfigured_IsRejected()
     {

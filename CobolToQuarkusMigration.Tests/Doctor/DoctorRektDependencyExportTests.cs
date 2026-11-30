@@ -168,14 +168,18 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         Write("source/bank-of-z/cobol/INLINE.cbl", "       WORKING-STORAGE SECTION.\n" + declare + "       PROCEDURE DIVISION.\n");
         Write("source/bank-of-z/copy/CURSOR.cpy", "           EXEC SQL DECLARE C1 CURSOR FOR SELECT 1 END-EXEC.\n");
         Write("source/bank-of-z/.preprocessed/ACCDB2.cpy", declare);
+        Write("source/bank-of-z/ddl/ORDERS.ddl", "create table orders (id int);\n");
+        Write("source/bank-of-z/jcl/DB2CRE.jcl", "//SYSIN DD *\n  CREATE   TABLE <DBID>.policy\n   ( id INT );\n/*\n");
+        Write("source/bank-of-z/jcl/SPACE.jcl", "//SYSIN DD *\n  CREATE TABLESPACE TS1 IN DB1;\n/*\n");
+        Write("source/bank-of-z/cobol/MAKER.cbl", "           EXEC SQL CREATE TABLE T (A INT) END-EXEC.\n       PROCEDURE DIVISION.\n");
         Write("source/other/copy/PLAIN.cpy", "       01 X PIC X.\n");
         var env = DoctorFixture.ScrubbedEnvironment();
         env["REPO_ROOT"] = DoctorFixture.Posix(Root);
         const string each = "\nfor estate in bank-of-z other .all .root missing; do echo \"[$(rekt_sql_declarations_for \"$estate\")]\"; done";
+        const string found = "[/source/bank-of-z/db2/ACCDB2.cpy:/source/bank-of-z/db2/dclgen/CUSTDB2.dcl"
+            + ":/source/bank-of-z/ddl/ORDERS.ddl:/source/bank-of-z/jcl/DB2CRE.jcl]";
 
-        Bash(env, function + each).Should().Equal(
-            "[/source/bank-of-z/db2/ACCDB2.cpy:/source/bank-of-z/db2/dclgen/CUSTDB2.dcl]", "[]",
-            "[/source/bank-of-z/db2/ACCDB2.cpy:/source/bank-of-z/db2/dclgen/CUSTDB2.dcl]", "[]", "[]");
+        Bash(env, function + each).Should().Equal(found, "[]", found, "[]", "[]");
 
         env["REKT_SQL_DECLARATIONS"] = "/source/bank-of-z/db2/ACCDB2.cpy";
         Bash(env, function + each).Should().AllBe("[/source/bank-of-z/db2/ACCDB2.cpy]");
@@ -310,6 +314,25 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         foreach (var item in bound)
             DoctorFixture.ShouldBeSamePath(item["path"]!.GetValue<string>(),
                 DoctorFixture.RealPath(declarations.Single(path => path.Contains(item["name"]!.GetValue<string>(), StringComparison.Ordinal))));
+    }
+
+    [Fact]
+    public void Doctor_BindsADb2TableDeclaredOnlyByCreateTableInJcl()
+    {
+        Write(Relative, Program("PROG", "           EXEC SQL DELETE FROM ACCOUNT WHERE ID = :WS-ID END-EXEC.\n")
+            .Replace("WORKING-STORAGE SECTION.\n", "WORKING-STORAGE SECTION.\n       01 WS-ID PIC X(8).\n"));
+        var job = Write("estate/jcl/DB2CRE.jcl", "//DB2CRE JOB\n//S1 EXEC PGM=IKJEFT01\n//SYSIN DD *\n"
+            + "  CREATE TABLE <DBID>.account\n   ( id CHAR(8) NOT NULL WITH DEFAULT, PRIMARY KEY (id) ) IN <DBID>.TS1 ;\n/*\n");
+
+        var (current, exports) = RunDoctor(callee: false);
+
+        current["exportExitCode"]!.GetValue<int>().Should().Be(0, File.ReadAllText(Path.Join(RektOutput, Relative + ".parse.log")));
+        DoctorFixture.ShouldBeSamePath(DoctorFixture.After(exports.Should().ContainSingle().Which, "--sql-declarations"), job);
+        current["coverage"]!["EXEC_SQL"]!.GetValue<string>().Should().Be("complete");
+        var bound = current["definitions"]!.AsArray().Select(item => item!.AsObject())
+            .Should().ContainSingle(item => item["kind"]!.GetValue<string>() == "SQL_DECLARATION").Which;
+        bound["name"]!.GetValue<string>().Should().Be("ACCOUNT");
+        DoctorFixture.ShouldBeSamePath(bound["path"]!.GetValue<string>(), DoctorFixture.RealPath(job));
     }
 
     [Fact]
