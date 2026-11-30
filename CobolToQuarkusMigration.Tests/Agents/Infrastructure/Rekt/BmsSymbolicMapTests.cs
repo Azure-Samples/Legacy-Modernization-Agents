@@ -215,6 +215,19 @@ public sealed class BmsSymbolicMapTests : IDisposable
     }
 
     [Fact]
+    public void QuoteInTheRemarkAfterAClosedOperand_KeepsTheLayoutComplete()
+    {
+        File.WriteAllText(Path.Join(_source, "bms", "ordset.bms"),
+            Mapset.Replace(Card("         DFHMDF POS=(1,1),LENGTH=7,INITIAL='ORDMAP '"),
+                Card("         DFHMDF POS=(1,1),LENGTH=7,INITIAL='ORDMAP '    '")));
+
+        var result = RunCli();
+
+        PyJson.Str(Json(Path.Join(_out, "ORDSET.cpy.bms-layout.json"))["status"]).Should().Be("complete");
+        result.StdErr.Should().NotContain("remains partial");
+    }
+
+    [Fact]
     public void RealCopybookInSource_Wins()
     {
         Directory.CreateDirectory(Path.Join(_source, "cpy"));
