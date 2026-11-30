@@ -114,6 +114,10 @@ source/*
 *.mfs
 *.MFS
 !tools/system-copybooks/*.cpy
+# The project's own MIT demo estate (no third-party code). Exact folders only.
+!samples/quickstart/cbl/*.cbl
+!samples/quickstart/cpy/*.cpy
+!samples/quickstart/jcl/*.jcl
 
 # Other places estate code is commonly staged
 cobol-source/

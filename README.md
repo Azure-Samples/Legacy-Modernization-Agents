@@ -114,6 +114,8 @@ The wizard asks for the provider, credentials, models and the Neo4j password, an
 cp -r /path/to/your/cobol/* source/
 ```
 
+**No estate at hand?** Start with the bundled demo: `cp -R samples/quickstart source/quickstart`. It is a small MIT-licensed batch estate that Starforge reads fully. The [demo guide](docs/demo-guide.md) also explains how to copy IBM Bank-of-Z and AWS CardDemo from their own repositories.
+
 #### 3. Scan the source
 
 ```bash
@@ -437,6 +439,7 @@ Values load in the order `appsettings.json` → `ai-config.local.env` → enviro
 | [Bundled system copybooks](docs/bundled-system-copybooks.md) | SQLCA/SQLDA parser inputs supplied when the source has none, with provenance |
 | [Explicit platform replacement contracts](docs/platform-replacement-contracts.md) | Replacing a platform service explicitly, without redistributing its SDK copybooks |
 | [Teach the parser](docs/teach-the-parser.md) | Teaching Starforge site words with your own AI endpoint; rules stay local |
+| [Demo guide](docs/demo-guide.md) | The bundled quickstart estate, and how to copy IBM Bank-of-Z and AWS CardDemo for a demo |
 | [Bank-of-Z source corrections](docs/bank-of-z-source-corrections.md) | Corrections applied to the Bank-of-Z demonstration estate |
 | [Keeping estate data private](docs/keeping-estate-data-private.md) | Git ignores, the pre-commit guard and local estate rules |
 | [Azure AD / Entra ID Authentication Guide](docs/az-login-auth-guide.md) | Keyless auth setup |

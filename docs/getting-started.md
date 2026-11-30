@@ -134,6 +134,8 @@ Legacy-Modernization-Agents/
 │   ├── NIGHTLY.jcl            # JCL jobs
 │   └── PAYPROC.proc           # catalogued procedures / INCLUDE members
 │
+├── samples/quickstart/        # MIT demo estate: cp -R samples/quickstart source/quickstart
+│
 ├── output/                    # ⬅️ GENERATED CODE APPEARS HERE
 │   ├── java/                  # Java Quarkus output (+ <root>/jobs/ from JCL)
 │   │   └── com/example/generated/
@@ -149,7 +151,7 @@ Legacy-Modernization-Agents/
 ```
 
 **Workflow:**
-1. Drop COBOL files (`.cbl`, `.cpy`) and any JCL (`.jcl`, `.proc`, `.prc`, `.inc`) into `source/`
+1. Drop COBOL files (`.cbl`, `.cpy`) and any JCL (`.jcl`, `.proc`, `.prc`, `.inc`) into `source/`, or copy the demo estate (see the [demo guide](demo-guide.md))
 2. Run `./doctor.sh rekt-full` to parse the COBOL and JCL before converting
 3. Run `./doctor.sh run`
 4. Choose target language (Java or C#)

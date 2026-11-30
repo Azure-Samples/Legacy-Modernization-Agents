@@ -30,8 +30,9 @@ case "${1:-}" in
     *) echo "Unknown option: $1" >&2; exit 2 ;;
 esac
 
-# The shipped system copybooks are public by design; source/ ships empty.
-ALLOWED_SOURCE='^tools/system-copybooks/[^/]+\.cpy$'
+# The shipped system copybooks are public by design, and samples/quickstart is the project's
+# own MIT demo estate; source/ ships empty.
+ALLOWED_SOURCE='^(tools/system-copybooks/[^/]+\.cpy|samples/quickstart/(cbl|cpy|jcl)/[^/]+\.(cbl|cpy|jcl))$'
 MAINFRAME_EXT='\.(cbl|cpy|cob|cobol|jcl|prc|bms|csd|ims|dbd|psb|mfs)$'
 
 if [[ "$MODE" == "staged" ]]; then

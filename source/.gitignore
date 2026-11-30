@@ -1,4 +1,5 @@
-# Put the estate to convert here (for the demo: bank-of-z/ and carddemo/).
+# Put the estate to convert here (for a first try: cp -R samples/quickstart source/quickstart;
+# for Bank-of-Z and CardDemo see docs/demo-guide.md).
 # Nothing in this folder is committed except this file and .gitkeep.
 *
 !.gitignore
