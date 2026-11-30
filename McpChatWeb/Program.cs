@@ -357,6 +357,10 @@ app.MapGet("/api/chat/settings", () =>
 	return Results.Ok(new { options.MaxHistoryMessages, options.MaxSavedConversations });
 });
 
+const string NoMigrationRunsChatAnswer =
+	"There are no migration runs yet, so there is nothing to answer from. "
+	+ "Start one with `./doctor.sh run` (full migration) or `./doctor.sh reverse-eng` (analysis only), then ask again.";
+
 app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, CancellationToken cancellationToken) =>
 {
 	if (string.IsNullOrWhiteSpace(request.Prompt))
@@ -420,9 +424,7 @@ app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, Cancella
 		var targetRunId = await RunResolver.ResolveAsync(request.Prompt, GetMigrationDbPath(), cancellationToken);
 		if (targetRunId is null)
 		{
-			return Results.Ok(new ChatResponse(
-				"There are no migration runs on record yet, so there is nothing to answer from. "
-				+ "Run a migration first, then ask again.", null));
+			return Results.Ok(new ChatResponse(NoMigrationRunsChatAnswer, null));
 		}
 
 		// Try to get analysis from MCP
@@ -830,7 +832,7 @@ You can still access the data directly:
 	try
 	{
 		// Get context from SQLite database
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 		var contextData = "";
 
 		if (File.Exists(dbPath))
@@ -868,7 +870,9 @@ You can still access the data directly:
 				{
 					if (await reader.ReadAsync(cancellationToken))
 					{
-						contextData += $"Total COBOL files: {reader.GetInt32(0)} ({reader.GetInt32(2)} programs, {reader.GetInt32(1)} copybooks)\n";
+						// SUM over an empty cobol_files table is NULL, not 0.
+						int CountAt(int ordinal) => reader.IsDBNull(ordinal) ? 0 : reader.GetInt32(ordinal);
+						contextData += $"Total COBOL files: {CountAt(0)} ({CountAt(2)} programs, {CountAt(1)} copybooks)\n";
 					}
 				}
 
@@ -1000,6 +1004,11 @@ You can still access the data directly:
 		var normalResponse = await client.SendChatAsync(augmentedPrompt, new ChatSendOptions(MaxOutputTokens: reportOptions.MaxAnswerTokens), cancellationToken);
 		return Results.Ok(new ChatResponse(normalResponse, null));
 	}
+	// The MCP server exits on purpose when the database has no runs; that is not an AI or sign-in failure.
+	catch (McpServerUnavailableException ex) when (ex.NoMigrationRuns)
+	{
+		return Results.Ok(new ChatResponse(NoMigrationRunsChatAnswer, null));
+	}
 	catch (Exception ex)
 	{
 		Console.WriteLine($"Error augmenting chat with SQLite context: {ex.Message}");
@@ -1008,6 +1017,10 @@ You can still access the data directly:
 		{
 			var normalResponse = await client.SendChatAsync(request.Prompt, new ChatSendOptions(MaxOutputTokens: reportOptions.MaxAnswerTokens), cancellationToken);
 			return Results.Ok(new ChatResponse(normalResponse, null));
+		}
+		catch (McpServerUnavailableException innerEx) when (innerEx.NoMigrationRuns)
+		{
+			return Results.Ok(new ChatResponse(NoMigrationRunsChatAnswer, null));
 		}
 		catch (Exception innerEx)
 		{
