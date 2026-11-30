@@ -384,6 +384,37 @@ public sealed class TeachParserTests : IDisposable
     }
 
     [Fact]
+    public void AgreementCoversTheSameEstateFolders_ButNotADifferentEstateInTheSameFolder()
+    {
+        var ai = new TeachAiEndpoint("AzureOpenAI", "https://example.invalid", "model", () => null!);
+        var consent = new TeachConsent(ConsentPath);
+        Directory.CreateDirectory(Path.Combine(_estate, "estate-a"));
+        File.WriteAllText(Path.Combine(_estate, ".gitkeep"), "");
+        consent.Give([_estate], ai);
+
+        Directory.CreateDirectory(Path.Combine(_estate, ".rekt-staging"));
+        consent.Covers([_estate], ai).Should().BeTrue("doctor's own hidden folders do not change the estate");
+
+        File.WriteAllText(Path.Combine(_estate, "LOOSE.cbl"), "");
+        consent.Covers([_estate], ai).Should().BeFalse("loose programs beside the estate are a different set");
+        File.Delete(Path.Combine(_estate, "LOOSE.cbl"));
+
+        Directory.Delete(Path.Combine(_estate, "estate-a"));
+        Directory.CreateDirectory(Path.Combine(_estate, "estate-b"));
+        consent.Covers([_estate], ai).Should().BeFalse("estate B replaced estate A in the same folder");
+
+        File.WriteAllText(ConsentPath, new JsonObject
+        {
+            ["schemaVersion"] = 1,
+            ["agreed"] = new JsonArray(new JsonObject
+            {
+                ["folder"] = Path.GetFullPath(_estate), ["service"] = ai.Service, ["endpoint"] = ai.Endpoint,
+            }),
+        }.ToJsonString());
+        consent.Covers([_estate], ai).Should().BeFalse("an agreement keyed on the folder alone no longer counts");
+    }
+
+    [Fact]
     public async Task WithoutAgreementAndWithoutATerminalNothingIsSent()
     {
         IncludeProgram();

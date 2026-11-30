@@ -40,8 +40,10 @@ read and then teaches as `STARFORGE_TEACH` says (shell or `Config/ai-config.loca
 
 The first automatic run for an estate shows one excerpt exactly as it would be sent and
 asks: `[y]es` sends now and in later runs, `[r]eview` switches to group-by-group for this
-run, `[n]o` sends nothing. Your answer is kept for those estate folders and that endpoint
-in `Config/starforge-teach-consent.local.json`, which git ignores. A new estate folder or a
+run, `[n]o` sends nothing. Your answer is kept for those estate folders, what they hold
+(their top-level folders, and whether loose files sit beside them) and that endpoint in
+`Config/starforge-teach-consent.local.json`, which git ignores. A new estate folder, another
+estate copied into the same folder (for example a different single estate in `source/`) or a
 different endpoint asks again. `forget` deletes the file.
 
 ## What happens in `run`
