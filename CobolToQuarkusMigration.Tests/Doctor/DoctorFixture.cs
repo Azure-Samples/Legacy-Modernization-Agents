@@ -59,7 +59,9 @@ public sealed class DoctorFixture : IDisposable
 
     public DoctorFixture()
     {
-        Root = Path.Join(_scratch.FullName, "checkout with spaces");
+        // doctor.sh resolves its checkout with `pwd -P`, so compare against the real path
+        // (on macOS the temp folder sits behind the /var -> /private/var symlink).
+        Root = Path.Join(RealPath(_scratch.FullName), "checkout with spaces");
         Bin = Path.Join(Root, "controlled-bin");
         Directory.CreateDirectory(Bin);
         foreach (var relative in CheckoutFiles)
