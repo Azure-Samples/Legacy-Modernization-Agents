@@ -188,6 +188,22 @@ public sealed class AssistedConversionPlanTests : IDisposable
     }
 
     [Fact]
+    public void IndirectCalleeGapsAreJudgedThroughTheDirectCallee()
+    {
+        // TOP calls MID, MID calls LEAF; TOP's evidence also lists LEAF's gap transitively.
+        var leaf = Plan("LEAF.cbl", 10, Assume(AssumptionKinds.PlatformOperation, "cics:DELETE:F", 1));
+        var mid = Plan("MID.cbl", 10, Assume(AssumptionKinds.CalleeNotConverted, "callee:LEAF", 2)) with { Callees = ["LEAF"] };
+        var top = Plan("TOP.cbl", 10, Assume(AssumptionKinds.CalleeNotConverted, "callee:LEAF"),
+            Assume(AssumptionKinds.CalleeNotConverted, "callee:MID", 3)) with { Callees = ["MID"] };
+        var plans = AssistedConversionPlanner.PropagateCallees([top, mid, leaf], AssistedThresholds.Default);
+
+        var main = plans.Single(p => p.Program == "TOP.cbl");
+        main.Assumptions.Should().ContainSingle().Which.Should().Match<ConversionAssumption>(a =>
+            a.Key == "callee:MID" && a.Kind == AssumptionKinds.CalleeWithAssumptions && a.What == "MID converts in this run with its own assumptions.");
+        plans.Single(p => p.Program == "MID.cbl").Assumptions.Single().What.Should().Be("LEAF converts in this run with its own assumptions.");
+    }
+
+    [Fact]
     public void AssessmentBlocksOnlyTheProgramWithTheMissingCopybook()
     {
         var caller = Source("MAIN.cbl", "           CALL 'LOG'.");

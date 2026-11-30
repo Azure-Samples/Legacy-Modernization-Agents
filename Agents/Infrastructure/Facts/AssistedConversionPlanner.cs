@@ -218,7 +218,11 @@ public static class AssistedConversionPlanner
                 var plan = plans[i];
                 if (plan.Label == AssistedLabels.Blocked) continue;
                 var assumptions = plan.Assumptions.ToList();
-                var updated = false;
+                // Evidence lists gaps of indirect callees too; those in this plan are judged through the direct callee.
+                var updated = assumptions.RemoveAll(a => a.Key.StartsWith("callee:", StringComparison.Ordinal)
+                    && a.Key["callee:".Length..] is var indirect
+                    && !plan.Callees.Contains(indirect, StringComparer.OrdinalIgnoreCase)
+                    && byStem.TryGetValue(indirect, out var reached) && reached.Program != plan.Program) > 0;
                 foreach (var callee in plan.Callees.Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     if (!byStem.TryGetValue(callee, out var target) || target.Program == plan.Program) continue;
