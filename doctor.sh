@@ -2652,7 +2652,7 @@ run_conversion_only() {
     if [[ "${MCP_AUTO_LAUNCH:-1}" != "1" ]]; then
         echo ""
         echo -e "${BLUE}ℹ️  MCP web UI launch skipped (MCP_AUTO_LAUNCH set to ${MCP_AUTO_LAUNCH}).${NC}"
-        echo -e "Use ${BOLD}MIGRATION_DB_PATH=$db_path ASPNETCORE_URLS=http://$DEFAULT_MCP_HOST:$DEFAULT_MCP_PORT $DOTNET_CMD run --project \"$REPO_ROOT/McpChatWeb\"${NC} to start manually."
+        echo -e "Use ${BOLD}MIGRATION_DB_PATH=$db_path MCP_WEB_PORT=$DEFAULT_MCP_PORT $DOTNET_CMD run --project \"$REPO_ROOT/McpChatWeb\"${NC} to start manually."
         return 0
     fi
 
