@@ -5152,6 +5152,8 @@ guard_concurrent_run() {
     for pid in $(pgrep -f "CobolToQuarkusMigration.dll .*--source" 2>/dev/null); do
         checkout="$(conversion_process_checkout "$pid")"
         if [[ -z "$checkout" ]]; then
+            # A process that exited between pgrep and the lookup is not a running conversion.
+            ps -p "$pid" >/dev/null 2>&1 || continue
             unknown="$unknown $pid"
         elif [[ "$checkout" == "$REPO_ROOT" ]]; then
             blocking="$blocking $pid"
