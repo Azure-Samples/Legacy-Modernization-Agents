@@ -399,6 +399,66 @@ public sealed class StarforgeEvidenceTests : RektEvidenceFixture
         Problems(Gate(profile: profile)).Should().Contain("native-absence-proof-missing:EXEC_CICS");
     }
 
+    private const string TsQueueProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 WS-QUEUE PIC X(8).
+               01 WS-MSG PIC X(10).
+               01 WS-LEN PIC S9(4) COMP.
+               01 WS-RESP PIC S9(8) COMP.
+               PROCEDURE DIVISION.
+                   MOVE 'Q1' TO WS-QUEUE.
+                   EXEC CICS WRITEQ TS QUEUE(WS-QUEUE) FROM(WS-MSG)
+                        LENGTH(10) RESP(WS-RESP) NOSUSPEND
+                   END-EXEC.
+                   EXEC CICS READQ TS QUEUE(WS-QUEUE) INTO(WS-MSG)
+                        LENGTH(WS-LEN) ITEM(1) RESP(WS-RESP)
+                   END-EXEC.
+                   IF WS-RESP = DFHRESP(QIDERR) CONTINUE END-IF.
+                   EXEC CICS READQ QNAME('SCRATCH-QUEUE-01') INTO(WS-MSG)
+                        NEXT
+                   END-EXEC.
+                   EXEC CICS DELETEQ TS QUEUE(WS-QUEUE) RESP(WS-RESP)
+                   END-EXEC.
+                   EXEC CICS RETURN END-EXEC.
+        """;
+
+    [Fact]
+    public void TsQueueCommands_BindLiteralOrRuntimeQueueNamesWithoutADefinition()
+    {
+        Write("estate/PROG.cbl", TsQueueProgram + "\n");
+        var document = Export();
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        var queues = Objects(document["dependencyDialectStatements"])
+            .Where(statement => statement["resourceBindings"] is not null).SelectMany(statement => Objects(statement["resourceBindings"]))
+            .Where(binding => (string?)binding["kind"] == "CICS_TSQUEUE").ToList();
+        queues.Select(binding => ((string?)binding["name"], (string?)binding["targetResolution"]!["kind"])).Should().Equal(
+            ("WS-QUEUE", "runtime-data-item"), ("WS-QUEUE", "runtime-data-item"), ("SCRATCH-QUEUE-01", "literal"),
+            ("WS-QUEUE", "runtime-data-item"));
+        var evidence = Gate();
+        Problems(evidence).Should().BeEmpty();
+        evidence["coverage"]!["EXEC_CICS"]!.GetValue<string>().Should().Be("complete");
+
+        queues[0]["name"] = "OTHERQ";
+        Save(ExportPath, document);
+        Problems(Gate()).Should().Contain("native-absence-proof-missing:EXEC_CICS");
+    }
+
+    [Theory]
+    [InlineData("WRITEQ QUEUE('Q1') FROM(WS-MSG) SYSID('S1')", "WRITEQ:ts-queue-options")]
+    [InlineData("READQ TS QUEUE(WS-QUEUE) LENGTH(WS-LEN)", "READQ:ts-queue-options")]
+    [InlineData("READQ TD QUEUE('CSMT') INTO(WS-MSG)", "READQ:queue")]
+    [InlineData("DELETEQ TS QUEUE('QUEUE-NAME-TOO-LONG')", "DELETEQ:literal:QUEUE")]
+    public void TsQueueCommandsWithUnsupportedOptions_AreStillRefused(string command, string reason)
+    {
+        Write("estate/PROG.cbl", TsQueueProgram.Replace("EXEC CICS RETURN END-EXEC.", "EXEC CICS " + command + "\n                   END-EXEC.", StringComparison.Ordinal) + "\n");
+
+        Strings(Export()["dependencyDiagnostics"]).Should().Contain("starforge-unsupported:cics:" + reason);
+    }
+
     private const string ReplacingProgram = """
                IDENTIFICATION DIVISION.
                PROGRAM-ID. PROG.

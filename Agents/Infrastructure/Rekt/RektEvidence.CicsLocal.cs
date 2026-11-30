@@ -55,7 +55,7 @@ public static partial class RektEvidence
         var fileOperation = CicsFileOperations.ContainsKey(rule);
         var lockOperation = rule is "Cics_enqContext" or "Cics_deqContext";
         var asynchronous = rule == "Cics_runContext";
-        var queue = rule == "Cics_writeqContext";
+        var queue = rule is "Cics_writeqContext" or "Cics_readqContext" or "Cics_deleteqContext";
         var terminal = CicsTerminalOperations.Contains(rule);
         var inquiry = rule == "Cics_inquireContext" && nodes.Any(node => IsRule(node, "Cics_inquire_programContext"));
         var operations = fileOperation ? CicsFileOperations[rule] : [CicsLocalOperations[rule]];
@@ -158,8 +158,12 @@ public static partial class RektEvidence
         var maps = OfKind("CICS_MAP");
         var files = OfKind("CICS_FILE");
         var queues = OfKind("CICS_TDQUEUE");
+        var tsQueues = OfKind("CICS_TSQUEUE");
         if (queue)
-            return local.Count + queues.Count == bindings.Count && queues.Count == 1 && NativeCicsTdqueueBound(syntax, queues[0]);
+            return tsQueues.Count == 1
+                ? local.Count + 1 == bindings.Count && NativeCicsTsqueueBound(syntax, operation!, tsQueues[0])
+                : rule == "Cics_writeqContext" && local.Count + queues.Count == bindings.Count && queues.Count == 1
+                  && NativeCicsTdqueueBound(syntax, queues[0]);
         var expectedPrograms = rule == "Cics_linkContext" && !programs.Any(binding => Has(binding, "controlEffect")) ? 1
             : inquiry || rule is "Cics_xctlContext" or "Cics_linkContext" ? programs.Count : 0;
         if (local.Count + programs.Count + transactions.Count + maps.Count + files.Count != bindings.Count

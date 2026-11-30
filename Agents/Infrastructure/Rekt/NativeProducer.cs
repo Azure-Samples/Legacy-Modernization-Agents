@@ -114,6 +114,7 @@ public static class NativeProducer
         ["DEQ"] = "Cics_deqContext", ["DELAY"] = "Cics_delayContext", ["GET"] = "Cics_getContext",
         ["PUT"] = "Cics_putContext", ["FETCH"] = "Cics_fetchContext", ["RUN"] = "Cics_runContext",
         ["INQUIRE"] = "Cics_inquireContext", ["BIF"] = "Cics_bifContext", ["WRITEQ"] = "Cics_writeqContext",
+        ["READQ"] = "Cics_readqContext", ["DELETEQ"] = "Cics_deleteqContext",
     };
 
     // Verb form roles keyed by verb + a leading word or option the form is recognised by.
@@ -171,6 +172,9 @@ public static class NativeProducer
                     if (form.Verb == first && (leading.Skip(1).Contains(form.Word) || options.Contains(form.Word))
                         && !roles.Contains(form.Role))
                         roles.Add(form.Role);
+                // A queue command without TD is a TS queue command; the TS keyword is optional.
+                if (first is "WRITEQ" or "READQ" or "DELETEQ" && !leading.Skip(1).Contains("TD") && !options.Contains("TD"))
+                    roles.Add("Cics_" + first.ToLowerInvariant() + "_tsContext");
                 return roles;
             default:
                 return [];

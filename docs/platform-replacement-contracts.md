@@ -90,6 +90,31 @@ The target writes each record to its own log or destination. The site chooses
 the queue type, so no record length or data set is implied. CSSN is not listed
 because IBM does not document it in DFHDCTG.
 
+## CICS temporary storage queues
+
+`WRITEQ TS`, `READQ TS` and `DELETEQ TS` (TS is the default when neither TS nor
+TD is written) export as `CICS_TSQUEUE` bindings with
+`definitionScope: cics-dynamic-storage`. CICS creates a TS queue on its first
+write, so no CSD definition is needed or looked up. The queue name is either a
+literal (`QUEUE` up to 8 characters, `QNAME` up to 16) or a data item the
+program fills at run time; the latter is recorded as
+`targetResolution: {kind: runtime-data-item, operand}` and the data item is
+bound like any other CICS data operand.
+
+The converted code must use a target scratch-queue service with this
+interface:
+
+- `write(queue, record)` appends a record and returns its item number;
+  `rewrite(queue, item, record)` replaces one (WRITEQ with ITEM and REWRITE).
+- `read(queue, item)` and `readNext(queue)` return a record and the item count
+  (NUMITEMS); the read-next position belongs to the queue, not to the task.
+- `delete(queue)` removes the whole queue.
+- A missing queue raises QIDERR and a missing item ITEMERR, which the program
+  can test with `DFHRESP(QIDERR)` or `DFHRESP(ITEMERR)`.
+- MAIN, AUXILIARY and NOSUSPEND are storage hints and do not change results.
+
+SYSID, POOL and other options, and `READQ TD`/`DELETEQ TD`, are still refused.
+
 ## Unresolved application AID semantics
 
 `UNRESOLVED_CICS_AID_SEMANTIC` identifies a condition involving standalone

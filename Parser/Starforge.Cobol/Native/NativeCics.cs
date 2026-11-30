@@ -21,7 +21,7 @@ internal sealed partial class NativeCics
     private static readonly HashSet<string> LocalVerbs =
     [
         "ASSIGN", "ABEND", "SYNCPOINT", "ASKTIME", "FORMATTIME", "HANDLE", "LINK", "ENQ", "DEQ", "DELAY", "GET", "PUT",
-        "FETCH", "RUN", "XCTL", "SEND", "RECEIVE", "RETURN", "INQUIRE", "BIF", "WRITEQ", "SET",
+        "FETCH", "RUN", "XCTL", "SEND", "RECEIVE", "RETURN", "INQUIRE", "BIF", "WRITEQ", "READQ", "DELETEQ", "SET",
     ];
 
     private static readonly HashSet<string> FileUnsupported =
@@ -36,7 +36,7 @@ internal sealed partial class NativeCics
 
     public static readonly Dictionary<string, string[]> ValueSymbols = new()
     {
-        ["DFHRESP"] = ["NORMAL", "INVREQ", "MAPFAIL", "NOTFINISHED", "NOTFND", "ENDFILE", "DUPREC", "DUPKEY"],
+        ["DFHRESP"] = ["NORMAL", "INVREQ", "MAPFAIL", "NOTFINISHED", "NOTFND", "ENDFILE", "DUPREC", "DUPKEY", "QIDERR", "ITEMERR"],
         ["DFHVALUE"] = ["NORMAL", "ABEND", "SECERROR", "UCTRAN", "TRANIDONLY", "NOUCTRAN"],
     };
 
@@ -301,7 +301,7 @@ internal sealed partial class NativeCics
     {
         "HANDLE" when names.FirstOrDefault() is "CONDITION" or "ABEND" => verb + " " + names[0],
         "SEND" or "RECEIVE" when names.Contains("MAP") => verb + " MAP",
-        "WRITEQ" when names.Contains("TD") => "WRITEQ TD",
+        "WRITEQ" or "READQ" or "DELETEQ" => verb + (names.Contains("TD") ? " TD" : " TS"),
         "INQUIRE" when names.Contains("PROGRAM") => "INQUIRE PROGRAM",
         "SET" when names.Contains("TERMINAL") => "SET TERMINAL",
         _ => verb,
@@ -313,7 +313,7 @@ internal sealed partial class NativeCics
         "SET" when names.Contains("TERMINAL") => "parsed-cics-terminal-operation",
         _ when FileVerbs.Contains(verb) => "parsed-cics-file-operation",
         "RUN" => "parsed-cics-async-transaction",
-        "WRITEQ" => "parsed-cics-queue-operation",
+        "WRITEQ" or "READQ" or "DELETEQ" => "parsed-cics-queue-operation",
         "HANDLE" or "LINK" or "XCTL" => "parsed-cics-control-binding",
         "ENQ" or "DEQ" => "parsed-cics-lock-operation",
         _ => "parsed-current-task-operation",
@@ -367,7 +367,10 @@ internal sealed partial class NativeCics
             case "WRITEQ TD":
                 yield return Queue(command);
                 yield break;
-            case "WRITEQ":
+            case "WRITEQ TS" or "READQ TS" or "DELETEQ TS":
+                yield return TsQueue(command);
+                yield break;
+            case "READQ TD" or "DELETEQ TD":
                 throw new Problem("queue");
         }
 
@@ -782,6 +785,79 @@ internal sealed partial class NativeCics
             ["targetResolution"] = proof,
         };
     }
+
+    // TS queue options per verb, each with whether it takes an operand. SYSID, POOL and other options are refused.
+    private static readonly Dictionary<string, Dictionary<string, bool>> TsOptions = new()
+    {
+        ["WRITEQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["FROM"] = true, ["LENGTH"] = true, ["NUMITEMS"] = true,
+            ["ITEM"] = true, ["REWRITE"] = false, ["MAIN"] = false, ["AUXILIARY"] = false, ["NOSUSPEND"] = false,
+            ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+        ["READQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["INTO"] = true, ["SET"] = true, ["LENGTH"] = true,
+            ["NUMITEMS"] = true, ["ITEM"] = true, ["NEXT"] = false, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+        ["DELETEQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+    };
+
+    // WRITEQ/READQ/DELETEQ TS. CICS creates a TS queue on first write, so no CSD definition is needed; the name is
+    // a literal or a data item the program fills at run time.
+    private static JsonObject TsQueue(Command command)
+    {
+        var allowed = TsOptions[command.Verb];
+        if (command.Options.Any(o => !allowed.TryGetValue(o.Name, out var operand) || operand != (o.Argument is not null))
+            || command.Names.GroupBy(n => n).Any(g => g.Count() > 1)
+            || command.Verb == "WRITEQ" && (!command.Names.Contains("FROM") || command.Names.Contains("REWRITE") && !command.Names.Contains("ITEM"))
+            || command.Verb == "READQ" && command.Names.Count(n => n is "INTO" or "SET") != 1
+            || command.Names.Contains("ITEM") && command.Names.Contains("NEXT")
+            || command.Names.Contains("MAIN") && command.Names.Contains("AUXILIARY"))
+        {
+            throw new Problem("ts-queue-options");
+        }
+
+        var names = command.Options.Where(o => o.Name is "QUEUE" or "QNAME").ToList();
+        if (names.Count != 1)
+        {
+            throw new Problem("ts-queue-name");
+        }
+
+        var option = names[0];
+        var maximum = option.Name == "QNAME" ? 16 : 8;
+        var argument = option.Argument!;
+        if (argument.Kind == ExecArgumentKind.Literal)
+        {
+            var value = argument.Value ?? string.Empty;
+            if (argument.Text.Length != value.Length + 2 || !NameR().IsMatch(value) || value.Length > maximum)
+            {
+                throw new Problem("literal:" + option.Name);
+            }
+
+            return TsBinding(value, new JsonObject { ["kind"] = "literal" });
+        }
+
+        if (argument.Kind != ExecArgumentKind.DataRef)
+        {
+            throw new Problem("operand:" + option.Name);
+        }
+
+        var words = Words(option.Node["children"]![1]).ToList();
+        var operand = string.Concat(words.Skip(1).Take(words.Count - 2)).ToUpperInvariant();
+        return TsBinding(operand, new JsonObject { ["kind"] = "runtime-data-item", ["operand"] = operand });
+    }
+
+    private static JsonObject TsBinding(string name, JsonObject resolution) => new()
+    {
+        ["kind"] = "CICS_TSQUEUE",
+        ["name"] = name,
+        ["definitionScope"] = "cics-dynamic-storage",
+        ["targetResolution"] = resolution,
+    };
 
     // A CICS PROGRAM definition bound to the program's source in the search view.
     private JsonObject Program(string name)

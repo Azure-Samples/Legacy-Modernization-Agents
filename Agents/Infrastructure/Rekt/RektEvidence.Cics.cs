@@ -17,7 +17,7 @@ public static partial class RektEvidence
         ["Cics_fetchContext"] = "FETCH", ["Cics_runContext"] = "RUN", ["Cics_xctlContext"] = "XCTL",
         ["Cics_sendContext"] = "SEND", ["Cics_receiveContext"] = "RECEIVE", ["Cics_returnContext"] = "RETURN",
         ["Cics_inquireContext"] = "INQUIRE", ["Cics_set_terminalContext"] = "SET", ["Cics_bifContext"] = "BIF",
-        ["Cics_writeqContext"] = "WRITEQ",
+        ["Cics_writeqContext"] = "WRITEQ", ["Cics_readqContext"] = "READQ", ["Cics_deleteqContext"] = "DELETEQ",
     };
 
     internal static readonly Dictionary<string, string[]> CicsFileOperations = new()
@@ -73,7 +73,7 @@ public static partial class RektEvidence
         {
             var operation = ruleText == "CicsDfhRespLiteralContext" ? "DFHRESP" : "DFHVALUE";
             string[] symbols = operation == "DFHRESP"
-                ? ["NORMAL", "INVREQ", "MAPFAIL", "NOTFINISHED", "NOTFND", "ENDFILE", "DUPREC", "DUPKEY"]
+                ? ["NORMAL", "INVREQ", "MAPFAIL", "NOTFINISHED", "NOTFND", "ENDFILE", "DUPREC", "DUPKEY", "QIDERR", "ITEMERR"]
                 : ["NORMAL", "ABEND", "SECERROR", "UCTRAN", "TRANIDONLY", "NOUCTRAN"];
             return Str(statement, "operation") == operation && tokens.Count == 4
                 && tokens[0].ToUpperInvariant() == operation && tokens[1] == "(" && tokens[3] == ")"
@@ -132,6 +132,53 @@ public static partial class RektEvidence
         }
         Visit(syntax, RuleOf(syntax));
         return options;
+    }
+
+    // TS queue options per verb, each with whether it takes an operand; matches the native parser's table.
+    private static readonly Dictionary<string, Dictionary<string, bool>> CicsTsOptions = new()
+    {
+        ["WRITEQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["FROM"] = true, ["LENGTH"] = true, ["NUMITEMS"] = true,
+            ["ITEM"] = true, ["REWRITE"] = false, ["MAIN"] = false, ["AUXILIARY"] = false, ["NOSUSPEND"] = false,
+            ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+        ["READQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["INTO"] = true, ["SET"] = true, ["LENGTH"] = true,
+            ["NUMITEMS"] = true, ["ITEM"] = true, ["NEXT"] = false, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+        ["DELETEQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+    };
+
+    // WRITEQ/READQ/DELETEQ TS on a queue named by a literal or a runtime data item; CICS needs no definition.
+    private static bool NativeCicsTsqueueBound(JsonNode syntax, string operation, JsonNode? binding)
+    {
+        if (!NativeProducer.IsStarforge || !IsRule(syntax, "Cics_" + operation.ToLowerInvariant() + "_tsContext")
+            || !CicsTsOptions.TryGetValue(operation, out var allowed))
+            return false;
+        var words = CommandWords(syntax).Skip(1).ToList();
+        if (words.Distinct().Count() != words.Count
+            || words.Any(word => !allowed.TryGetValue(word, out var operand) || CicsOperands(syntax, word).Count != (operand ? 1 : 0))
+            || operation == "WRITEQ" && (!words.Contains("FROM") || words.Contains("REWRITE") && !words.Contains("ITEM"))
+            || operation == "READQ" && words.Count(word => word is "INTO" or "SET") != 1
+            || words.Contains("ITEM") && words.Contains("NEXT") || words.Contains("MAIN") && words.Contains("AUXILIARY"))
+            return false;
+        var names = words.Where(word => word is "QUEUE" or "QNAME").ToList();
+        if (names.Count != 1 || Str(binding, "kind") != "CICS_TSQUEUE" || Str(binding, "definitionScope") != "cics-dynamic-storage"
+            || !KeysAre(binding, "kind", "name", "definitionScope", "targetResolution"))
+            return false;
+        var queue = CicsOperands(syntax, names[0])[0];
+        var resolution = Get(binding, "targetResolution");
+        if (IsLiteralResolution(resolution) && resolution is not null)
+            return CicsLiteral(queue, 1, names[0] == "QNAME" ? 16 : 8) is { } literal && Str(binding, "name") == literal;
+        var text = SyntaxText(queue);
+        return KeysAre(resolution, "kind", "operand") && Str(resolution, "kind") == "runtime-data-item"
+            && text.Length > 2 && Str(resolution, "operand") == text[1..^1].ToUpperInvariant() && Str(binding, "name") == Str(resolution, "operand")
+            && SyntaxNodes(queue).Any(node => IsRule(node, "VariableNameUsageContext"));
     }
 
     // TD queues CICS supplies in group DFHDCTG; the estate's CSD need not define them.
