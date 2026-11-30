@@ -84,7 +84,7 @@ Shown here with the public IBM Bank-of-Z sample in `source/`.
 The **📊 Token usage** tab shows how many tokens the AI provider reported, so you can see what a run, an agent or a day of work used. It only shows counts the provider sent back; nothing is estimated.
 
 - **Cards**: total tokens (input and output), calls and how many of them reported a count, tokens read from the provider's cache, reasoning tokens, and, for GitHub Copilot, premium requests and AI credits when Copilot reports them.
-- **Chart**: input and output tokens per hour (last 48 hours), day (last 30 days) or week (last 12 weeks, starting Monday), in your browser's time zone. Hover a bar for the numbers. An orange mark under a bar means some calls in it had no count.
+- **Chart**: input and output tokens per hour (last 48 hours), day (last 30 days) or week (last 12 weeks, starting Monday), in your browser's time zone. Hover a bar for the numbers. An orange mark under a bar means some calls in it had no count; a grey mark means some calls were rejected before the model ran (no tokens used).
 - **Parser · Code · Portal**: calls and tokens in the period for teach-parser (Parser), conversion runs (Code) and portal chat and Prompt Studio (Portal).
 - **Runs**: one row per conversion run, teach-parser session, chat or Prompt Studio, with status, language, AI service and models (for example `Azure OpenAI · gpt-4.1`), calls and tokens. Click a row to show only that run's agents and chart.
 - **Agents**: calls, input, output and total tokens, the mean, median (p50), p95 and largest tokens per call over the calls that reported a count, and the AI service and models.
@@ -92,7 +92,13 @@ The **📊 Token usage** tab shows how many tokens the AI provider reported, so 
 **AI service.** Each `llm_call` line has a `provider`. Conversion runs write `Azure OpenAI` or `GitHub Copilot`. Teach-parser writes the configured `ServiceType` (`AzureOpenAI` is shown as Azure OpenAI, `GitHubCopilot`/`GitHubCopilotSDK` as GitHub Copilot, `OpenAI` as OpenAI) and `endpoint` = `teach-parser run`; the endpoint URL stays in the session's `teach.json`. Portal chat and Prompt Studio write what the client reports; `openai` is the OpenAI client library, used for Azure OpenAI too, so it is shown as it is. Lines written before the service was recorded show "not recorded".
 - **Period**: last 24 hours, 7 days, 30 days, 90 days or all time. The page refreshes itself every 15 seconds while a run is in progress.
 
-**Calls without a count.** Calls recorded before this version have no token count: the app did not save the GitHub Copilot usage event then. Those calls are listed apart, never counted as zero, and the banner shows their text size in characters (not tokens).
+**Calls without a count.** These calls are listed apart, never counted as zero, and the banner shows their text size in characters (not tokens). It says why there is no count:
+
+- **Older runs**: calls recorded before this version; the app did not save the GitHub Copilot usage event then.
+- **Failed before an answer**: the call failed and no answer came back, so there was nothing to count.
+- **No count sent**: an answer came back but the provider sent no count.
+
+**Rejected before the model ran.** When the provider refuses a prompt as too large for the model (`llm_call` with `outcome: rejected`, `reason: prompt-too-large`), the model never ran and no tokens were used. These calls are not counted as calls without a count; a separate note says so, and the Calls card, chart, Runs (`+N rejected`) and Agents tables show them apart. When `AISettings.ContextWindowSize` is set, a prompt clearly over that window is not sent at all; it writes an `llm_call_skipped` line and the note counts it as a prompt that was not sent, not as a call.
 
 **Where the numbers come from.** Every model call writes an `llm_call` line to `output/.metrics/<runId>.jsonl` with `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `cost` and `nanoAiu`; a field is `null` when the provider did not report it.
 

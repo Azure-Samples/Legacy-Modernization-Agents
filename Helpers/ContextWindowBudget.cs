@@ -35,6 +35,18 @@ public sealed class ContextWindowBudget
 
     public bool Fits(int estimatedPromptTokens) => estimatedPromptTokens <= MaxPromptTokens;
 
+    public const string ConfiguredSource = "ContextWindowSize setting";
+
+    // The prompt size the window takes once the output is reserved, without the routing margin.
+    public int SendLimitTokens => Math.Max(0, ContextWindowTokens - ReservedOutputTokens);
+
+    // Stopping a call must not refuse a prompt the provider accepts. Family windows are conservative guesses
+    // (gpt-6.x deployments take more), so only a configured window can stop a call, and only when the
+    // estimate is over the send limit by more than the estimate margin.
+    public bool CertainlyTooLarge(int estimatedPromptTokens) =>
+        Source == ConfiguredSource && ContextWindowTokens > 0
+        && estimatedPromptTokens > SendLimitTokens * (1 + SafetyMargin);
+
     /// <summary>Budget for the converter model; <paramref name="modelId"/> defaults to the configured converter.</summary>
     public static ContextWindowBudget For(AppSettings? settings, string? modelId = null)
     {
@@ -45,7 +57,7 @@ public sealed class ContextWindowBudget
 
         var configured = settings?.AISettings.ContextWindowSize;
         var (window, source) = configured is > 0
-            ? (configured.Value, "ContextWindowSize setting")
+            ? (configured.Value, ConfiguredSource)
             : (caps.ContextWindowSize, $"model capabilities ({caps.Family})");
 
         var reserve = caps.DefaultMaxOutputTokens;

@@ -7,15 +7,16 @@ const vm = require('node:vm');
 const source = readFileSync(join(__dirname, '../../McpChatWeb/wwwroot/token-usage.js'), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-const bucket = (start, input, output, calls = 1, without = 0) =>
-  ({ start, calls, callsWithTokens: calls - without, callsWithoutTokens: without, inputTokens: input, outputTokens: output, cacheReadTokens: 0 });
+const bucket = (start, input, output, calls = 1, without = 0, rejected = 0) =>
+  ({ start, calls, callsWithTokens: calls - without - rejected, callsWithoutTokens: without, rejectedCalls: rejected,
+    inputTokens: input, outputTokens: output, cacheReadTokens: 0 });
 
 function report(overrides = {}) {
   return {
     generatedAt: '2026-01-07T12:00:00Z', window: '7d', anyRunning: false,
     totals: { calls: 3, callsWithTokens: 2, inputTokens: 400, outputTokens: 70, totalTokens: 470, cacheReadTokens: 60,
       cacheWriteTokens: 0, reasoningTokens: 0, cost: null, costCalls: 0, aiCredits: null, aiCreditsCalls: 0 },
-    coverage: { callsWithoutTokens: 1, fromOlderVersions: 1, failedCallsWithoutTokens: 0, promptCharsWithoutTokens: 4000, responseCharsWithoutTokens: 800 },
+    coverage: { callsWithoutTokens: 1, fromOlderVersions: 1, failedBeforeAnswer: 0, noCountReported: 0, rejectedBeforeModel: 0, notSent: 0, promptCharsWithoutTokens: 4000, responseCharsWithoutTokens: 800 },
     byRun: [{ runId: '7', kind: 'conversion', status: 'completed', startedAt: '2026-01-07T10:00:00Z', models: ['model-a'],
       calls: 3, callsWithTokens: 2, callsWithoutTokens: 1, inputTokens: 400, outputTokens: 70, totalTokens: 470, lastCallAt: '2026-01-07T11:00:00Z' }],
     byAgent: [
@@ -67,6 +68,40 @@ test('names are escaped and calls without a count are shown apart, never as zero
   const agentB = f.root.innerHTML.slice(f.root.innerHTML.indexOf('<td>AgentB</td>'));
   assert.match(agentB.slice(0, agentB.indexOf('</tr>')), /<td class="num">—<\/td>/);
   assert.match(f.urls[0], /^\/api\/token-usage\?window=7d&tzOffsetMinutes=-?[0-9]+$/);
+});
+
+test('calls rejected before the model ran read as no tokens used, apart from calls without a count', async () => {
+  const f = fixture(report({
+    totals: { ...report().totals, calls: 5, rejectedCalls: 2 },
+    coverage: { callsWithoutTokens: 1, fromOlderVersions: 0, failedBeforeAnswer: 1, noCountReported: 0, rejectedBeforeModel: 2,
+      notSent: 1, promptCharsWithoutTokens: 950, responseCharsWithoutTokens: 0 },
+    byRun: [{ ...report().byRun[0], calls: 5, rejectedCalls: 2 }],
+    byAgent: [{ agent: 'RepairAgent', calls: 5, callsWithTokens: 2, callsWithoutTokens: 1, rejectedCalls: 2, inputTokens: 400,
+      outputTokens: 70, totalTokens: 470, mean: 235, p50: 120, p95: 350, max: 350, models: [] }],
+    buckets: { hour: [], day: [bucket('2026-01-07T00:00:00Z', 400, 70, 5, 1, 2)], week: [] },
+  }));
+  await f.view.loadAndRender();
+  const html = f.root.innerHTML;
+
+  assert.match(html, /1 of 5 calls have no token count/);
+  assert.match(html, /1 call failed before an answer came back, so there is no count/);
+  assert.match(html, /2 calls were rejected before the model ran \(prompt too large\), so they used no tokens/);
+  assert.match(html, /1 prompt was not sent because it was too large for the model; it is not counted as a call/);
+  assert.match(html, /<title>[^<]*Calls: 5 \(1 without a token count, 2 rejected before the model ran, no tokens used\)/);
+  assert.match(html, /tku-bar-rejected/);
+  assert.match(html, /Rejected before the model ran \(no tokens used\)/);
+  assert.match(html, /\+2 rejected/);
+  assert.match(html, /\(1 no count\)[\s\S]*\(2 rejected, no tokens used\)/);
+});
+
+test('only rejected calls show no warning banner', async () => {
+  const f = fixture(report({
+    coverage: { callsWithoutTokens: 0, fromOlderVersions: 0, failedBeforeAnswer: 0, noCountReported: 0, rejectedBeforeModel: 1,
+      notSent: 0, promptCharsWithoutTokens: 0, responseCharsWithoutTokens: 0 },
+  }));
+  await f.view.loadAndRender();
+  assert.doesNotMatch(f.root.innerHTML, /tku-banner/);
+  assert.match(f.root.innerHTML, /1 call was rejected before the model ran \(prompt too large\), so it used no tokens/);
 });
 
 test('choosing a run filters by it and choosing it again shows all runs', async () => {
@@ -137,7 +172,7 @@ test('runs and agents name the AI service; old records say not recorded; the par
 test('with nothing recorded it says so plainly', async () => {
   const empty = report({
     totals: { calls: 0, callsWithTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheReadTokens: 0, cost: null, aiCredits: null },
-    coverage: { callsWithoutTokens: 0, fromOlderVersions: 0, failedCallsWithoutTokens: 0, promptCharsWithoutTokens: 0, responseCharsWithoutTokens: 0 },
+    coverage: { callsWithoutTokens: 0, fromOlderVersions: 0, failedBeforeAnswer: 0, noCountReported: 0, rejectedBeforeModel: 0, notSent: 0, promptCharsWithoutTokens: 0, responseCharsWithoutTokens: 0 },
     byRun: [], byAgent: [], buckets: { hour: [], day: [], week: [] }, firstCallAt: null, lastCallAt: null,
   });
   const f = fixture(empty);

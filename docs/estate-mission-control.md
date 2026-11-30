@@ -1,4 +1,4 @@
-**Last updated**: 2026-11-27
+**Last updated**: 2026-11-30
 
 # Estate Mission Control and the AI Loop
 
@@ -233,7 +233,8 @@ Each run writes its events to `output/.metrics/<runId>.jsonl`, through the same 
 | `stage` | The run moves to its next step. Output validation records its own steps: `Conversion parity`, `Compile gate`, `Parity recheck after compile` and `Writing report` |
 | `progress` | A long step reports its position: `done`, `total` and a plain-text `detail`, such as the compile repair round and error count or the program being checked for parity. The portal shows the latest one for the current stage as a progress bar under the ring; it is a position, not a pass |
 | `llm_request_started` | An instrumented agent dispatches a request after acquiring its limiter reservation. Records `requestId`, agent, provider, model and context identifier |
-| `llm_call` | A request succeeds, fails or is cancelled. Retains the existing event name and fields, adding the matching `requestId` and explicit `outcome`. Sizes and reported token counts are metadata only |
+| `llm_call` | A request succeeds, fails or is cancelled. Retains the existing event name and fields, adding the matching `requestId` and explicit `outcome`. Sizes and reported token counts are metadata only. `outcome: rejected` with `reason: prompt-too-large` means the provider refused the prompt as too large before the model ran; token counts stay `null`. The AI Loop counts it as failed |
+| `llm_call_skipped` | A prompt was not sent because it is clearly over the configured `ContextWindowSize` (`reason: prompt-too-large`, `estimatedTokens`, `limitTokens`, `promptChars`). It is not a request, so there is no `llm_call` or `llm_request_started` line for it |
 | `llm_retry` | A call is retried: `transient_error`, `rate_limit`, `reasoning_exhaustion` or `output_truncation` |
 | `llm_fallback` | An agent gives up and writes a stub: `retries_exhausted`, `non_retryable_error`, `content_filter`, `reasoning_exhaustion` or `output_truncation` |
 | `projection_metrics` | A structural-context block was prepared, not necessarily dispatched. New records include `contextId` when an exact block can be correlated |

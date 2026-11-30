@@ -44,7 +44,7 @@ public sealed class TokenUsageReaderTests : IDisposable
     // New-format lines always carry cacheReadTokens (possibly null); older ones never had the field.
     private static string Call(DateTime ts, string agent, long? input, long? output, bool success = true, bool older = false,
         string model = "model-a", long? cacheRead = null, double? cost = null, long? nanoAiu = null, string? session = null,
-        int promptChars = 100, int responseChars = 10, string? provider = null)
+        int promptChars = 100, int responseChars = 10, string? provider = null, string? outcome = null, string? error = null)
     {
         var line = new Dictionary<string, object?>
         {
@@ -59,6 +59,8 @@ public sealed class TokenUsageReaderTests : IDisposable
         }
         if (session is not null) line["session"] = session;
         if (provider is not null) line["provider"] = provider;
+        if (outcome is not null) line["outcome"] = outcome;
+        if (error is not null) line["error"] = error;
         return Line(line);
     }
 
@@ -87,13 +89,41 @@ public sealed class TokenUsageReaderTests : IDisposable
         Assert.Null(report.Totals.ReasoningTokens);
         Assert.Equal(1.5, report.Totals.Cost);
         Assert.Equal(2.5, report.Totals.AiCredits);
-        Assert.Equal(new TokenUsageCoverage(2, 1, 1, 6000, 800), report.Coverage);
+        Assert.Equal(new TokenUsageCoverage(2, 1, 0, 1, 0, 0, 6000, 800), report.Coverage);
         var agentB = Assert.Single(report.ByAgent, a => a.Agent == "AgentB");
         Assert.Equal(0, agentB.CallsWithTokens);
         Assert.Null(agentB.Mean);
         Assert.Null(agentB.P50);
         var run = Assert.Single(report.ByRun);
         Assert.Equal(("7", "conversion", "completed", "csharp", 2), (run.RunId, run.Kind, run.Status, run.TargetLanguage, run.CallsWithoutTokens));
+    }
+
+    [Fact]
+    public async Task RejectedPromptsAreKeptApartFromCallsWithoutACount()
+    {
+        Write("6.jsonl", Started(Now.AddHours(-2)),
+            Call(Now.AddHours(-2), "RepairAgent", 100, 20),
+            // Recorded before "rejected" existed: a failure with no answer and no count.
+            Call(Now.AddHours(-2), "RepairAgent", null, null, success: false, promptChars: 950, responseChars: 0,
+                outcome: "failed", error: "InvalidOperationException"),
+            Call(Now.AddHours(-1), "RepairAgent", null, null, success: false, promptChars: 900, responseChars: 0,
+                outcome: "rejected", error: "InvalidOperationException"),
+            Line(new Dictionary<string, object?>
+            {
+                ["ts"] = Now.AddHours(-1).ToString("o"), ["event"] = "llm_call_skipped", ["agent"] = "RepairAgent",
+                ["reason"] = "prompt-too-large", ["estimatedTokens"] = 5000, ["limitTokens"] = 4000,
+            }));
+
+        var report = await Reader().GetReportAsync("7d", null, 0, nowUtc: Now);
+
+        Assert.Equal((3, 1, 1), (report.Totals.Calls, report.Totals.CallsWithTokens, report.Totals.RejectedCalls));
+        Assert.Equal(new TokenUsageCoverage(1, 0, 1, 0, 1, 1, 950, 0), report.Coverage);
+        var run = Assert.Single(report.ByRun);
+        Assert.Equal((1, 1), (run.CallsWithoutTokens, run.RejectedCalls));
+        var agent = Assert.Single(report.ByAgent);
+        Assert.Equal((1, 1), (agent.CallsWithoutTokens, agent.RejectedCalls));
+        var bucket = report.Buckets.Day[^1];
+        Assert.Equal((3, 1, 1), (bucket.Calls, bucket.CallsWithoutTokens, bucket.RejectedCalls));
     }
 
     [Fact]

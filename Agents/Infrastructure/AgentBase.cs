@@ -145,6 +145,7 @@ public abstract class AgentBase
         var estimatedInputTokens = TokenHelper.EstimateTokens(systemPrompt + userPrompt);
         var cancellationToken = AiLoopEvents.CancellationToken;
         cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfPromptCannotFit(systemPrompt, userPrompt, contextIdentifier);
         using var reservation = RateLimiter is null ? null : await RateLimiter.AcquireAsync(estimatedInputTokens, cancellationToken);
 
         Logger.LogDebug("[{Agent}] Executing {ApiType} for {Context}",
@@ -221,14 +222,37 @@ public abstract class AgentBase
         {
             if (LlmErrorClassifier.IsRateLimit(ex))
                 RateLimiter?.NoteRateLimitResponse(LlmErrorClassifier.GetRetryAfter(ex) ?? LlmErrorClassifier.DefaultRateLimitCooldown);
+            var tooLarge = !outcomeRecorded && LlmErrorClassifier.IsPromptTooLarge(ex);
             if (!outcomeRecorded)
                 AiLoopEvents.Call(AgentName, ProviderName, ModelId, contextIdentifier, stopwatch.ElapsedMilliseconds,
                     false, systemPrompt.Length + userPrompt.Length, 0, inputTokens, outputTokens,
-                    ex.GetType().Name, requestId, ex is OperationCanceledException, usage);
+                    ex.GetType().Name, requestId, ex is OperationCanceledException, usage,
+                    tooLarge ? AiLoopEvents.PromptTooLargeReason : null);
+            if (tooLarge)
+                throw ProviderRejectedPrompt(ex, estimatedInputTokens);
             Logger.LogError(ex, "[{Agent}] Error executing {ApiType} for {Context}",
                 AgentName, UseResponsesApi ? "Responses API" : "Chat Completions", contextIdentifier);
             throw;
         }
+    }
+
+    // Only an operator-set window can stop a call here; see ContextWindowBudget.CertainlyTooLarge.
+    private void ThrowIfPromptCannotFit(string systemPrompt, string userPrompt, string contextIdentifier)
+    {
+        var budget = ContextWindowBudget.For(Settings, ModelId);
+        var estimated = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+        if (!budget.CertainlyTooLarge(estimated)) return;
+        AiLoopEvents.CallSkipped(AgentName, ProviderName, ModelId, contextIdentifier, AiLoopEvents.PromptTooLargeReason,
+            estimated, budget.SendLimitTokens, systemPrompt.Length + userPrompt.Length);
+        throw new PromptTooLargeException(ModelId, estimated, budget.SendLimitTokens, tokensEstimated: true,
+            sentToProvider: false);
+    }
+
+    private PromptTooLargeException ProviderRejectedPrompt(Exception ex, int estimatedTokens)
+    {
+        var (tokens, limit) = LlmErrorClassifier.PromptTooLargeSize(ex);
+        return new PromptTooLargeException(ModelId, tokens ?? estimatedTokens, limit, tokensEstimated: tokens is null,
+            sentToProvider: true, ex);
     }
 
     private async Task<string> ExecuteEscalationAsync(string systemPrompt, string userPrompt, string context,
@@ -278,10 +302,13 @@ public abstract class AgentBase
         {
             if (LlmErrorClassifier.IsRateLimit(ex))
                 RateLimiter?.NoteRateLimitResponse(LlmErrorClassifier.GetRetryAfter(ex) ?? LlmErrorClassifier.DefaultRateLimitCooldown);
+            var tooLarge = !outcomeRecorded && LlmErrorClassifier.IsPromptTooLarge(ex);
             if (!outcomeRecorded)
                 AiLoopEvents.Call(AgentName, ProviderName, ModelId, context, stopwatch.ElapsedMilliseconds, false,
                     systemPrompt.Length + userPrompt.Length, 0, input, output, ex.GetType().Name, requestId,
-                    ex is OperationCanceledException, usage);
+                    ex is OperationCanceledException, usage, tooLarge ? AiLoopEvents.PromptTooLargeReason : null);
+            if (tooLarge)
+                throw ProviderRejectedPrompt(ex, estimated);
             throw;
         }
     }
@@ -376,7 +403,8 @@ public abstract class AgentBase
         string userPrompt,
         string contextIdentifier,
         int maxRetries = 3,
-        string? reasoningTier = null)
+        string? reasoningTier = null,
+        bool throwIfPromptTooLarge = false)
     {
         // Async-local, so it covers only this call even when one agent instance serves parallel calls.
         FixedReasoningTier.Value = reasoningTier;
@@ -395,6 +423,15 @@ public abstract class AgentBase
             catch (OperationCanceledException)
             {
                 throw;
+            }
+            // The same prompt cannot fit on another attempt, so it is never retried.
+            catch (PromptTooLargeException tooLarge)
+            {
+                Logger.LogWarning("[{Agent}] {Context} not retried: {Reason}{Where}", AgentName, contextIdentifier,
+                    tooLarge.Message, tooLarge.SentToProvider ? " (rejected by the provider before the model ran)" : " (not sent)");
+                AiLoopEvents.Fallback(AgentName, contextIdentifier, "prompt_too_large", tooLarge.Message);
+                if (throwIfPromptTooLarge) throw;
+                return (string.Empty, true, tooLarge.Message);
             }
             // ── Reasoning exhaustion catch (before transient error catch) ──
             catch (ReasoningExhaustionException rex) when (UseResponsesApi && ResponsesClient != null)

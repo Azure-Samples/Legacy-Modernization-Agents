@@ -45,7 +45,7 @@ public sealed partial class AiUsageLog(string metricsFolder)
 
     public void Record(string source, string? session, string agent, string provider, string model, long durationMs,
         bool success, int promptChars, int responseChars, UsageDetails? usage, string? error = null, bool cancelled = false,
-        string? requestId = null, string? endpoint = null)
+        string? requestId = null, string? endpoint = null, string? rejectedReason = null)
     {
         if (!SourcePattern().IsMatch(source)) throw new ArgumentException($"Invalid usage source '{source}'.", nameof(source));
         var reported = LlmUsage.From(usage);
@@ -57,7 +57,8 @@ public sealed partial class AiUsageLog(string metricsFolder)
             Session = session,
             RequestId = requestId,
             Endpoint = endpoint,
-            Outcome = cancelled ? "cancelled" : success ? "succeeded" : "failed",
+            Outcome = AiLoopEvents.Outcome(success, cancelled, rejectedReason),
+            Reason = rejectedReason,
             Agent = agent,
             Provider = provider,
             Model = model,
@@ -130,7 +131,8 @@ public sealed partial class AiUsageLog(string metricsFolder)
         catch (Exception ex)
         {
             Record(source, session, agent, provider, model, stopwatch.ElapsedMilliseconds, false, promptChars, 0,
-                null, ex.GetType().Name, ex is OperationCanceledException, requestId, endpoint);
+                null, ex.GetType().Name, ex is OperationCanceledException, requestId, endpoint,
+                LlmErrorClassifier.IsPromptTooLarge(ex) ? AiLoopEvents.PromptTooLargeReason : null);
             throw;
         }
     }

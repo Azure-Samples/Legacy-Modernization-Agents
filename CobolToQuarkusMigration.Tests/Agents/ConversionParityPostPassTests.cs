@@ -157,6 +157,40 @@ public class ConversionParityPostPassTests : IDisposable
     }
 
     [Fact]
+    public async Task Repair_APromptTooLargeForTheModelEndsRepairWithAPlainNote()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"parity-repair-{Guid.NewGuid():N}.java");
+        Environment.SetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS", "3");
+        const string before = "package example; class Record { int existingValue; }";
+        var context = new CobolToQuarkusMigration.Helpers.StructuralContext
+        {
+            Provenance = CobolToQuarkusMigration.Helpers.StructuralProvenance.SourceDeclared,
+            Context = new() { IsCopybook = true, DataStructure = [new() { Level = 5, Name = "REQUIRED-VALUE" }] }
+        };
+        ProgramParityResult Evaluate(IReadOnlyDictionary<string, string> files) =>
+            ConversionParityValidator.Evaluate("RECORD.cpy", path, string.Join("\n", files.Values), context, null);
+        var current = new Dictionary<string, string> { [path] = before };
+        var asked = 0;
+        try
+        {
+            await File.WriteAllTextAsync(path, before);
+            var result = await ConversionParityPostPass.RepairAsync(Evaluate(current), "05 REQUIRED-VALUE PIC 9.",
+                current, "Java", 0.75, _ =>
+                {
+                    asked++;
+                    throw new CobolToQuarkusMigration.Agents.Infrastructure.PromptTooLargeException(
+                        "model-x", 292_525, 272_000, tokensEstimated: false, sentToProvider: true);
+                }, Evaluate);
+            asked.Should().Be(1, "the next round would send the same prompt");
+            result.RepairAttempts.Should().Be(1);
+            result.RepairNote.Should().Be("Repair stopped: prompt too large for model-x: 292,525 tokens, limit 272,000. "
+                + "The model did not run. Original output retained.");
+            (await File.ReadAllTextAsync(path)).Should().Be(before);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public async Task RunAsync_StrictGateRejectsPartiallyUnknownEvidenceAndArtifactWriteFailure()
     {
         var root = Path.Combine(Path.GetTempPath(), $"parity-strict-{Guid.NewGuid():N}");

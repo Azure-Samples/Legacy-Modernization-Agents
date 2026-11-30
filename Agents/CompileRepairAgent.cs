@@ -55,7 +55,9 @@ public sealed class CompileRepairAgent : AgentBase
                 : string.Join(Environment.NewLine + Environment.NewLine, task.Declarations),
         });
 
-        var (response, usedFallback, reason) = await ExecuteWithFallbackAsync(system, user, $"{task.File} [compile-repair]");
+        // Throws PromptTooLargeException: the gate stops repairing this file rather than asking again next round.
+        var (response, usedFallback, reason) = await ExecuteWithFallbackAsync(system, user, $"{task.File} [compile-repair]",
+            throwIfPromptTooLarge: true);
         if (usedFallback || string.IsNullOrWhiteSpace(response))
         {
             Logger.LogWarning("[{Agent}] No repair for {File}: {Reason}", AgentName, task.File, reason ?? "empty response");

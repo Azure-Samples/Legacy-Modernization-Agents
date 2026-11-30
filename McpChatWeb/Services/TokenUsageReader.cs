@@ -7,28 +7,34 @@ namespace McpChatWeb.Services;
 
 public sealed record TokenUsageTotals(int Calls, int CallsWithTokens, long InputTokens, long OutputTokens, long TotalTokens,
     long? CacheReadTokens, long? CacheWriteTokens, long? ReasoningTokens, double? Cost, int CostCalls, double? AiCredits,
-    int AiCreditsCalls);
+    int AiCreditsCalls, int RejectedCalls = 0);
 
 // Calls without reported tokens keep their text sizes in characters; they are never converted into tokens.
+// CallsWithoutTokens = FromOlderVersions + FailedBeforeAnswer + NoCountReported: calls whose usage is unknown.
 // FromOlderVersions: recorded before usage capture existed (the line has no cacheReadTokens field at all).
-public sealed record TokenUsageCoverage(int CallsWithoutTokens, int FromOlderVersions, int FailedCallsWithoutTokens,
-    long PromptCharsWithoutTokens, long ResponseCharsWithoutTokens);
+// FailedBeforeAnswer: failed with no answer text, so there was nothing to count.
+// RejectedBeforeModel: the provider refused the prompt (too large) before the model ran, so no tokens were used;
+// these are not in CallsWithoutTokens. NotSent: prompts stopped before sending; they are not calls at all.
+// The character sums cover CallsWithoutTokens only.
+public sealed record TokenUsageCoverage(int CallsWithoutTokens, int FromOlderVersions, int FailedBeforeAnswer,
+    int NoCountReported, int RejectedBeforeModel, int NotSent, long PromptCharsWithoutTokens,
+    long ResponseCharsWithoutTokens);
 
 public sealed record TokenUsageRun(string RunId, string Kind, string Status, DateTime? StartedAt, DateTime? FinishedAt,
     DateTime? LastCallAt, string? TargetLanguage, IReadOnlyList<string> Models, int Calls, int CallsWithTokens,
     int CallsWithoutTokens, long InputTokens, long OutputTokens, long TotalTokens, long? CacheReadTokens, double? Cost,
-    double? AiCredits, IReadOnlyList<string> Providers);
+    double? AiCredits, IReadOnlyList<string> Providers, int RejectedCalls = 0);
 
 public sealed record TokenUsageAgent(string Agent, int Calls, int CallsWithTokens, long InputTokens, long OutputTokens,
     long TotalTokens, double? Mean, long? P50, long? P95, long? Max, IReadOnlyList<string> Models,
-    IReadOnlyList<string> Providers);
+    IReadOnlyList<string> Providers, int CallsWithoutTokens = 0, int RejectedCalls = 0);
 
 // Work area: "parser" (teach-parser), "code" (conversion runs), "portal" (portal chat and Prompt Studio),
 // "other" for any other usage source.
 public sealed record TokenUsageArea(string Area, int Calls, int CallsWithTokens, long TotalTokens);
 
 public sealed record TokenUsageBucket(DateTime Start, int Calls, int CallsWithTokens, int CallsWithoutTokens,
-    long InputTokens, long OutputTokens, long? CacheReadTokens);
+    long InputTokens, long OutputTokens, long? CacheReadTokens, int RejectedCalls = 0);
 
 public sealed record TokenUsageBuckets(IReadOnlyList<TokenUsageBucket> Hour, IReadOnlyList<TokenUsageBucket> Day,
     IReadOnlyList<TokenUsageBucket> Week);
@@ -82,16 +88,20 @@ public sealed partial class TokenUsageReader
 
     private sealed record Call(DateTime Ts, string RunId, string Kind, string Agent, string? Model, string? Provider,
         bool Success, long? Input, long? Output, long? CacheRead, long? CacheWrite, long? Reasoning, double? Cost,
-        long? NanoAiu, long PromptChars, long ResponseChars, bool OlderVersion)
+        long? NanoAiu, long PromptChars, long ResponseChars, bool OlderVersion, bool RejectedOutcome = false)
     {
         public bool HasTokens => Input is not null && Output is not null;
+        public bool Rejected => RejectedOutcome && !HasTokens;
+        public bool Unknown => !HasTokens && !Rejected;
         public long Total => (Input ?? 0) + (Output ?? 0);
     }
 
     private sealed record RunMeta(string RunId, string Kind, DateTime? StartedAt, DateTime? LastStartedAt,
         DateTime? FinishedAt, string? FinishedStatus, string? TargetLanguage);
 
-    private sealed record ParsedFile(List<Call> Calls, List<RunMeta> Runs, DateTime LastWriteUtc);
+    private sealed record Skipped(DateTime Ts, string RunId);
+
+    private sealed record ParsedFile(List<Call> Calls, List<RunMeta> Runs, DateTime LastWriteUtc, List<Skipped> Skips);
 
     public async Task<TokenUsageReport> GetReportAsync(string window, string? runId, int tzOffsetMinutes,
         CancellationToken ct = default, DateTime? nowUtc = null)
@@ -116,8 +126,8 @@ public sealed partial class TokenUsageReader
                 var t = Totals(r.Calls);
                 return new TokenUsageRun(r.Meta.RunId, r.Meta.Kind, r.Status, r.Meta.StartedAt ?? r.Calls.Min(c => c.Ts),
                     r.Meta.FinishedAt, r.Calls.Max(c => c.Ts), r.Meta.TargetLanguage, Models(r.Calls), t.Calls,
-                    t.CallsWithTokens, t.Calls - t.CallsWithTokens, t.InputTokens, t.OutputTokens, t.TotalTokens,
-                    t.CacheReadTokens, t.Cost, t.AiCredits, Providers(r.Calls));
+                    t.CallsWithTokens, Unknown(t), t.InputTokens, t.OutputTokens, t.TotalTokens,
+                    t.CacheReadTokens, t.Cost, t.AiCredits, Providers(r.Calls), t.RejectedCalls);
             })
             .OrderByDescending(r => r.LastCallAt).ThenByDescending(r => r.RunId, StringComparer.Ordinal)
             .ToList();
@@ -129,14 +139,20 @@ public sealed partial class TokenUsageReader
                 var t = Totals(g.ToList());
                 return new TokenUsageAgent(g.Key, t.Calls, t.CallsWithTokens, t.InputTokens, t.OutputTokens, t.TotalTokens,
                     reported.Count > 0 ? reported.Average() : null, Percentile(reported, 0.50), Percentile(reported, 0.95),
-                    reported.Count > 0 ? reported[^1] : null, Models(g.ToList()), Providers(g.ToList()));
+                    reported.Count > 0 ? reported[^1] : null, Models(g.ToList()), Providers(g.ToList()), Unknown(t),
+                    t.RejectedCalls);
             })
             .OrderByDescending(a => a.TotalTokens).ThenByDescending(a => a.Calls).ThenBy(a => a.Agent, StringComparer.Ordinal)
             .ToList();
 
-        var without = calls.Where(c => !c.HasTokens).ToList();
+        var without = calls.Where(c => c.Unknown).ToList();
+        var older = without.Count(c => c.OlderVersion);
+        var failed = without.Count(c => !c.OlderVersion && !c.Success && c.ResponseChars == 0);
+        var notSent = files.SelectMany(f => f.Skips)
+            .Count(s => (runId is null || s.RunId == runId) && (windowStart is null || s.Ts >= windowStart));
         return new TokenUsageReport(now, window, windowStart, (int)offset.TotalMinutes, runId, Totals(calls),
-            new TokenUsageCoverage(without.Count, without.Count(c => c.OlderVersion), without.Count(c => !c.Success),
+            new TokenUsageCoverage(without.Count, older, failed, without.Count - older - failed,
+                calls.Count(c => c.Rejected), notSent,
                 without.Sum(c => c.PromptChars),
                 without.Sum(c => c.ResponseChars)),
             byRun, byAgent,
@@ -197,7 +213,7 @@ public sealed partial class TokenUsageReader
             var start = first + step * i;
             var t = Totals(sums.GetValueOrDefault(start) ?? []);
             return new TokenUsageBucket(DateTime.SpecifyKind(start - offset, DateTimeKind.Utc), t.Calls, t.CallsWithTokens,
-                t.Calls - t.CallsWithTokens, t.InputTokens, t.OutputTokens, t.CacheReadTokens);
+                Unknown(t), t.InputTokens, t.OutputTokens, t.CacheReadTokens, t.RejectedCalls);
         }).ToList();
     }
 
@@ -211,8 +227,12 @@ public sealed partial class TokenUsageReader
         return new TokenUsageTotals(calls.Count, reported.Count, input, output, input + output,
             SumReported(reported, c => c.CacheRead), SumReported(reported, c => c.CacheWrite), SumReported(reported, c => c.Reasoning),
             costed.Count > 0 ? costed.Sum(c => c.Cost!.Value) : null, costed.Count,
-            credited.Count > 0 ? credited.Sum(c => c.NanoAiu!.Value) / 1_000_000_000d : null, credited.Count);
+            credited.Count > 0 ? credited.Sum(c => c.NanoAiu!.Value) / 1_000_000_000d : null, credited.Count,
+            calls.Count(c => c.Rejected));
     }
+
+    // Calls whose usage is unknown; a rejected call is known to have used no tokens.
+    private static int Unknown(TokenUsageTotals t) => t.Calls - t.CallsWithTokens - t.RejectedCalls;
 
     // Null when no call reported the count, so "not reported" never shows up as zero.
     private static long? SumReported(List<Call> calls, Func<Call, long?> field) =>
@@ -280,6 +300,7 @@ public sealed partial class TokenUsageReader
     private ParsedFile Parse(FileInfo file, string fileId, string? source)
     {
         var calls = new List<Call>();
+        var skips = new List<Skipped>();
         DateTime? firstStarted = null, lastStarted = null, finishedAt = null, firstTs = null;
         string? finishedStatus = null, targetLanguage = null;
         var sessions = new Dictionary<string, DateTime>(StringComparer.Ordinal);
@@ -323,9 +344,15 @@ public sealed partial class TokenUsageReader
                             Long(root, "inputTokens"), Long(root, "outputTokens"), Long(root, "cacheReadTokens"),
                             Long(root, "cacheWriteTokens"), Long(root, "reasoningTokens"), Double(root, "cost"),
                             Long(root, "nanoAiu"), Long(root, "promptChars") ?? 0, Long(root, "responseChars") ?? 0,
-                            !root.TryGetProperty("cacheReadTokens", out _)));
+                            !root.TryGetProperty("cacheReadTokens", out _),
+                            Str(root, "outcome") == AiLoopEvents.Rejected));
                         if (source is not null)
                             sessions.TryAdd(runId, ts);
+                        break;
+                    case AiLoopEvents.LlmCallSkipped:
+                        var skippedSession = source is null ? null : Str(root, "session");
+                        skips.Add(new Skipped(ts, source is null ? fileId
+                            : skippedSession is not null && FileIdPattern().IsMatch(skippedSession) ? $"{source}:{skippedSession}" : source));
                         break;
                 }
             }
@@ -340,7 +367,7 @@ public sealed partial class TokenUsageReader
                 ? [new RunMeta(fileId, Conversion, firstStarted ?? firstTs, lastStarted, finishedAt, finishedStatus, targetLanguage)]
                 : new List<RunMeta>())
             : sessions.Select(s => new RunMeta(s.Key, source, s.Value, null, null, null, null)).ToList();
-        return new ParsedFile(calls, runs, file.LastWriteTimeUtc);
+        return new ParsedFile(calls, runs, file.LastWriteTimeUtc, skips);
     }
 
     private static DateTime? Time(JsonElement root) =>

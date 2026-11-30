@@ -8,6 +8,27 @@ namespace CobolToQuarkusMigration.Tests.Infrastructure;
 public class LlmErrorClassifierTests
 {
     [Theory]
+    [InlineData("Execution failed: Request exceeds the model's prompt budget after reserving output (292525 tokens; limit 272000).", 292525, 272000)]
+    [InlineData("This model's maximum context length is 128000 tokens. However, your messages resulted in 130500 tokens.", 130500, 128000)]
+    [InlineData("prompt is too long: 210000 tokens > 200000 maximum", 210000, 200000)]
+    [InlineData("Error code: context_length_exceeded", null, null)]
+    public void PromptTooLarge_IsRecognisedWithTheSizeTheProviderStated(string message, int? tokens, int? limit)
+    {
+        var ex = new HttpRequestException("wrapper", new InvalidOperationException(message));
+
+        LlmErrorClassifier.IsPromptTooLarge(ex).Should().BeTrue();
+        LlmErrorClassifier.PromptTooLargeSize(ex).Should().Be((tokens, limit));
+    }
+
+    [Theory]
+    [InlineData("Request too large for gpt-4o on tokens per min (TPM): Limit 30000, Requested 45000.")]
+    [InlineData("The operation timed out.")]
+    public void PromptTooLarge_IsNotARateLimitOrAnOrdinaryFailure(string message)
+    {
+        LlmErrorClassifier.IsPromptTooLarge(new InvalidOperationException(message)).Should().BeFalse();
+    }
+
+    [Theory]
     [InlineData("30", 30)]
     [InlineData("0", 0)]
     [InlineData("   ", null)]

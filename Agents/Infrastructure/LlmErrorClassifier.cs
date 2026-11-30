@@ -61,6 +61,43 @@ public static class LlmErrorClassifier
                message.Contains("failed to list models");
     }
 
+    // Copilot: "exceeds the model's prompt budget"; OpenAI/Azure: "context_length_exceeded", "maximum context
+    // length"; Responses API: "exceeds the context window"; Anthropic: "prompt is too long".
+    private static readonly Regex PromptTooLargeMessage = new(
+        @"prompt budget|context[_ ]length[_ ]exceeded|maximum context length|exceeds the context window|prompt is too long",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly (Regex Pattern, int TokensGroup, int LimitGroup)[] PromptTooLargeCounts =
+    [
+        (new(@"\((\d+) tokens; limit (\d+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2),
+        (new(@"maximum context length is (\d+) tokens.*?resulted in (\d+) tokens", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled), 2, 1),
+        (new(@"(\d+) tokens > (\d+) maximum", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2),
+    ];
+
+    // True when the provider refused the prompt as larger than the model accepts; the model did not run.
+    public static bool IsPromptTooLarge(Exception ex)
+    {
+        // "Request too large ... tokens per min" is a rate limit, not a prompt that can never fit.
+        if (IsRateLimit(ex)) return false;
+        for (var e = ex; e is not null; e = e.InnerException)
+            if (e is PromptTooLargeException || PromptTooLargeMessage.IsMatch(e.Message)) return true;
+        return false;
+    }
+
+    // The prompt size and limit the provider stated in its rejection; null where it did not say.
+    public static (int? PromptTokens, int? LimitTokens) PromptTooLargeSize(Exception ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+            foreach (var (pattern, tokensGroup, limitGroup) in PromptTooLargeCounts)
+                if (pattern.Match(e.Message) is { Success: true } match
+                    && int.TryParse(match.Groups[tokensGroup].Value, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var tokens)
+                    && int.TryParse(match.Groups[limitGroup].Value, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var limit))
+                    return (tokens, limit);
+        return (null, null);
+    }
+
     /// <summary>True when the provider's content filter blocked the prompt or the answer.</summary>
     public static bool IsContentFilter(Exception ex)
     {

@@ -5,6 +5,7 @@
 using System.Text;
 using System.Text.Json;
 using CobolToQuarkusMigration.Agents;
+using CobolToQuarkusMigration.Agents.Infrastructure;
 using CobolToQuarkusMigration.Models;
 using Microsoft.Extensions.Logging;
 
@@ -97,6 +98,8 @@ public static class CSharpCompileGate
         // Why a file's last repair was not kept. A rejected or undone round used to end repair with
         // rounds to spare; the next round now tries again and is told what went wrong.
         var feedback = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        // Files whose repair prompt is too large for the model: asking again would fail the same way.
+        var tooLarge = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
 
         if (callTargets is not null)
             GeneratedProjectScaffold.Write(runFolder, rootNamespace, callTargets: callTargets, sharedNamespace: sharedNamespace);
@@ -161,6 +164,7 @@ public static class CSharpCompileGate
                         new CompileRepairSourceIndex(runFolder, generatedFiles, sourceFiles, sourceDirectory))
                     : CompileRepairPlanner.Plan(toRepair, typeIndex, sources, sharedNamespace, settings, cobolByName))
                 .Where(t => !t.File.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase))
+                .Where(t => !tooLarge.ContainsKey(t.File))
                 .ToList();
 
             var repaired = imported.Count;
@@ -175,7 +179,14 @@ public static class CSharpCompileGate
                         ? task with { Instructions = [.. task.Instructions,
                             $"Your previous repair of this file was not kept: {last}. Do not repeat it; make a different, smaller fix."] }
                         : task;
-                    var (result, rejection) = await repairAgent.RepairWithReasonAsync(asked, sources[task.File]);
+                    string? result, rejection;
+                    try { (result, rejection) = await repairAgent.RepairWithReasonAsync(asked, sources[task.File]); }
+                    catch (PromptTooLargeException ex)
+                    {
+                        tooLarge[task.File] = ex.Message;
+                        logger.LogWarning("[CompileGate] Round {Round}: repair stopped for {File}: {Reason}", round, task.File, ex.Message);
+                        return;
+                    }
                     if (result is null)
                     {
                         feedback[task.File] = rejection ?? "no repair came back";

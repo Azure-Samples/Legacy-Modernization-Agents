@@ -66,6 +66,11 @@ public static class AiLoopEvents
 
     public const string LlmRequestStarted = "llm_request_started";
 
+    // Not an llm_call: the prompt was stopped before sending, so nothing reached the provider.
+    public const string LlmCallSkipped = "llm_call_skipped";
+    public const string Rejected = "rejected";
+    public const string PromptTooLargeReason = "prompt-too-large";
+
     public static void Started(int runId, string mode, string targetLanguage, string outputFolder)
     {
         MetricsSink.CurrentRunId = runId;
@@ -187,7 +192,8 @@ public static class AiLoopEvents
 
     public static void Call(string agent, string provider, string model, string context, long durationMs,
         bool success, int promptChars, int responseChars, long? inputTokens, long? outputTokens, string? error,
-        string? requestId = null, bool cancelled = false, Microsoft.Extensions.AI.UsageDetails? usage = null)
+        string? requestId = null, bool cancelled = false, Microsoft.Extensions.AI.UsageDetails? usage = null,
+        string? rejectedReason = null)
     {
         if (MetricsSink.CurrentRunId is null) return;
         var reported = LlmUsage.From(usage);
@@ -195,7 +201,8 @@ public static class AiLoopEvents
         {
             Event = LlmCall,
             RequestId = requestId,
-            Outcome = cancelled ? "cancelled" : success ? "succeeded" : "failed",
+            Outcome = Outcome(success, cancelled, rejectedReason),
+            Reason = rejectedReason,
             Agent = agent,
             Provider = provider,
             Model = model,
@@ -212,6 +219,28 @@ public static class AiLoopEvents
             reported.Cost,
             reported.NanoAiu,
             Error = error?.Split(':', 2)[0],
+        });
+    }
+
+    // A provider rejection (e.g. prompt too large) means the model never ran, unlike a failure part-way.
+    public static string Outcome(bool success, bool cancelled, string? rejectedReason) =>
+        cancelled ? "cancelled" : success ? "succeeded" : rejectedReason is not null ? Rejected : "failed";
+
+    public static void CallSkipped(string agent, string provider, string model, string context, string reason,
+        int estimatedTokens, int limitTokens, int promptChars)
+    {
+        if (MetricsSink.CurrentRunId is null) return;
+        MetricsSink.EmitAmbient(new
+        {
+            Event = LlmCallSkipped,
+            Agent = agent,
+            Provider = provider,
+            Model = model,
+            Context = context,
+            Reason = reason,
+            EstimatedTokens = estimatedTokens,
+            LimitTokens = limitTokens,
+            PromptChars = promptChars,
         });
     }
 

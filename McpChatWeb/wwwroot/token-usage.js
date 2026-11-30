@@ -250,22 +250,40 @@ class TokenUsageView {
       ${t.calls ? this.renderRuns(d) + this.renderAgents(d) : `<div class="tku-empty"><p>No AI calls in this period.${d.lastCallAt ? ` The last one was on ${this.esc(this.when(d.lastCallAt))}; pick a longer period to see it.` : ''}</p></div>`}`;
   }
 
+  // "1 call was" / "2 calls were": the coverage notes are read as plain sentences.
+  calls(n, singular, plural) {
+    return `${this.num(n)} ${n === 1 ? singular : plural}`;
+  }
+
+  // Calls with an unknown count, calls the provider rejected before the model ran (known to use no tokens)
+  // and prompts never sent are told apart, so a rejected prompt never reads as lost usage data.
   renderCoverage(d) {
     const c = d.coverage || {};
-    if (!c.callsWithoutTokens) return '';
-    const other = c.callsWithoutTokens - c.fromOlderVersions;
-    const parts = [];
-    if (c.fromOlderVersions)
-      parts.push(`${this.num(c.fromOlderVersions)} come from runs recorded before this version, when the Copilot usage event was not saved.`);
-    if (other > 0)
-      parts.push(`${this.num(other)} were recorded by this version but the provider sent no count${c.failedCallsWithoutTokens ? ` (${this.num(c.failedCallsWithoutTokens)} of all calls without a count failed)` : ''}.`);
-    return `<div class="tku-banner" role="note">
+    const notes = [];
+    if (c.callsWithoutTokens) {
+      const parts = [];
+      if (c.fromOlderVersions)
+        parts.push(`${this.num(c.fromOlderVersions)} come from runs recorded before this version, when the Copilot usage event was not saved.`);
+      if (c.failedBeforeAnswer)
+        parts.push(`${this.calls(c.failedBeforeAnswer, 'call', 'calls')} failed before an answer came back, so there is no count.`);
+      if (c.noCountReported)
+        parts.push(`${this.calls(c.noCountReported, 'call', 'calls')} got an answer but the provider sent no count.`);
+      notes.push(`<div class="tku-banner" role="note">
       <strong>${this.num(c.callsWithoutTokens)} of ${this.num(d.totals?.calls)} calls have no token count.</strong>
       ${parts.map(p => this.esc(p)).join(' ')}
       They are left out of the token totals, not counted as zero. Their text size was
       ${this.esc(this.num(c.promptCharsWithoutTokens))} characters sent and ${this.esc(this.num(c.responseCharsWithoutTokens))} characters received
       (characters, not tokens).
-    </div>`;
+    </div>`);
+    }
+    const plain = [];
+    if (c.rejectedBeforeModel)
+      plain.push(`${this.calls(c.rejectedBeforeModel, 'call was', 'calls were')} rejected before the model ran (prompt too large), so ${c.rejectedBeforeModel === 1 ? 'it' : 'they'} used no tokens.`);
+    if (c.notSent)
+      plain.push(`${this.calls(c.notSent, 'prompt was', 'prompts were')} not sent because ${c.notSent === 1 ? 'it was' : 'they were'} too large for the model; ${c.notSent === 1 ? 'it is' : 'they are'} not counted as ${c.notSent === 1 ? 'a call' : 'calls'}.`);
+    if (plain.length)
+      notes.push(`<div class="tku-note" role="note">${plain.map(p => this.esc(p)).join(' ')}</div>`);
+    return notes.join('');
   }
 
   renderCards(d) {
@@ -278,7 +296,8 @@ class TokenUsageView {
         ? card('Total tokens', this.short(t.totalTokens),
           `${this.esc(this.short(t.inputTokens))} in · ${this.esc(this.short(t.outputTokens))} out`, `${this.num(t.totalTokens)} tokens`)
         : card('Total tokens', '—', 'no call reported a count'),
-      card('Calls', this.num(t.calls), `${this.esc(this.num(t.callsWithTokens))} of ${this.esc(this.num(t.calls))} reported tokens`),
+      card('Calls', this.num(t.calls), `${this.esc(this.num(t.callsWithTokens))} of ${this.esc(this.num(t.calls))} reported tokens${
+        t.rejectedCalls ? ` · ${this.esc(this.num(t.rejectedCalls))} rejected before the model ran` : ''}`),
     ];
     if (t.cacheReadTokens !== null && t.cacheReadTokens !== undefined)
       cards.push(card('Read from cache', this.short(t.cacheReadTokens), 'input tokens the provider served from its cache',
@@ -317,10 +336,16 @@ class TokenUsageView {
     const bars = buckets.map((b, i) => {
       const x = left + i * slot + (slot - barW) / 2;
       const input = b.inputTokens || 0, output = b.outputTokens || 0;
-      const tip = `${this.bucketLabel(b.start, period, true)}\nInput: ${this.num(input)} tokens\nOutput: ${this.num(output)} tokens\nCalls: ${this.num(b.calls)}${b.callsWithoutTokens ? ` (${this.num(b.callsWithoutTokens)} without a token count)` : ''}`;
+      const apart = [b.callsWithoutTokens ? `${this.num(b.callsWithoutTokens)} without a token count` : '',
+        b.rejectedCalls ? `${this.num(b.rejectedCalls)} rejected before the model ran, no tokens used` : ''].filter(Boolean);
+      const tip = `${this.bucketLabel(b.start, period, true)}\nInput: ${this.num(input)} tokens\nOutput: ${this.num(output)} tokens\nCalls: ${this.num(b.calls)}${apart.length ? ` (${apart.join(', ')})` : ''}`;
       const inputTop = y(input), outputTop = y(input + output);
-      const missing = b.callsWithoutTokens > 0
-        ? `<rect class="tku-bar-missing" x="${x.toFixed(1)}" y="${(top + plotH + 2).toFixed(1)}" width="${barW.toFixed(1)}" height="3"></rect>` : '';
+      // Under the bar: orange for an unknown count; grey after it for a rejected call, which used no tokens.
+      const missingW = b.callsWithoutTokens > 0 && b.rejectedCalls > 0 ? barW / 2 : barW;
+      const missing = (b.callsWithoutTokens > 0
+        ? `<rect class="tku-bar-missing" x="${x.toFixed(1)}" y="${(top + plotH + 2).toFixed(1)}" width="${missingW.toFixed(1)}" height="3"></rect>` : '')
+        + (b.rejectedCalls > 0
+          ? `<rect class="tku-bar-rejected" x="${(x + barW - missingW).toFixed(1)}" y="${(top + plotH + 2).toFixed(1)}" width="${missingW.toFixed(1)}" height="3"></rect>` : '');
       const label = i % labelEvery === 0
         ? `<text class="tku-axis" x="${(x + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle">${this.esc(this.bucketLabel(b.start, period))}</text>` : '';
       return `<g class="tku-bar"><title>${this.esc(tip)}</title>
@@ -332,13 +357,14 @@ class TokenUsageView {
     const grid = [0, 0.5, 1].map(f => `<line class="tku-grid" x1="${left}" x2="${W - right}" y1="${y(max * f).toFixed(1)}" y2="${y(max * f).toFixed(1)}"></line>
       <text class="tku-axis" x="${left - 6}" y="${(y(max * f) + 4).toFixed(1)}" text-anchor="end">${this.esc(this.short(Math.round(max * f)))}</text>`).join('');
     const empty = max ? '' : `<text class="tku-chart-note" x="${left + plotW / 2}" y="${top + plotH / 2}" text-anchor="middle">${
-      buckets.some(b => b.calls) ? 'No reported token counts in this range (orange marks: calls without a count)' : 'No AI calls in this range'}</text>`;
+      buckets.some(b => b.calls) ? 'No reported token counts in this range (orange marks: calls without a count; grey: rejected before the model ran)' : 'No AI calls in this range'}</text>`;
     return `<section class="tku-section">
       <div class="tku-section-head"><h3>Tokens per ${period} <span class="tku-dim">(${this.esc(TokenUsageView.periods[period].range)}${this.runId ? ', this run' : ', all runs'})</span></h3>
         <div class="tku-segs" role="group" aria-label="Group by">${toggle}</div></div>
       <svg class="tku-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Input and output tokens per ${period}">${grid}${bars}${empty}</svg>
       <div class="tku-legend"><span><i class="tku-sw tku-sw-in"></i>Input</span><span><i class="tku-sw tku-sw-out"></i>Output</span>
-        <span><i class="tku-sw tku-sw-missing"></i>Had calls without a token count</span><span class="tku-dim">Hover a bar for the numbers.</span></div>
+        <span><i class="tku-sw tku-sw-missing"></i>Calls without a token count</span>
+        <span><i class="tku-sw tku-sw-rejected"></i>Rejected before the model ran (no tokens used)</span><span class="tku-dim">Hover a bar for the numbers.</span></div>
     </section>`;
   }
 
@@ -370,7 +396,8 @@ class TokenUsageView {
         <td class="num">${r.callsWithTokens ? this.num(r.inputTokens) : '—'}</td>
         <td class="num">${r.callsWithTokens ? this.num(r.outputTokens) : '—'}</td>
         <td class="num"><strong>${r.callsWithTokens ? this.num(r.totalTokens) : '—'}</strong></td>
-        <td class="num">${r.callsWithoutTokens ? `<span class="tku-warn">${this.num(r.callsWithoutTokens)}</span>` : '0'}</td>
+        <td class="num">${r.callsWithoutTokens ? `<span class="tku-warn">${this.num(r.callsWithoutTokens)}</span>` : '0'}${
+          r.rejectedCalls ? ` <span class="tku-dim" title="Rejected before the model ran (prompt too large); no tokens used">+${this.num(r.rejectedCalls)} rejected</span>` : ''}</td>
       </tr>`).join('');
     return `<section class="tku-section">
       <div class="tku-section-head"><h3>Runs <span class="tku-dim">(click a run to see only its agents and chart)</span></h3></div>
@@ -386,7 +413,8 @@ class TokenUsageView {
     if (!agents.length) return '';
     const rows = agents.map(a => `<tr>
         <td>${this.esc(a.agent)}</td>
-        <td class="num">${this.num(a.calls)}${a.callsWithTokens < a.calls ? ` <span class="tku-warn" title="Calls without a token count">(${this.num(a.calls - a.callsWithTokens)} no count)</span>` : ''}</td>
+        <td class="num">${this.num(a.calls)}${a.callsWithoutTokens ? ` <span class="tku-warn" title="Calls without a token count">(${this.num(a.callsWithoutTokens)} no count)</span>` : ''}${
+          a.rejectedCalls ? ` <span class="tku-dim" title="Rejected before the model ran (prompt too large)">(${this.num(a.rejectedCalls)} rejected, no tokens used)</span>` : ''}</td>
         <td class="num">${a.callsWithTokens ? this.num(a.inputTokens) : '—'}</td>
         <td class="num">${a.callsWithTokens ? this.num(a.outputTokens) : '—'}</td>
         <td class="num"><strong>${a.callsWithTokens ? this.num(a.totalTokens) : '—'}</strong></td>

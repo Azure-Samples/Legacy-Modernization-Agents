@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using CobolToQuarkusMigration.Agents;
+using CobolToQuarkusMigration.Agents.Infrastructure;
 using CobolToQuarkusMigration.Models;
 using Microsoft.Extensions.Logging;
 
@@ -43,6 +44,8 @@ public static class JavaCompileGate
             // Why a file's last candidate was not kept. A rejected or rolled-back round used to end
             // repair with rounds to spare; the next round now tries again and is told what went wrong.
             var feedback = new Dictionary<string, string>(StringComparer.Ordinal);
+            // Files whose repair prompt is too large for the model: asking again would fail the same way.
+            var tooLarge = new HashSet<string>(StringComparer.Ordinal);
             var extended = false;
             result = await BuildAsync(folder, Timeout(settings), executable, cancellationToken);
             Record(result);
@@ -64,6 +67,7 @@ public static class JavaCompileGate
                         $"Repair round {round + (startedRound ? 0 : 1)} of {maxRounds}: file {fileIndex} of {errorFiles.Count} "
                         + $"({result.Errors.Count} compile error(s) before this round)");
                     var path = Path.GetFullPath(Path.Combine(folder, group.Key));
+                    if (tooLarge.Contains(path)) continue;
                     var mapped = (generatedFiles ?? []).Where(file => !string.IsNullOrWhiteSpace(file.FilePath)
                         && Path.GetFullPath(file.FilePath) == path).ToList();
                     if (!IsInside(folder, path) || mapped.Count != 1 || !File.Exists(mapped[0].OriginalSourcePath))
@@ -104,6 +108,12 @@ public static class JavaCompileGate
                             new ProgramParityResult { Program = file.OriginalCobolFileName, Outcome = ParityOutcome.NotEvaluated },
                             group.ToList(), related,
                             PreviousAttempt: feedback.GetValueOrDefault(path))).WaitAsync(cancellationToken);
+                    }
+                    catch (PromptTooLargeException ex)
+                    {
+                        logger.LogWarning("Compiler repair stopped for {File}: {Reason}. Original output retained.", group.Key, ex.Message);
+                        tooLarge.Add(path);
+                        continue;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {

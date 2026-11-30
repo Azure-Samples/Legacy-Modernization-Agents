@@ -16,6 +16,8 @@
 .tku-filter { margin: 0 0 12px; padding: 8px 12px; border-radius: 10px; background: var(--cp-accent-soft); }
 .tku-banner { margin: 0 0 14px; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--cp-warning);
   background: color-mix(in srgb, var(--cp-warning) 10%, var(--cp-surface)); line-height: 1.5; }
+.tku-note { margin: 0 0 14px; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--cp-border);
+  background: var(--cp-surface); color: var(--cp-text-soft); line-height: 1.5; }
 .tku-empty { padding: 24px; border: 1px dashed var(--cp-border-strong); border-radius: 16px; text-align: center; background: var(--cp-surface); }
 .tku-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .tku-card { padding: 12px 14px; border: 1px solid var(--cp-border); border-radius: 14px; background: var(--cp-surface); }
@@ -39,11 +41,13 @@
 .tku-bar-in { fill: var(--cp-link); }
 .tku-bar-out { fill: var(--cp-accent); }
 .tku-bar-missing { fill: var(--cp-warning); }
+.tku-bar-rejected { fill: var(--cp-text-muted); }
 .tku-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 6px; color: var(--cp-text-muted); font-size: 12px; }
 .tku-sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 .tku-sw-in { background: var(--cp-link); }
 .tku-sw-out { background: var(--cp-accent); }
 .tku-sw-missing { background: var(--cp-warning); height: 4px; vertical-align: 2px; }
+.tku-sw-rejected { background: var(--cp-text-muted); height: 4px; vertical-align: 2px; }
 .tku-table-wrap { overflow-x: auto; }
 .tku-table { width: 100%; border-collapse: collapse; }
 .tku-table th, .tku-table td { padding: 6px 8px; border-bottom: 1px solid var(--cp-border); text-align: left; white-space: nowrap; }

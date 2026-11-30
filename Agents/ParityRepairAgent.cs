@@ -68,7 +68,9 @@ public sealed class ParityRepairAgent : AgentBase
         });
         // Compile repair shares this agent but keeps the complexity-based tier.
         var tier = request.CompilerDiagnostics is { Count: > 0 } ? null : ReasoningTier(Settings?.ParityRepair?.ReasoningEffort);
-        var (response, fallback, reason) = await ExecuteWithFallbackAsync(system, user, request.Program, reasoningTier: tier);
+        // A prompt too large for the model ends repair for this program instead of failing the same way next round.
+        var (response, fallback, reason) = await ExecuteWithFallbackAsync(system, user, request.Program, reasoningTier: tier,
+            throwIfPromptTooLarge: true);
         if (fallback || string.IsNullOrWhiteSpace(response)
             || (!UseResponsesApi && !ProviderReportedNormalEnd(request.Program)))
         {

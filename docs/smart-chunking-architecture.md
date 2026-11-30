@@ -1,6 +1,6 @@
 # Smart Chunking & Token Strategy Architecture
 
-> **Last updated**: 2026-11-18  
+> **Last updated**: 2026-11-30  
 > This document describes the token management and smart chunking architecture used by the Legacy Modernization Agents to process COBOL source files for migration to Java/C#.
 
 ---
@@ -33,6 +33,7 @@ The size thresholds do not see what a whole-program prompt adds to the source: t
 - **Checks:** before conversion, a program whose source alone exceeds the budget goes to chunking. The whole-program converters check the fully assembled prompt again just before sending it. If it is over budget, the program is converted in chunks sized to fit and the prompt is never sent.
 - **Log:** each re-route writes one `📐 Context budget:` line with the program name and token counts, never source.
 - **When chunking cannot help:** if the shared context alone leaves no room for source, chunking is not possible. The program is sent whole as before, with a warning.
+- **Prompts that cannot fit:** every model call checks its prompt before sending. Only a configured `ContextWindowSize` can stop a call, and only when the estimate is over the window minus the reserved output by more than the 10% margin; the family default is a guess, so it never stops a call. A stopped prompt is not sent and writes `llm_call_skipped`. When the provider itself refuses a prompt as too large (for example "exceeds the model's prompt budget"), the call is recorded as `outcome: rejected`, is not retried, and parity repair and compile repair stop for that program or file with a note such as "prompt too large for gpt-6.2-sol: 292,525 tokens, limit 272,000", because the next round would send the same prompt.
 
 ## Mermaid Diagram
 

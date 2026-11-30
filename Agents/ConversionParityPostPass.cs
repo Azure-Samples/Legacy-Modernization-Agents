@@ -4,6 +4,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using CobolToQuarkusMigration.Agents.Infrastructure;
 using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
@@ -319,6 +320,14 @@ public static class ConversionParityPostPass
             attempts++;
             IReadOnlyDictionary<string, string>? candidate;
             try { candidate = await repair(new(result.Program, language, source, current, result, PreviousAttempt: note)).WaitAsync(cancellationToken); }
+            catch (PromptTooLargeException ex)
+            {
+                // The next round would send the same prompt, so it would be rejected the same way.
+                note = $"Repair stopped: {ex.Message}. The model did not run."
+                    + (accepted == 0 ? " Original output retained." : "");
+                logger?.LogWarning("Parity repair for {Program} stopped: {Reason}.", result.Program, ex.Message);
+                break;
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger?.LogWarning(ex, "Parity repair failed for {Program}; retaining original output.", result.Program);

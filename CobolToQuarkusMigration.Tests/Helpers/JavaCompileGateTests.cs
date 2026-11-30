@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CobolToQuarkusMigration.Agents;
+using CobolToQuarkusMigration.Agents.Infrastructure;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
 using FluentAssertions;
@@ -352,6 +353,32 @@ public sealed class JavaCompileGateTests : IDisposable
         status.RepairRounds.Should().Be(1);
         status.Rounds.Should().ContainSingle().Which.Errors.Should().ContainSingle()
             .Which.Message.Should().Be("original failure");
+    }
+
+    [Fact]
+    public async Task Run_AFileWhosePromptIsTooLargeIsNotAskedAgainInLaterRounds()
+    {
+        var executable = await FakeMavenAsync("printf '[ERROR] Record.java:[1,1] original failure\\n'\nexit 1\n",
+            "echo [ERROR] Record.java:[1,1] original failure\r\nexit /b 1\r\n");
+        var generated = Path.Combine(_root, "Record.java");
+        var source = Path.Combine(_root, "RECORD.cpy");
+        await File.WriteAllTextAsync(generated, "public class Record {}");
+        await File.WriteAllTextAsync(source, "       01 RECORD.");
+        var asked = 0;
+
+        var result = await JavaCompileGate.RunAsync(_root, new CompileGateSettings { MaxRepairRounds = 3 },
+            NullLogger.Instance, executable: executable,
+            generatedFiles: [new CodeFile { FilePath = generated, OriginalSourcePath = source }],
+            repair: _ =>
+            {
+                asked++;
+                throw new PromptTooLargeException("model-x", 292_525, 272_000, tokensEstimated: false, sentToProvider: true);
+            });
+
+        asked.Should().Be(1, "the same prompt would be rejected again");
+        result.Compiled.Should().BeFalse();
+        result.RepairRounds.Should().Be(1);
+        (await File.ReadAllTextAsync(generated)).Should().Be("public class Record {}");
     }
 
     [Fact]

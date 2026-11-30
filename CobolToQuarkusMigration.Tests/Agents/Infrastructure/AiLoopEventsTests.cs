@@ -88,6 +88,18 @@ public sealed class AiLoopEventsTests : IDisposable
             ExecuteWithFallbackAsync("system", "user prompt", context, maxRetries: 2);
     }
 
+    private sealed class PromptProbe(IChatClient client, AppSettings? settings = null)
+        : AgentBase(client, NullLogger.Instance, "probe-model", rateLimiter: new RecordingLimiter(), settings: settings)
+    {
+        protected override string AgentName => "Probe";
+
+        public Task<(string Response, bool UsedFallback, string? FallbackReason)> Ask(string prompt, bool throwIfTooLarge = false) =>
+            ExecuteWithFallbackAsync("system", prompt, "BIG.cbl", maxRetries: 3, throwIfPromptTooLarge: throwIfTooLarge);
+    }
+
+    private const string ProviderTooLarge = "Execution failed: Request exceeds the model's prompt budget after reserving output "
+        + "(292525 tokens; limit 272000). Reduce context or compact before continuing.";
+
     private static ChatResponse Ok(string text) => new(new ChatMessage(ChatRole.Assistant, text))
     {
         FinishReason = ChatFinishReason.Stop,
@@ -152,6 +164,74 @@ public sealed class AiLoopEventsTests : IDisposable
         var timestamps = events.Select(e => e.GetProperty("ts").GetDateTime()).ToList();
         timestamps.Should().BeInAscendingOrder();
         timestamps.Should().OnlyContain(t => t.Kind == DateTimeKind.Utc);
+    }
+
+    [Fact]
+    public async Task APromptOverAConfiguredWindowIsNotSentAndIsNotRecordedAsACall()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424270, "standard", "Java", _root);
+        var settings = new AppSettings { AISettings = new AISettings { ModelId = "probe-model", ContextWindowSize = 20_000 } };
+        var client = new ScriptedClient(() => Ok("never"));
+
+        var (_, fallback, reason) = await new PromptProbe(client, settings).Ask(new string('x', 200_000));
+
+        client.Invoked.Task.IsCompleted.Should().BeFalse();
+        fallback.Should().BeTrue();
+        reason.Should().StartWith("prompt too large for probe-model: ~");
+        var events = Events(424270);
+        events.Should().NotContain(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCall);
+        var skipped = events.Should().ContainSingle(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCallSkipped).Subject;
+        skipped.GetProperty("reason").GetString().Should().Be(AiLoopEvents.PromptTooLargeReason);
+        skipped.GetProperty("estimatedTokens").GetInt32().Should().BeGreaterThan(skipped.GetProperty("limitTokens").GetInt32());
+    }
+
+    [Fact]
+    public async Task APromptThatFitsIsSentAndWithoutAConfiguredWindowNothingIsStoppedLocally()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424271, "standard", "Java", _root);
+        var configured = new AppSettings { AISettings = new AISettings { ModelId = "probe-model", ContextWindowSize = 20_000 } };
+
+        var small = await new PromptProbe(new ScriptedClient(() => Ok("fits")), configured).Ask(new string('x', 1_000));
+        // Family windows are guesses, so with no configured window the provider decides.
+        var unconfigured = await new PromptProbe(new ScriptedClient(() => Ok("sent"))).Ask(new string('x', 2_000_000));
+
+        (small.Response, unconfigured.Response).Should().Be(("fits", "sent"));
+        Events(424271).Should().NotContain(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCallSkipped);
+    }
+
+    [Fact]
+    public async Task AProviderTooLargeRejectionIsNotRetriedAndIsRecordedAsRejectedWithoutTokens()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424272, "standard", "Java", _root);
+        var sent = 0;
+        var client = new ScriptedClient(() => { sent++; throw new InvalidOperationException(ProviderTooLarge); });
+
+        var (_, fallback, reason) = await new PromptProbe(client).Ask("prompt");
+
+        sent.Should().Be(1);
+        fallback.Should().BeTrue();
+        reason.Should().Be("prompt too large for probe-model: 292,525 tokens, limit 272,000");
+        var events = Events(424272);
+        var call = events.Should().ContainSingle(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCall).Subject;
+        call.GetProperty("outcome").GetString().Should().Be(AiLoopEvents.Rejected);
+        call.GetProperty("reason").GetString().Should().Be(AiLoopEvents.PromptTooLargeReason);
+        call.GetProperty("inputTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        call.GetProperty("outputTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        events.Should().NotContain(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmRetry);
+        events.Should().ContainSingle(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmFallback)
+            .Which.GetProperty("reason").GetString().Should().Be("prompt_too_large");
+    }
+
+    [Fact]
+    public async Task ARepairCallerThatOptsInGetsTheTooLargeFailureInsteadOfAnEmptyAnswer()
+    {
+        var client = new ScriptedClient(() => throw new InvalidOperationException(ProviderTooLarge));
+
+        var thrown = await new PromptProbe(client).Invoking(p => p.Ask("prompt", throwIfTooLarge: true))
+            .Should().ThrowAsync<PromptTooLargeException>();
+
+        thrown.Which.SentToProvider.Should().BeTrue();
+        (thrown.Which.PromptTokens, thrown.Which.LimitTokens).Should().Be((292_525, 272_000));
     }
 
     [Fact]
