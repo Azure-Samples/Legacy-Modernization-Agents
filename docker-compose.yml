@@ -37,6 +37,8 @@ services:
     environment:
       # The image has no doctor.sh; REPO_ROOT tells the portal and the CLI where the mounts are.
       - REPO_ROOT=/app
+      # MCP_WEB_PORT only picks the host port above; env_file would otherwise move the listener off 5028.
+      - MCP_WEB_PORT=5028
       - MIGRATION_CLI_ASSEMBLY=/app/cli/CobolToQuarkusMigration.dll
       - MIGRATION_DB_PATH=/app/Data/migration.db
       - Mcp__DotnetExecutable=dotnet
