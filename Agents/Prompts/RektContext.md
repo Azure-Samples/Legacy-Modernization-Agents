@@ -303,6 +303,7 @@ Rules:
   • Keep the SQL for inferred tables as written; do not add columns that the program does
     not use.
 
+## SECTION: ConversionRefusalRetry
 
 
 ---
