@@ -251,6 +251,14 @@ public static partial class RektEvidence
             if (Str(binding, "kind") is not ("CICS_FILE" or "CICS_PROGRAM" or "CICS_TRANSACTION" or "CICS_TDQUEUE")) continue;
             try
             {
+                if (Str(binding, "definitionScope") == "cics-supplied")
+                {
+                    var path = scope.Host(Subscript(binding, "sourcePath"), profile: true);
+                    if (!CicsSuppliedTdQueueCurrent(binding, path))
+                        throw PyError.Value("CICS-supplied TD queue differs from the configured profile");
+                    AppendUnique(definitions, Definition("CICS_TDQUEUE", Subscript(binding, "name"), path, PyCompat.Digest(path)));
+                    continue;
+                }
                 CicsResource(scope, node, statement, binding, searchView, searchRecord, definitions);
             }
             catch (Exception error) when (Caught(error))
@@ -258,6 +266,15 @@ public static partial class RektEvidence
                 errors.Add($"native-cics-resource-definition-unverified:{PyJson.PyStr(Get(binding, "name"))}:{error.Message}");
             }
         }
+    }
+
+    private static bool CicsSuppliedTdQueueCurrent(JsonNode? binding, string profilePath)
+    {
+        var profile = ReadBoundProfile(binding, profilePath);
+        var name = Str(binding, "name");
+        return name is not null && Str(binding, "kind") == "CICS_TDQUEUE"
+            && PyJson.PyEquals(Get(Get(profile, "cicsSuppliedTdQueues"), name), Get(binding, "definition"))
+            && CicsSuppliedTdQueueValid(name, Get(binding, "definition"));
     }
 
     private static void CicsMap(BindingScope scope, JsonNode? binding, JsonArray definitions, List<string> errors)

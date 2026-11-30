@@ -184,17 +184,23 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     }
 
     [Fact]
-    public void EstateProfiles_CarryEveryBuiltInIbmService_BecauseTheyReplaceTheBuiltInProfile()
+    public void EstateProfiles_CarryEveryBuiltInIbmServiceAndSuppliedQueue_BecauseTheyReplaceTheBuiltInProfile()
     {
         var contracts = Path.Join(DoctorFixture.RepoRoot, "contracts");
-        var builtIn = JsonNode.Parse(File.ReadAllText(Path.Join(contracts, "ibm-platform-services-v1.json")))!["runtimeContracts"]!.AsObject();
+        var profile = JsonNode.Parse(File.ReadAllText(Path.Join(contracts, "ibm-platform-services-v1.json")))!;
+        var builtIn = profile["runtimeContracts"]!.AsObject();
+        var queues = profile["cicsSuppliedTdQueues"]!;
+        queues.AsObject().Should().NotBeEmpty();
         builtIn.Select(entry => entry.Value!["kind"]!.GetValue<string>()).Should().AllBe("documented-platform-service");
         var estates = Directory.GetFiles(Path.Join(contracts, "estates"), "*.json");
         estates.Should().NotBeEmpty();
 
         foreach (var file in estates)
         {
-            var own = JsonNode.Parse(File.ReadAllText(file))!["runtimeContracts"]!.AsObject();
+            var document = JsonNode.Parse(File.ReadAllText(file))!;
+            JsonNode.DeepEquals(document["cicsSuppliedTdQueues"], queues)
+                .Should().BeTrue($"{Path.GetFileName(file)} must carry the built-in CICS-supplied TD queues unchanged");
+            var own = document["runtimeContracts"]!.AsObject();
             foreach (var (name, contract) in builtIn)
                 JsonNode.DeepEquals(own[name], contract).Should().BeTrue($"{Path.GetFileName(file)} must carry built-in {name} unchanged");
             own.Where(entry => entry.Value!["kind"]!.GetValue<string>() == "documented-platform-service")

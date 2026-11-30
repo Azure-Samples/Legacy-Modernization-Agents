@@ -901,6 +901,8 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 && Path.GetFileName(definition.Path) == Path.GetFileName(Text(binding, "sourcePath")));
     }
 
+    private enum ProfileSection { RuntimeContract, SqlSchema, SuppliedTdQueue }
+
     private static void ValidateProfiles(string identity, DependencyEvidence evidence,
         IReadOnlyList<RuntimeImplementationRequirement> requirements, string sourceRoot, List<string> issues)
     {
@@ -908,7 +910,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         {
             if (requirement.Kind == "EXTERNAL_RUNTIME")
             {
-                Validate(requirement.Evidence, "RUNTIME_CONTRACT", requirement.Operation, runtime: true);
+                Validate(requirement.Evidence, "RUNTIME_CONTRACT", requirement.Operation, ProfileSection.RuntimeContract);
                 if (requirement.Evidence.TryGetProperty("definition", out var routine)
                     && Text(routine, "kind") == "estate-assembler-routine")
                 {
@@ -922,13 +924,27 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                         issues.Add($"{identity}: assembler routine {requirement.Operation} is not a closed hash-bound estate source: {problem ?? "missing ASSEMBLER_SOURCE evidence"}.");
                 }
             }
+            else if (requirement.Kind == "EXEC_CICS"
+                     && requirement.Evidence.TryGetProperty("resourceBindings", out var cicsBindings)
+                     && cicsBindings.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var binding in cicsBindings.EnumerateArray().Where(binding => Text(binding, "definitionScope") == "cics-supplied"))
+                {
+                    if (Text(binding, "kind") != "CICS_TDQUEUE" || Text(binding, "name") is not { } queue
+                        || !binding.TryGetProperty("definition", out var supplied)
+                        || !RektEvidence.CicsSuppliedTdQueueValid(queue, JsonNode.Parse(supplied.GetRawText())))
+                        issues.Add($"{identity}: CICS-supplied TD queue {Text(binding, "name")} is not a documented IBM queue.");
+                    else
+                        Validate(binding, "CICS_TDQUEUE", queue, ProfileSection.SuppliedTdQueue);
+                }
+            }
             else if (requirement.Kind == "EXEC_SQL"
                      && requirement.Evidence.TryGetProperty("resourceBindings", out var bindings)
                      && bindings.ValueKind == JsonValueKind.Array)
                 foreach (var binding in bindings.EnumerateArray())
                 {
                     if (binding.TryGetProperty("qualification", out var qualification))
-                        Validate(qualification, "ANALYSIS_PROFILE", Text(qualification, "profileName"), runtime: false);
+                        Validate(qualification, "ANALYSIS_PROFILE", Text(qualification, "profileName"), ProfileSection.SqlSchema);
                     if (Text(binding, "definitionScope") != "explicit-sql-catalog") continue;
                     var declarations = evidence.Definitions.Where(definition => definition.Kind == "SQL_DECLARATION"
                         && definition.Name == Text(binding, "name")
@@ -945,7 +961,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 }
         }
 
-        void Validate(JsonElement binding, string kind, string? name, bool runtime)
+        void Validate(JsonElement binding, string kind, string? name, ProfileSection section)
         {
             var definitions = evidence.Definitions.Where(definition => definition.Kind == kind
                 && definition.Name == name && definition.Sha256 == Text(binding, "sourceSha256")).ToArray();
@@ -961,8 +977,9 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var number) && number == 1
                 && Text(profile, "profileKind") == Text(binding, "profileKind")
                 && Text(profile, "profileName") == Text(binding, "profileName");
-            if (runtime)
-                valid = valid && profile.TryGetProperty("runtimeContracts", out var contracts)
+            if (section != ProfileSection.SqlSchema)
+                valid = valid && profile.TryGetProperty(section == ProfileSection.RuntimeContract ? "runtimeContracts" : "cicsSuppliedTdQueues",
+                        out var contracts)
                     && contracts.ValueKind == JsonValueKind.Object && contracts.TryGetProperty(name!, out var definition)
                     && binding.TryGetProperty("definition", out var exported) && JsonElement.DeepEquals(definition, exported);
             else

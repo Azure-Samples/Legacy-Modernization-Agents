@@ -74,6 +74,22 @@ The target adapter must implement their original CICS/character-encoding
 semantics and behavior-test the edit/protect transitions. Accepted dependency
 bindings do not certify a working screen or equivalent target behavior.
 
+## CICS-supplied TD queues
+
+CICS supplies some transient data queues in group DFHDCTG, so an estate's CSD
+never defines them. `contracts/ibm-platform-services-v1.json` lists them under
+`cicsSuppliedTdQueues`: CESE, CESO, CSML, CSMT and CSSL, each with IBM's
+[required TD queue definitions](https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions)
+page. A `WRITEQ TD` to one of these queues binds to the profile entry, hashed
+like a runtime contract, when the CSD does not define the queue. A CSD
+definition of the same name still wins. The estate profiles in
+`contracts/estates/` carry the same entries because they replace the built-in
+profile.
+
+The target writes each record to its own log or destination. The site chooses
+the queue type, so no record length or data set is implied. CSSN is not listed
+because IBM does not document it in DFHDCTG.
+
 ## Unresolved application AID semantics
 
 `UNRESOLVED_CICS_AID_SEMANTIC` identifies a condition involving standalone

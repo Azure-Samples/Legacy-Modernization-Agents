@@ -359,6 +359,46 @@ public sealed class StarforgeEvidenceTests : RektEvidenceFixture
         Problems(Gate()).Should().BeEmpty();
     }
 
+    private const string CsmtProgram = """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PROG.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 WS-MSG PIC X(10).
+               PROCEDURE DIVISION.
+                   EXEC CICS WRITEQ TD QUEUE('CSMT') FROM(WS-MSG) LENGTH(10)
+                   END-EXEC.
+                   EXEC CICS RETURN END-EXEC.
+        """;
+
+    private const string CsmtProfile = """
+        {"schemaVersion": 1, "profileKind": "target-port", "profileName": "test-target", "runtimeContracts": {},
+         "cicsSuppliedTdQueues": {"CSMT": {"kind": "cics-supplied-td-queue", "platform": "IBM CICS Transaction Server for z/OS",
+           "documentation": ["https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions"],
+           "supplyingGroup": "DFHDCTG", "purpose": "Terminal error and abend messages", "targetSemantics": "Write to the message log."}}}
+        """;
+
+    [Fact]
+    public void WriteqTdToCicsSuppliedQueue_BindsTheProfileEntryWithoutACsdDefinition()
+    {
+        Write("estate/PROG.cbl", CsmtProgram + "\n");
+        var profile = Write("profile.json", CsmtProfile + "\n");
+
+        Strings(Export()["dependencyDiagnostics"]).Should().Equal("starforge-unsupported:cics:WRITEQ:queue-definition:CSMT");
+        var document = Export(profile: profile);
+
+        Strings(document["dependencyDiagnostics"]).Should().BeEmpty();
+        var evidence = Gate(profile: profile);
+        Problems(evidence).Should().BeEmpty();
+        Objects(evidence["definitions"]).Select(item => ((string?)item["kind"], (string?)item["name"], (string?)item["path"]))
+            .Should().Contain(("CICS_TDQUEUE", "CSMT", profile));
+
+        Objects(FirstStatement(document, "WRITEQ")["resourceBindings"]).Single(item => (string?)item["kind"] == "CICS_TDQUEUE")
+            ["definition"]!["supplyingGroup"] = "USERGRP";
+        Save(ExportPath, document);
+        Problems(Gate(profile: profile)).Should().Contain("native-absence-proof-missing:EXEC_CICS");
+    }
+
     private const string ReplacingProgram = """
                IDENTIFICATION DIVISION.
                PROGRAM-ID. PROG.

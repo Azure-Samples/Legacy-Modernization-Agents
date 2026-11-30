@@ -7,6 +7,9 @@ using Starforge.Cobol.Syntax;
 
 namespace Starforge.Cobol.Native;
 
+// The target-port profile's CICS-supplied TD queues (group DFHDCTG), which never appear in an estate's CSD.
+internal sealed record CicsProfile(string Path, string Sha256, string Name, string Kind, JsonObject TdQueues);
+
 // EXEC CICS commands as CicsCommand trees: the verb token, then one CicsOption per option word holding the
 // option name and, when present, a CicsArgument "(" value ")". Each data, label and resource operand is bound
 // to its definition: data entries and procedure names in the program, CICS resource definitions and IDCAMS
@@ -44,13 +47,14 @@ internal sealed partial class NativeCics
     private readonly Func<string, string?> _programSource;
     private readonly string? _commareaClosure;
     private readonly string? _programSha256;
+    private readonly CicsProfile? _profile;
     private readonly Dictionary<(ProgramUnit, string, int, int), string?> _constantValues = new();
 
     // programSource finds a program's source in the dependency search view. commareaClosure is the estate's
     // COMMAREA closure, which bounds slots the program loads from DFHCOMMAREA; programSha256 keys it.
     public NativeCics(
         NativeData data, CicsCatalog catalog, VsamCatalog vsam, BmsLayouts layouts, Func<string, string?> programSource,
-        string? commareaClosure = null, string? programSha256 = null)
+        string? commareaClosure = null, string? programSha256 = null, CicsProfile? profile = null)
     {
         _data = data;
         _catalog = catalog;
@@ -59,6 +63,7 @@ internal sealed partial class NativeCics
         _programSource = programSource;
         _commareaClosure = commareaClosure;
         _programSha256 = programSha256;
+        _profile = profile;
     }
 
     private sealed record Option(string Name, int NameToken, ExecArgument? Argument, int Open, int Close, JsonObject Node);
@@ -736,6 +741,23 @@ internal sealed partial class NativeCics
         }
 
         var (name, proof) = Name(command, command.Single("QUEUE"), 1, 4);
+        // An estate's own TDQUEUE definition wins; CICS supplies the DFHDCTG queues when the estate leaves them out.
+        if (!_catalog.Defines("TDQUEUE", name) && _profile?.TdQueues[name] is JsonObject supplied)
+        {
+            return new JsonObject
+            {
+                ["kind"] = "CICS_TDQUEUE",
+                ["name"] = name,
+                ["definitionScope"] = "cics-supplied",
+                ["profileKind"] = _profile.Kind,
+                ["profileName"] = _profile.Name,
+                ["sourcePath"] = _profile.Path,
+                ["sourceSha256"] = _profile.Sha256,
+                ["definition"] = supplied.DeepClone(),
+                ["targetResolution"] = proof,
+            };
+        }
+
         var definition = _catalog.Find("TDQUEUE", name) ?? throw new Problem("queue-definition:" + name);
         if (definition.Keyword("TYPE") != "EXTRA" || definition.Keyword("TYPEFILE") != "OUTPUT" || definition.Keyword("RECORDFORMAT") != "FIXED"
             || definition["DDNAME"] is not { } ddname || Int(definition["RECORDSIZE"]) is not { } size)

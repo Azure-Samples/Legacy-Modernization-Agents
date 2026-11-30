@@ -57,9 +57,11 @@ public static class NativeExporter
         return exporter.Program(program, Path.GetFileName(program), "PROGRAM", new HashSet<string>(StringComparer.Ordinal));
     }
 
-    private sealed record Profile(string Path, string Sha256, string Name, string Kind, JsonObject Contracts, string? SqlSchema)
+    private sealed record Profile(string Path, string Sha256, string Name, string Kind, JsonObject Contracts, string? SqlSchema, JsonObject TdQueues)
     {
         public SqlProfile Sql => new(Path, Sha256, Name, Kind, SqlSchema);
+
+        public CicsProfile Cics => new(Path, Sha256, Name, Kind, TdQueues);
 
         public static Profile Load(string path)
         {
@@ -71,7 +73,8 @@ public static class NativeExporter
                 (string?)document["profileName"] ?? string.Empty,
                 (string?)document["profileKind"] ?? string.Empty,
                 document["runtimeContracts"] as JsonObject ?? new JsonObject(),
-                (string?)document["sqlDefaultSchema"]);
+                (string?)document["sqlDefaultSchema"],
+                document["cicsSuppliedTdQueues"] as JsonObject ?? new JsonObject());
         }
     }
 
@@ -93,7 +96,8 @@ public static class NativeExporter
             var roots = new SyntaxRoots(result);
             var data = new NativeData(result, roots);
             var cics = new NativeCics(
-                data, catalog, vsam, layouts, n => Source(n) is { } found ? Path.GetFullPath(found) : null, commareaClosure, NativeSyntax.FileSha256(path));
+                data, catalog, vsam, layouts, n => Source(n) is { } found ? Path.GetFullPath(found) : null, commareaClosure, NativeSyntax.FileSha256(path),
+                profile?.Cics);
             var sql = new NativeSql(data, sqlCatalog, profile?.Sql);
             var diagnostics = new List<string>();
             var statements = new JsonArray();

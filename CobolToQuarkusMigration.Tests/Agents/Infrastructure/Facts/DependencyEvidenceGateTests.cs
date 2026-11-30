@@ -507,6 +507,57 @@ public sealed class DependencyEvidenceGateTests : IDisposable
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData("changed-profile")]
+    [InlineData("mismatched-definition")]
+    [InlineData("undocumented-queue")]
+    public void CicsSuppliedTdQueueRequiresTheUnchangedProfileEntryInsteadOfACsdDefinition(string damage)
+    {
+        var file = Source("MAIN.cbl", "           EXEC CICS WRITEQ TD QUEUE('CSMT') FROM(WS-MSG) END-EXEC.");
+        var queue = damage == "undocumented-queue" ? "CSSN" : "CSMT";
+        var profile = JsonSerializer.SerializeToNode(new
+        {
+            schemaVersion = 1, profileKind = "target-port", profileName = "test-target", runtimeContracts = new { },
+            cicsSuppliedTdQueues = new Dictionary<string, object>
+            {
+                [queue] = new
+                {
+                    kind = "cics-supplied-td-queue", platform = "IBM CICS Transaction Server for z/OS",
+                    documentation = new[] { "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions" },
+                    supplyingGroup = "DFHDCTG", purpose = "Terminal error and abend messages", targetSemantics = "Write to the message log."
+                }
+            }
+        })!;
+        var catalog = Source("profile.json", profile.ToJsonString());
+        var hash = DependencyEvidenceFixture.Hash(catalog.FilePath);
+        var statement = JsonSerializer.SerializeToNode(DependencyEvidenceFixture.DialectStatement("EXEC_CICS", "WRITEQ"))!;
+        statement["grammarRule"] = "Cics_writeqContext";
+        statement["syntax"]!["rule"] = "Cics_writeqContext";
+        statement["resourceBindings"] = new JsonArray(JsonSerializer.SerializeToNode(new
+        {
+            kind = "CICS_TDQUEUE", name = queue, definitionScope = "cics-supplied", profileKind = "target-port",
+            profileName = "test-target", sourcePath = catalog.FilePath, sourceSha256 = hash,
+            definition = profile["cicsSuppliedTdQueues"]![queue]!.DeepClone(), targetResolution = new { kind = "literal" }
+        }));
+        if (damage == "mismatched-definition") statement["resourceBindings"]![0]!["definition"]!["supplyingGroup"] = "USERGRP";
+        var evidence = DependencyEvidenceFixture.Write(_root, SourceRoot, "MAIN.cbl", new DependencyDefinition
+        {
+            Kind = "CICS_TDQUEUE", Name = queue, Path = catalog.FilePath, Sha256 = hash
+        });
+        DependencyEvidenceFixture.BindExport(_root, evidence, JsonSerializer.Serialize(new
+        {
+            callTarget = new { name = "MAIN.cbl" }, dependencies = Array.Empty<object>(),
+            dependencyDialectStatements = new[] { statement }
+        }));
+        if (damage == "changed-profile") File.AppendAllText(catalog.FilePath, " ");
+        var verify = () => Gate.RequireVerified([file], SourceRoot);
+        if (damage.Length > 0)
+            verify.Should().Throw<InvalidDataException>();
+        else
+            verify().RuntimeRequirements.Should().ContainSingle().Which.Operation.Should().Be("WRITEQ");
+    }
+
+    [Theory]
     [InlineData("SQLCA", true)]
     [InlineData("MISSING", false)]
     public void SqlIncludeRequiresItsActualBoundCopyDefinitionNotAnExecutableSqlStatement(string include, bool accepted)

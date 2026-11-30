@@ -284,5 +284,57 @@
         "target": "Map to the target's SQL diagnostic text (for example SQLException message) split into lrecl-sized lines in the message area."
       }
     }
+  },
+  "cicsSuppliedTdQueues": {
+    "CESE": {
+      "kind": "cics-supplied-td-queue",
+      "platform": "IBM CICS Transaction Server for z/OS",
+      "documentation": [
+        "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions"
+      ],
+      "supplyingGroup": "DFHDCTG",
+      "purpose": "Language Environment runtime output",
+      "targetSemantics": "Write each record to the target's equivalent log or destination. The site chooses the queue type (extrapartition, intrapartition or indirect), so no record length or data set is implied."
+    },
+    "CESO": {
+      "kind": "cics-supplied-td-queue",
+      "platform": "IBM CICS Transaction Server for z/OS",
+      "documentation": [
+        "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions"
+      ],
+      "supplyingGroup": "DFHDCTG",
+      "purpose": "Language Environment runtime output",
+      "targetSemantics": "Write each record to the target's equivalent log or destination. The site chooses the queue type (extrapartition, intrapartition or indirect), so no record length or data set is implied."
+    },
+    "CSML": {
+      "kind": "cics-supplied-td-queue",
+      "platform": "IBM CICS Transaction Server for z/OS",
+      "documentation": [
+        "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions"
+      ],
+      "supplyingGroup": "DFHDCTG",
+      "purpose": "Data written by CICS sign-off",
+      "targetSemantics": "Write each record to the target's equivalent log or destination. The site chooses the queue type (extrapartition, intrapartition or indirect), so no record length or data set is implied."
+    },
+    "CSMT": {
+      "kind": "cics-supplied-td-queue",
+      "platform": "IBM CICS Transaction Server for z/OS",
+      "documentation": [
+        "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions"
+      ],
+      "supplyingGroup": "DFHDCTG",
+      "purpose": "Terminal error and abend messages written by DFHTACP and DFHACP",
+      "targetSemantics": "Write each record to the target's equivalent log or destination. The site chooses the queue type (extrapartition, intrapartition or indirect), so no record length or data set is implied."
+    },
+    "CSSL": {
+      "kind": "cics-supplied-td-queue",
+      "platform": "IBM CICS Transaction Server for z/OS",
+      "documentation": [
+        "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions"
+      ],
+      "supplyingGroup": "DFHDCTG",
+      "purpose": "Statistics written by the recovery utility program DFHRUP",
+      "targetSemantics": "Write each record to the target's equivalent log or destination. The site chooses the queue type (extrapartition, intrapartition or indirect), so no record length or data set is implied."
+    }
   }
 }

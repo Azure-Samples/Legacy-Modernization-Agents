@@ -134,7 +134,20 @@ public static partial class RektEvidence
         return options;
     }
 
-    // WRITEQ TD QUEUE(name) FROM(area) [LENGTH(n)] to a local fixed-record extrapartition output queue.
+    // TD queues CICS supplies in group DFHDCTG; the estate's CSD need not define them.
+    private const string CicsTdQueueDocumentation = "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions";
+    internal static readonly HashSet<string> CicsSuppliedTdQueues = ["CESE", "CESO", "CSML", "CSMT", "CSSL"];
+
+    internal static bool CicsSuppliedTdQueueValid(string name, JsonNode? definition) =>
+        CicsSuppliedTdQueues.Contains(name)
+        && KeysAre(definition, "kind", "platform", "documentation", "supplyingGroup", "purpose", "targetSemantics")
+        && Str(definition, "kind") == "cics-supplied-td-queue" && Str(definition, "platform") == "IBM CICS Transaction Server for z/OS"
+        && Str(definition, "supplyingGroup") == "DFHDCTG"
+        && Items(definition, "documentation").Any(item => PyJson.Str(item) == CicsTdQueueDocumentation)
+        && PyJson.Truthy(Get(definition, "purpose")) && PyJson.Truthy(Get(definition, "targetSemantics"));
+
+    // WRITEQ TD QUEUE(name) FROM(area) [LENGTH(n)] to a local fixed-record extrapartition output queue,
+    // or to a CICS-supplied queue documented in the configured profile.
     private static bool NativeCicsTdqueueBound(JsonNode syntax, JsonNode? binding)
     {
         var children = Items(syntax, "children").ToList();
@@ -146,6 +159,11 @@ public static partial class RektEvidence
             || CicsOperands(syntax, "SYSID").Count > 0)
             return false;
         var name = CicsConstantOperand(queues[0], Get(binding, "targetResolution"), 1, 4);
+        if (Str(binding, "definitionScope") == "cics-supplied")
+            return name is not null && Str(binding, "name") == name
+                && KeysAre(binding, "kind", "name", "definitionScope", "profileKind", "profileName", "sourcePath", "sourceSha256",
+                    "definition", "targetResolution")
+                && NativeProfileReference(binding) && CicsSuppliedTdQueueValid(name, Get(binding, "definition"));
         var attributes = Get(binding, "attributes");
         return name is not null && Str(binding, "name") == name
             && KeysAre(binding, "kind", "name", "sourcePath", "sourceSha256", "attributes", "targetResolution")

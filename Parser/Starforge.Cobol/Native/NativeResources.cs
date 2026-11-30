@@ -35,6 +35,9 @@ internal sealed partial class CicsCatalog
         }
     }
 
+    // True when any definition of this type and name exists, even if conflicting copies make Find return null.
+    public bool Defines(string type, string name) => _definitions.ContainsKey((type, name.Trim().ToUpperInvariant()));
+
     public CicsDefinition? Find(string type, string name)
     {
         if (!_definitions.TryGetValue((type, name.Trim().ToUpperInvariant()), out var list))

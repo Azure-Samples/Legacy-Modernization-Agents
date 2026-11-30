@@ -196,10 +196,12 @@ public static partial class RektEvidence
         }
         if (!CicsResourceKinds.Contains(Str(binding, "kind"))) return true;
         var kind = Subscript(binding, "kind");
-        if (!definitions.Any(definition => PyJson.PyEquals(Subscript(definition, "kind"), kind)
-                && PyJson.PyEquals(Subscript(definition, "name"), Get(binding, "name"))
-                && PyJson.PyEquals(Subscript(definition, "sha256"), Get(binding, "sourceSha256"))))
-            return false;
+        var matches = definitions.Where(definition => PyJson.PyEquals(Subscript(definition, "kind"), kind)
+            && PyJson.PyEquals(Subscript(definition, "name"), Get(binding, "name"))
+            && PyJson.PyEquals(Subscript(definition, "sha256"), Get(binding, "sourceSha256"))).ToList();
+        if (matches.Count == 0) return false;
+        if (Str(binding, "definitionScope") == "cics-supplied")
+            return matches.Count == 1 && CicsSuppliedTdQueueCurrent(binding, PathArg(Subscript(matches[0], "path")));
         if (StrEquals(kind, "CICS_FILE") && !Items(binding, "datasetDefinitions").All(dataset => definitions.Any(definition =>
                 StrEquals(Subscript(definition, "kind"), "CICS_DATASET") && PyJson.PyEquals(Subscript(definition, "name"), Get(dataset, "name"))
                 && PyJson.PyEquals(Subscript(definition, "sha256"), Get(dataset, "sourceSha256")))))
