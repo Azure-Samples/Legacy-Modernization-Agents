@@ -8,6 +8,7 @@ using CobolToQuarkusMigration.Persistence;
 using McpChatWeb.Configuration;
 using McpChatWeb.Models;
 using McpChatWeb.Services;
+using McpChatWeb.Tests.Fixtures;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
@@ -19,6 +20,7 @@ using Xunit;
 
 namespace McpChatWeb.Tests.Integration;
 
+[Collection(SqlitePoolCollection.Name)]
 public sealed class MigrationDatabaseEndpointTests : IDisposable
 {
     private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory("portal-migration-db-");

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading.Tasks;
 using McpChatWeb.Services;
+using McpChatWeb.Tests.Fixtures;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
@@ -11,6 +12,7 @@ namespace McpChatWeb.Tests.Chat;
 // it was written against, 43 was the newest run; on any other it is an old run, and on a fresh
 // database it does not exist. The answer came back worded with the same confidence either way,
 // describing whichever programs happened to be numbered 43.
+[Collection(SqlitePoolCollection.Name)]
 public class RunResolverTests : IDisposable
 {
     private readonly string _dir = Path.Combine(

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading.Tasks;
 using McpChatWeb.Services;
+using McpChatWeb.Tests.Fixtures;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
@@ -9,6 +10,7 @@ namespace McpChatWeb.Tests.Services;
 
 // Portal startup cancelled every run older than an hour, so restarting the portal during a long
 // conversion marked the live run Cancelled. A run that still writes its metrics file is kept.
+[Collection(SqlitePoolCollection.Name)]
 public class StaleRunCleanupTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "stale-runs-" + Guid.NewGuid().ToString("N"));
