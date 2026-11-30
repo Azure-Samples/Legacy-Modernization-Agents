@@ -151,6 +151,9 @@ public class ChunkingSettings
     // HELPER METHODS
     // =====================================================================
 
+    /// <summary>Copy for per-program chunk sizes that must not change the run-wide settings.</summary>
+    public ChunkingSettings Clone() => (ChunkingSettings)MemberwiseClone();
+
     /// <summary>
     /// Determines if a file needs chunking based on its content.
     /// </summary>

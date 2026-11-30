@@ -41,6 +41,8 @@ public class MigrationProcess
     private CallTargetRegistry SourceCallTargets => CallTargetRegistryHolder.GetOrBuild(
         _execution.RepositoryRoot ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory(), _sourceRoot!);
     private IDependencyMapperAgent? _dependencyMapperAgent;
+    private List<BusinessLogic>? _businessLogicExtracts;
+    private Lazy<ChunkedMigrationProcess>? _chunkedFallback;
 
     /// <summary>
     /// Initializes a new instance with dual-API support.
@@ -150,7 +152,33 @@ public class MigrationProcess
     /// <param name="businessLogicExtracts">Per-file business logic from reverse engineering.</param>
     public void SetBusinessLogicContext(List<BusinessLogic> businessLogicExtracts)
     {
+        _businessLogicExtracts = businessLogicExtracts;
         _codeConverterAgent?.SetBusinessLogicContext(businessLogicExtracts);
+    }
+
+    /// <summary>
+    /// Lets the converter hand a program whose assembled prompt exceeds the model's context budget
+    /// to chunked conversion. The chunked process is only created when a program needs it.
+    /// </summary>
+    private void EnableChunkedFallback(int runId, string sourceRoot, string repositoryRoot, CancellationToken cancellationToken)
+    {
+        if (_codeConverterAgent is not IChunkedFallbackConverter converter)
+            return;
+
+        _chunkedFallback = new Lazy<ChunkedMigrationProcess>(() =>
+        {
+            var chunked = new ChunkedMigrationProcess(
+                _chatClient, _responsesClient,
+                LoggerFactory.Create(builder => builder.AddConsole()).CreateLogger<ChunkedMigrationProcess>(),
+                _fileHelper, _settings, _migrationRepository, _execution, _chatLogger);
+            chunked.InitializeAgents();
+            if (_businessLogicExtracts is not null)
+                chunked.SetBusinessLogicContext(_businessLogicExtracts);
+            return chunked;
+        });
+        var chunkedFallback = _chunkedFallback;
+        converter.ChunkedConversionFallback = (file, chunkSizes) => chunkedFallback.Value
+            .ConvertOversizedProgramAsync(runId, file, chunkSizes, sourceRoot, repositoryRoot, cancellationToken);
     }
 
     public void SetDependencyMap(DependencyMap dependencyMap)
@@ -235,6 +263,7 @@ public class MigrationProcess
                 agent.SourceDirectory = sourceRoot;
                 agent.RepositoryRoot = repositoryRoot;
             }
+            EnableChunkedFallback(runId, sourceRoot, repositoryRoot, cancellationToken);
 
             // Also call directly on _javaConverterAgent if it's separate (though _codeConverterAgent covers it in current logic)
             // Kept for safety if instantiation logic changes

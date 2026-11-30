@@ -283,6 +283,39 @@ public abstract class AgentBase
     }
 
     /// <summary>
+    /// Checks an assembled whole-program prompt against the model's context budget. When it does not fit
+    /// and chunking can help, logs one re-route line and converts the program through
+    /// <paramref name="chunkedFallback"/>. Rerouted is false when the prompt fits or no chunked path is
+    /// available, in which case the caller sends the prompt as before.
+    /// </summary>
+    protected async Task<(bool Rerouted, CodeFile? File)> TryConvertOverBudgetInChunksAsync(
+        CobolFile cobolFile,
+        string systemPrompt,
+        string userPrompt,
+        Func<CobolFile, ChunkingSettings, Task<CodeFile?>>? chunkedFallback)
+    {
+        var budget = ContextWindowBudget.For(Settings, ModelId);
+        var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+        if (budget.Fits(promptTokens))
+            return (false, null);
+
+        var chunking = chunkedFallback is null
+            ? null
+            : budget.ChunkingFor(Settings?.ChunkingSettings ?? new ChunkingSettings(),
+                cobolFile.Content.Split('\n').Length, ContextWindowBudget.EstimateTokens(cobolFile.Content), promptTokens);
+        if (chunking is null)
+        {
+            Logger.LogWarning(
+                "📐 Context budget: {File} needs ~{Prompt:N0} prompt tokens but {Model} allows {Max:N0}; no chunked path can fit it, sending it whole",
+                cobolFile.FileName, promptTokens, budget.ModelId, budget.MaxPromptTokens);
+            return (false, null);
+        }
+
+        Logger.LogInformation("{Reroute}", budget.DescribeReroute(cobolFile.FileName, promptTokens, "assembled prompt"));
+        return (true, await chunkedFallback!(cobolFile, chunking));
+    }
+
+    /// <summary>
     /// Asks once more when the model declined to convert, quoting its reply back with the platform
     /// semantics it treated as missing. Returns the retry only when it is a conversion; otherwise the
     /// original reply, which then becomes the visible diagnostic stub.

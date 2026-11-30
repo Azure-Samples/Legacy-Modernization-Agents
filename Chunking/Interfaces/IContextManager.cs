@@ -120,6 +120,13 @@ public class ChunkContext
     public int EstimatedTokens { get; set; }
 
     /// <summary>
+    /// When set (whole-program conversions), the converter returns a failed result with
+    /// <see cref="ChunkConversionResult.PromptTokensOverBudget"/> instead of sending a prompt that
+    /// exceeds the model's context budget, so the caller can re-route the program to chunking.
+    /// </summary>
+    public bool RejectWhenOverContextBudget { get; set; }
+
+    /// <summary>
     /// Trailing lines of the code generated for the immediately preceding chunk of the same
     /// file, so a continuation chunk can see the open scope (e.g. an unfinished method body).
     /// Null for the first chunk, after a failed predecessor, or when resuming.
@@ -235,6 +242,12 @@ public class ChunkConversionResult
     /// Tokens used for the conversion.
     /// </summary>
     public int TokensUsed { get; set; }
+
+    /// <summary>
+    /// Estimated prompt tokens when the prompt was not sent because it exceeded the context budget
+    /// (only with <see cref="ChunkContext.RejectWhenOverContextBudget"/>).
+    /// </summary>
+    public int? PromptTokensOverBudget { get; set; }
 }
 
 /// <summary>

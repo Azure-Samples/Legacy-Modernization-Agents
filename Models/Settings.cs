@@ -161,7 +161,9 @@ public class AISettings
 
     /// <summary>
     /// Optional: The estimated context window size of the model (e.g., 128000 for gpt-4o).
-    /// Used to intelligently configure chunking thresholds.
+    /// Used to intelligently configure chunking thresholds and as the prompt + output budget that
+    /// decides whether a program is converted whole or in chunks (see ContextWindowBudget).
+    /// When the provider publishes a separate, smaller input limit, set this to that input limit.
     /// If not present, the system will auto-detect from ModelCapabilities.
     /// </summary>
     public int? ContextWindowSize { get; set; }

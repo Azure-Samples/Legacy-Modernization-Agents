@@ -13,8 +13,11 @@ namespace CobolToQuarkusMigration.Agents;
 /// Implementation of the Java converter agent supporting both Responses API (codex) and Chat Completions API.
 /// Converts COBOL source files to Java/Quarkus code.
 /// </summary>
-public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverterAgent
+public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverterAgent, IChunkedFallbackConverter
 {
+    /// <inheritdoc/>
+    public Func<CobolFile, ChunkingSettings, Task<CodeFile?>>? ChunkedConversionFallback { get; set; }
+
     /// <inheritdoc/>
     protected override string AgentName => "JavaConverterAgent";
 
@@ -107,8 +110,8 @@ public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverter
                 JavaGeneration.ConverterPrompt(Settings?.ConversionSettings), "System", new Dictionary<string, string>());
 
             // NOTE: Large files are handled by SmartMigrationOrchestrator which routes them
-            // to ChunkedMigrationProcess. Files reaching this agent should fit within API limits.
-            // If a file is unexpectedly large, log a warning but proceed (chunking should have caught it)
+            // to ChunkedMigrationProcess. A program whose assembled prompt still exceeds the model's
+            // context budget is handed to ChunkedConversionFallback below.
             var contentToConvert = cobolFile.Content;
             var estimatedTokens = TokenHelper.EstimateTokens(contentToConvert);
             if (estimatedTokens > 15000)
@@ -148,6 +151,24 @@ public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverter
                 ["BusinessLogicContext"] = businessLogicContext,
                 ["StructuralContext"] = structuralContextBuilder.ToString()
             });
+
+            var (rerouted, chunkedFile) = await TryConvertOverBudgetInChunksAsync(
+                cobolFile, systemPrompt, userPrompt, ChunkedConversionFallback);
+            if (rerouted)
+            {
+                return chunkedFile is null
+                    ? CreateFallbackJavaFile(cobolFile, cobolAnalysis,
+                        "prompt exceeds the model context window and chunked conversion failed")
+                    : new JavaFile
+                    {
+                        FileName = chunkedFile.FileName,
+                        Content = chunkedFile.Content,
+                        ClassName = chunkedFile.ClassName,
+                        PackageName = JavaSourceLexical.PackageName(chunkedFile.Content) ?? chunkedFile.NamespaceName,
+                        OriginalCobolFileName = cobolFile.FileName,
+                        OriginalSourcePath = SourcePathHelper.ForFile(cobolFile)
+                    };
+            }
 
             var (javaCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
                 systemPrompt,

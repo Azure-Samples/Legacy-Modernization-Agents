@@ -11,6 +11,8 @@ namespace CobolToQuarkusMigration.Processes;
 /// Smart migration orchestrator that automatically routes files to the appropriate process:
 /// - Small files (below threshold) → MigrationProcess (direct conversion)
 /// - Large files (above threshold) → ChunkedMigrationProcess (smart chunking)
+/// - Files whose whole-program prompt would not fit the converter model's context budget
+///   (<see cref="ContextWindowBudget"/>) → ChunkedMigrationProcess as well
 /// 
 /// This ensures no code is ever truncated or lost during migration.
 /// </summary>
@@ -48,7 +50,10 @@ public class SmartMigrationOrchestrator
         public string FileName { get; set; } = string.Empty;
         public int LineCount { get; set; }
         public int CharCount { get; set; }
+        public int EstimatedPromptTokens { get; set; }
         public bool RequiresChunking { get; set; }
+        /// <summary>Chunked only because a whole-program prompt would not fit the model's context budget.</summary>
+        public bool ExceedsContextBudget { get; set; }
         public int EstimatedChunks { get; set; }
         public string ProcessingMethod { get; set; } = string.Empty;
     }
@@ -245,51 +250,67 @@ public class SmartMigrationOrchestrator
     {
         var small = new List<CobolFile>();
         var large = new List<CobolFile>();
-        var chunkingSettings = _settings.ChunkingSettings;
+        var budget = ContextWindowBudget.For(_settings);
 
         foreach (var file in files)
         {
-            var charCount = file.Content.Length;
-            var lineCount = file.Content.Split('\n').Length;
-            var requiresChunking = chunkingSettings.RequiresChunking(charCount, lineCount);
-
-            // Estimate chunks if needed
-            var estimatedChunks = 1;
-            if (requiresChunking)
-            {
-                estimatedChunks = Math.Max(1, (int)Math.Ceiling(
-                    (double)lineCount / chunkingSettings.MaxLinesPerChunk));
-            }
-
-            var categorization = new FileCategorizationInfo
-            {
-                FileName = file.FileName,
-                LineCount = lineCount,
-                CharCount = charCount,
-                RequiresChunking = requiresChunking,
-                EstimatedChunks = estimatedChunks,
-                ProcessingMethod = requiresChunking ? "Chunked" : "Direct"
-            };
+            var categorization = Categorize(file, _settings.ChunkingSettings, budget);
             stats.FileCategorization.Add(categorization);
 
-            if (requiresChunking)
+            if (categorization.RequiresChunking)
             {
                 large.Add(file);
-                stats.TotalChunks += estimatedChunks;
-                _logger.LogInformation(
-                    "🔷 LARGE FILE: {File} ({Lines:N0} lines, {Chars:N0} chars) → will be chunked into ~{Chunks} parts",
-                    file.FileName, lineCount, charCount, estimatedChunks);
+                stats.TotalChunks += categorization.EstimatedChunks;
+                if (categorization.ExceedsContextBudget)
+                    _logger.LogInformation("{Reroute}", budget.DescribeReroute(
+                        file.FileName, categorization.EstimatedPromptTokens, "source alone, before context is added"));
+                else
+                    _logger.LogInformation(
+                        "🔷 LARGE FILE: {File} ({Lines:N0} lines, {Chars:N0} chars) → will be chunked into ~{Chunks} parts",
+                        file.FileName, categorization.LineCount, categorization.CharCount, categorization.EstimatedChunks);
             }
             else
             {
                 small.Add(file);
                 _logger.LogInformation(
                     "🔹 Small file: {File} ({Lines:N0} lines, {Chars:N0} chars) → direct conversion",
-                    file.FileName, lineCount, charCount);
+                    file.FileName, categorization.LineCount, categorization.CharCount);
             }
         }
 
         return (small, large);
+    }
+
+    /// <summary>
+    /// Routes one file: chunked when it exceeds the size thresholds, or when its source alone would not
+    /// leave a whole-program prompt inside the converter model's context budget. The converters repeat
+    /// the budget check on the fully assembled prompt and fall back to chunking there.
+    /// </summary>
+    internal static FileCategorizationInfo Categorize(
+        CobolFile file, ChunkingSettings chunkingSettings, ContextWindowBudget? budget)
+    {
+        var charCount = file.Content.Length;
+        var lineCount = file.Content.Split('\n').Length;
+        var promptTokens = ContextWindowBudget.EstimateTokens(file.Content);
+        var requiresChunking = chunkingSettings.RequiresChunking(charCount, lineCount);
+        var budgetChunking = !requiresChunking && budget is not null && !budget.Fits(promptTokens)
+            ? budget.ChunkingFor(chunkingSettings, lineCount, promptTokens, promptTokens)
+            : null;
+        var exceedsBudget = budgetChunking is not null;
+        var maxLinesPerChunk = budgetChunking?.MaxLinesPerChunk ?? chunkingSettings.MaxLinesPerChunk;
+        var chunked = requiresChunking || exceedsBudget;
+
+        return new FileCategorizationInfo
+        {
+            FileName = file.FileName,
+            LineCount = lineCount,
+            CharCount = charCount,
+            EstimatedPromptTokens = promptTokens,
+            RequiresChunking = chunked,
+            ExceedsContextBudget = exceedsBudget,
+            EstimatedChunks = chunked ? Math.Max(1, (int)Math.Ceiling((double)lineCount / maxLinesPerChunk)) : 1,
+            ProcessingMethod = chunked ? "Chunked" : "Direct"
+        };
     }
 
     /// <summary>
@@ -467,38 +488,25 @@ public class SmartMigrationOrchestrator
     /// </summary>
     public static MigrationStats AnalyzeFilesForDashboard(
         List<CobolFile> files, 
-        ChunkingSettings chunkingSettings)
+        ChunkingSettings chunkingSettings,
+        ContextWindowBudget? budget = null)
     {
         var stats = new MigrationStats { TotalFiles = files.Count };
 
         foreach (var file in files)
         {
-            var charCount = file.Content.Length;
-            var lineCount = file.Content.Split('\n').Length;
-            var requiresChunking = chunkingSettings.RequiresChunking(charCount, lineCount);
-
-            var estimatedChunks = 1;
-            if (requiresChunking)
+            var categorization = Categorize(file, chunkingSettings, budget);
+            if (categorization.RequiresChunking)
             {
-                estimatedChunks = Math.Max(1, (int)Math.Ceiling(
-                    (double)lineCount / chunkingSettings.MaxLinesPerChunk));
                 stats.LargeFiles++;
-                stats.TotalChunks += estimatedChunks;
+                stats.TotalChunks += categorization.EstimatedChunks;
             }
             else
             {
                 stats.SmallFiles++;
             }
 
-            stats.FileCategorization.Add(new FileCategorizationInfo
-            {
-                FileName = file.FileName,
-                LineCount = lineCount,
-                CharCount = charCount,
-                RequiresChunking = requiresChunking,
-                EstimatedChunks = estimatedChunks,
-                ProcessingMethod = requiresChunking ? "Chunked" : "Direct"
-            });
+            stats.FileCategorization.Add(categorization);
         }
 
         return stats;

@@ -10,6 +10,7 @@ using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Jcl.Generation;
 using CobolToQuarkusMigration.Models;
 using CobolToQuarkusMigration.Persistence;
+using System.Collections.Concurrent;
 using System.Text;
 
 namespace CobolToQuarkusMigration.Processes;
@@ -41,6 +42,11 @@ public class ChunkedMigrationProcess
         _execution.RepositoryRoot ?? Directory.GetCurrentDirectory(), _sourceRoot!);
     private ICobolAnalyzerAgent? _cobolAnalyzerAgent;
     private IDependencyMapperAgent? _dependencyMapperAgent;
+
+    // Smaller chunk sizes for programs chunked only because a whole-program prompt would not fit
+    // the converter model's context budget.
+    private readonly ConcurrentDictionary<CobolFile, ChunkingSettings> _budgetChunking =
+        new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     /// Initializes a new instance of the ChunkedMigrationProcess class.
@@ -276,8 +282,10 @@ public class ChunkedMigrationProcess
             var smallFileResults = new List<CodeFile>();
             if (smallFiles.Count > 0)
             {
+                var overBudget = new List<CobolFile>();
                 smallFileResults = await ProcessSmallFilesAsync(
-                    runId, smallFiles, progressCallback, cancellationToken);
+                    runId, smallFiles, progressCallback, cancellationToken, overBudget);
+                largeFiles.AddRange(overBudget);
             }
 
             // Step 4: Process large files (chunked conversion) - in parallel
@@ -488,9 +496,11 @@ public class ChunkedMigrationProcess
         }
     }
 
-    private (List<CobolFile> small, List<CobolFile> large) CategorizeBySize(List<CobolFile> files)
+    internal (List<CobolFile> small, List<CobolFile> large) CategorizeBySize(List<CobolFile> files)
     {
         var threshold = _settings.ChunkingSettings.MaxLinesPerChunk;
+        var budget = ContextWindowBudget.For(_settings);
+        _budgetChunking.Clear();
         
         var small = new List<CobolFile>();
         var large = new List<CobolFile>();
@@ -504,6 +514,21 @@ public class ChunkedMigrationProcess
                 _logger.LogInformation(
                     "Large file detected: {File} ({Lines} lines) - will use chunking",
                     file.FileName, lineCount);
+                continue;
+            }
+
+            // The source alone is a lower bound for the whole-program prompt; the converter checks
+            // the assembled prompt again (see ProcessSmallFilesAsync).
+            var sourceTokens = ContextWindowBudget.EstimateTokens(file.Content);
+            var chunking = budget.Fits(sourceTokens)
+                ? null
+                : budget.ChunkingFor(_settings.ChunkingSettings, lineCount, sourceTokens, sourceTokens);
+            if (chunking is not null)
+            {
+                _budgetChunking[file] = chunking;
+                large.Add(file);
+                _logger.LogInformation("{Reroute}", budget.DescribeReroute(
+                    file.FileName, sourceTokens, "source alone, before context is added"));
             }
             else
             {
@@ -559,12 +584,15 @@ public class ChunkedMigrationProcess
         return ordered;
     }
 
+    /// <param name="overBudget">Receives programs whose assembled prompt exceeds the context budget; they are not converted here.</param>
     private async Task<List<CodeFile>> ProcessSmallFilesAsync(
         int runId,
         List<CobolFile> files,
         Action<string, int, int, double?>? progressCallback,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<CobolFile> overBudget)
     {
+        var budget = ContextWindowBudget.For(_settings);
         var results = new List<CodeFile>();
         
         // Use standard analysis and conversion for small files
@@ -596,11 +624,33 @@ public class ChunkedMigrationProcess
             var context = new ChunkContext
             {
                 CurrentChunkIndex = 0,
-                TotalChunks = 1
+                TotalChunks = 1,
+                RejectWhenOverContextBudget = true
             };
 
             var conversionResult = await _chunkAwareConverter!.ConvertChunkAsync(
                 chunk, context, cancellationToken);
+
+            if (conversionResult.PromptTokensOverBudget is int promptTokens)
+            {
+                var sourceTokens = ContextWindowBudget.EstimateTokens(file.Content);
+                var chunking = budget.ChunkingFor(
+                    _settings.ChunkingSettings, chunk.EndLine, sourceTokens, promptTokens);
+                if (chunking is not null)
+                {
+                    _budgetChunking[file] = chunking;
+                    overBudget.Add(file);
+                    _logger.LogInformation("{Reroute}", budget.DescribeReroute(
+                        file.FileName, promptTokens, "assembled prompt"));
+                    continue;
+                }
+
+                _logger.LogWarning(
+                    "📐 Context budget: {File} needs ~{Prompt:N0} prompt tokens but {Model} allows {Max:N0}, and its shared context alone is too large for chunking to help; sending it whole",
+                    file.FileName, promptTokens, budget.ModelId, budget.MaxPromptTokens);
+                context.RejectWhenOverContextBudget = false;
+                conversionResult = await _chunkAwareConverter.ConvertChunkAsync(chunk, context, cancellationToken);
+            }
 
             if (conversionResult.Success)
             {
@@ -628,13 +678,15 @@ public class ChunkedMigrationProcess
     private async Task<ChunkedFileResult> ProcessLargeFileAsync(
         int runId,
         CobolFile file,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChunkingSettings? chunkSizeOverride = null)
     {
         _logger.LogInformation("Processing large file with chunking: {File}", file.FileName);
 
         // Analyze and create chunking plan
         var plan = await _chunkingOrchestrator!.AnalyzeFileAsync(
-            file.FilePath, file.Content, cancellationToken);
+            file.FilePath, file.Content, cancellationToken,
+            chunkSizeOverride ?? _budgetChunking.GetValueOrDefault(file));
 
         _logger.LogInformation(
             "Chunking plan for {File}: {Chunks} chunks, {Lines} lines, {Units} semantic units",
@@ -661,6 +713,34 @@ public class ChunkedMigrationProcess
             Plan = plan,
             Result = chunkingResult
         };
+    }
+
+    /// <summary>
+    /// Chunked conversion of one program whose whole-program prompt exceeds the context budget,
+    /// for the direct path (<see cref="MigrationProcess"/>). Requires <see cref="InitializeAgents"/>.
+    /// Returns the assembled file, or null when chunk conversion or assembly failed.
+    /// </summary>
+    public async Task<CodeFile?> ConvertOversizedProgramAsync(
+        int runId,
+        CobolFile file,
+        ChunkingSettings chunkSizes,
+        string? sourceRoot,
+        string repositoryRoot,
+        CancellationToken cancellationToken = default)
+    {
+        if (_chunkAwareConverter is null)
+            throw new InvalidOperationException("InitializeAgents must be called before ConvertOversizedProgramAsync.");
+
+        _sourceRoot ??= sourceRoot;
+        _chunkAwareConverter.SetRunId(runId);
+        if (_chunkAwareConverter is AgentBase agent)
+        {
+            agent.SourceDirectory ??= sourceRoot;
+            agent.RepositoryRoot ??= repositoryRoot;
+        }
+
+        var result = await ProcessLargeFileAsync(runId, file, cancellationToken, chunkSizes);
+        return AssembleChunkedFiles(new List<ChunkedFileResult> { result }).FirstOrDefault();
     }
 
     internal List<CodeFile> AssembleChunkedFiles(List<ChunkedFileResult> chunkedResults)

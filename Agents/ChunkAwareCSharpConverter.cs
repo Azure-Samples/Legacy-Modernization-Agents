@@ -133,6 +133,23 @@ public class ChunkAwareCSharpConverter : AgentBase, IChunkAwareConverter
             var systemPrompt = BuildChunkAwareSystemPrompt(chunk, context);
             var userPrompt = await BuildChunkAwareUserPromptAsync(chunk, context);
 
+            if (context.RejectWhenOverContextBudget)
+            {
+                var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+                if (!ContextWindowBudget.For(Settings, ModelId).Fits(promptTokens))
+                {
+                    return new ChunkConversionResult
+                    {
+                        ChunkIndex = chunk.ChunkIndex,
+                        SourceFile = chunk.SourceFile,
+                        Success = false,
+                        ErrorMessage = $"Prompt (~{promptTokens:N0} tokens) exceeds the context budget of {ModelId}",
+                        PromptTokensOverBudget = promptTokens,
+                        ProcessingTimeMs = stopwatch.ElapsedMilliseconds
+                    };
+                }
+            }
+
             var contextIdentifier = $"{chunk.SourceFile} chunk {chunk.ChunkIndex}";
             var (csharpCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
                 systemPrompt, userPrompt, contextIdentifier);

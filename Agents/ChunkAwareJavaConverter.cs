@@ -133,6 +133,23 @@ public class ChunkAwareJavaConverter : AgentBase, IChunkAwareConverter
             var systemPrompt = BuildChunkAwareSystemPrompt(chunk, context);
             var userPrompt = await BuildChunkAwareUserPromptAsync(chunk, context);
 
+            if (context.RejectWhenOverContextBudget)
+            {
+                var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+                if (!ContextWindowBudget.For(Settings, ModelId).Fits(promptTokens))
+                {
+                    return new ChunkConversionResult
+                    {
+                        ChunkIndex = chunk.ChunkIndex,
+                        SourceFile = chunk.SourceFile,
+                        Success = false,
+                        ErrorMessage = $"Prompt (~{promptTokens:N0} tokens) exceeds the context budget of {ModelId}",
+                        PromptTokensOverBudget = promptTokens,
+                        ProcessingTimeMs = stopwatch.ElapsedMilliseconds
+                    };
+                }
+            }
+
             EnhancedLogger?.LogBehindTheScenes("AI_PROCESSING", "CHUNK_CONVERSION_START",
                 $"Converting chunk {chunk.ChunkIndex + 1}/{context.TotalChunks} of {chunk.SourceFile}",
                 new { ChunkIndex = chunk.ChunkIndex, TotalChunks = context.TotalChunks });

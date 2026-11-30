@@ -14,7 +14,7 @@ Large COBOL files (>3,000 lines or >150K characters) are automatically split at 
 >
 > | Step | What the framework does automatically | Default (`Config/appsettings.json` → `ChunkingSettings`) |
 > |---|---|---|
-> | **1. Decide** | Measures each file and chunks it only when it is too large for one request; smaller files go through whole | `AutoChunkLineThreshold` 3,000 lines · `AutoChunkCharThreshold` 150,000 chars |
+> | **1. Decide** | Measures each file and chunks it only when it is too large for one request; smaller files go through whole. A file under the thresholds is also chunked when its whole-program prompt would not fit the model's context budget (see below) | `AutoChunkLineThreshold` 3,000 lines · `AutoChunkCharThreshold` 150,000 chars · `AISettings.ContextWindowSize` |
 > | **2. Split on meaning** | Finds DIVISIONs, SECTIONs and paragraphs and cuts at the highest-level boundary that fits, so logic is never cut mid-paragraph | Priority DIVISION > SECTION > paragraph |
 > | **3. Bound each chunk** | Caps every chunk by both lines and estimated tokens | `MaxLinesPerChunk` 1,500 · `MaxTokensPerChunk` 28,000 |
 > | **4. Fall back safely** | If a single unit is still too large, it switches to line-based chunks with overlap so no statement loses its surroundings | `OverlapLines` 300 |
@@ -23,6 +23,16 @@ Large COBOL files (>3,000 lines or >150K characters) are automatically split at 
 > | **7. Pace and reassemble** | Converts different files in parallel within the TPM/RPM budget; one file's chunks run in order, each seeing the end of the previous chunk's output. Then reassembles them in order and checks for gaps, duplicates and syntax errors | `MaxParallelChunks` 6 |
 >
 > Run `./doctor.sh chunking-health` to see which files will be chunked. To tune, change the settings above; the split itself stays automatic.
+
+### Context budget routing
+
+The size thresholds do not see what a whole-program prompt adds to the source: the system prompt, analysis, business logic, REKT structural context and copybook contracts. A program under the thresholds can therefore still exceed what the model accepts. Routing also checks a context budget, which is the context window minus the reserved output tokens and a 10% margin for the chars/3.5 token estimate:
+
+- **Window:** `AISettings.ContextWindowSize` (or `AZURE_OPENAI_CONTEXT_WINDOW_SIZE`) when set. Otherwise the family default from `ModelCapabilities`, which is 200,000 for gpt-5 and later, including gpt-6.x variants. The repo does not record a provider-published limit for those models, so 200,000 is a conservative default. When a provider publishes a separate, smaller input limit, set `ContextWindowSize` to that input limit.
+- **Reserved output:** the smaller of the model's default max output tokens and `ModelProfile.MaxOutputTokens`.
+- **Checks:** before conversion, a program whose source alone exceeds the budget goes to chunking. The whole-program converters check the fully assembled prompt again just before sending it. If it is over budget, the program is converted in chunks sized to fit and the prompt is never sent.
+- **Log:** each re-route writes one `📐 Context budget:` line with the program name and token counts, never source.
+- **When chunking cannot help:** if the shared context alone leaves no room for source, chunking is not possible. The program is sent whole as before, with a warning.
 
 ## Mermaid Diagram
 

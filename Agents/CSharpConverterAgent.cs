@@ -13,8 +13,11 @@ namespace CobolToQuarkusMigration.Agents;
 /// <summary>
 /// Implementation of the C# converter agent supporting both Responses API (codex) and Chat Completions API.
 /// </summary>
-public class CSharpConverterAgent : AgentBase, ICodeConverterAgent
+public class CSharpConverterAgent : AgentBase, ICodeConverterAgent, IChunkedFallbackConverter
 {
+    /// <inheritdoc/>
+    public Func<CobolFile, ChunkingSettings, Task<CodeFile?>>? ChunkedConversionFallback { get; set; }
+
     /// <inheritdoc/>
     protected override string AgentName => "CSharpConverterAgent";
 
@@ -106,8 +109,8 @@ public class CSharpConverterAgent : AgentBase, ICodeConverterAgent
                 "CSharpConverter", "System", new Dictionary<string, string>());
 
             // NOTE: Large files are handled by SmartMigrationOrchestrator which routes them
-            // to ChunkedMigrationProcess. Files reaching this agent should fit within API limits.
-            // If a file is unexpectedly large, log a warning but proceed (chunking should have caught it)
+            // to ChunkedMigrationProcess. A program whose assembled prompt still exceeds the model's
+            // context budget is handed to ChunkedConversionFallback below.
             var contentToConvert = cobolFile.Content;
             var estimatedTokens = TokenHelper.EstimateTokens(contentToConvert);
             if (estimatedTokens > 15000)
@@ -143,6 +146,14 @@ public class CSharpConverterAgent : AgentBase, ICodeConverterAgent
                 ["BusinessLogicContext"] = businessLogicContext,
                 ["StructuralContext"] = structuralContextBuilder.ToString()
             });
+
+            var (rerouted, chunkedFile) = await TryConvertOverBudgetInChunksAsync(
+                cobolFile, systemPrompt, userPrompt, ChunkedConversionFallback);
+            if (rerouted)
+            {
+                return chunkedFile ?? CreateFallbackCodeFile(cobolFile, cobolAnalysis,
+                    "prompt exceeds the model context window and chunked conversion failed");
+            }
 
             var (csharpCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
                 systemPrompt,
