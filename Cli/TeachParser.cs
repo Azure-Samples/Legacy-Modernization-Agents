@@ -1,7 +1,9 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using CobolToQuarkusMigration.Agents;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
 using Starforge.Cobol.Dialect;
 
 namespace CobolToQuarkusMigration.Cli;
@@ -115,6 +117,7 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
 
         EstateNames? estateNames = null;
         IChatClient? client = null;
+        ParserTeachAgent? agent = null;
         var visited = new HashSet<string>(StringComparer.Ordinal);
         var saved = new List<string>();
         var status = "completed";
@@ -172,24 +175,22 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                 journal?.Decision("sent");
 
                 client ??= ai.CreateClient();
+                agent ??= new ParserTeachAgent(client, NullLogger<ParserTeachAgent>.Instance, ai.Model);
                 TeachAnswer answer;
                 try
                 {
-                    var response = await client.GetResponseAsync(
-                        [new ChatMessage(ChatRole.System, SystemPrompt), new ChatMessage(ChatRole.User, prompt)],
-                        new ChatOptions { ModelId = ai.Model },
-                        cancellationToken);
+                    var reply = await agent.AskAsync(SystemPrompt, prompt, cancellationToken);
                     try
                     {
-                        answer = ParseAnswer(response.Text);
+                        answer = ParseAnswer(reply);
                     }
                     catch (InvalidDataException)
                     {
-                        journal?.Answer(new TeachAnswer("(unreadable)", string.Empty, null, null), response.Text);
+                        journal?.Answer(new TeachAnswer("(unreadable)", string.Empty, null, null), reply);
                         throw;
                     }
 
-                    journal?.Answer(answer, response.Text);
+                    journal?.Answer(answer, reply);
                 }
                 catch (Exception ex) when (ex is InvalidDataException or HttpRequestException or InvalidOperationException or TaskCanceledException)
                 {

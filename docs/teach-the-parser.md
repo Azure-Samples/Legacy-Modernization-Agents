@@ -56,6 +56,8 @@ With `--review`, for each group of places with the same problem and word:
    of literals are removed. It is still your code's structure, so your endpoint's own
    data terms apply. The endpoint is the one set up by `./doctor.sh setup`.
 2. You answer `y` to send, `s` to skip, or `q` to stop. Nothing is sent without `y`.
+   A rate limit or a short outage is retried with the same text (at most three tries).
+   If the call still fails, nothing is saved for that group and the run moves on.
 3. Your AI sorts the place into one of five categories:
 
    | Category | Meaning | Result |

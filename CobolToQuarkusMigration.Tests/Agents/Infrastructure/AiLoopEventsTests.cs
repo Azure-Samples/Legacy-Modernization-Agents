@@ -247,6 +247,22 @@ public sealed class AiLoopEventsTests : IDisposable
     }
 
     [Fact]
+    public async Task AnalyzerContentFilterIsRecordedAsSuchAndNamedInTheFallbackAnalysis()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424259, "reverse-engineering", "analysis", _root);
+        var agent = new CobolAnalyzerAgent(
+            new ScriptedClient(() => throw new InvalidOperationException("blocked by content_filter")),
+            NullLogger<CobolAnalyzerAgent>.Instance, "probe-model", rateLimiter: new RecordingLimiter());
+
+        var analysis = await agent.AnalyzeCobolFileAsync(new CobolFile { FileName = "A.cbl", Content = "STOP RUN." });
+
+        analysis.ProgramDescription.Should().Be(
+            "Analysis skipped because the AI service was unavailable. Reason: Content filter: blocked by content_filter");
+        Events(424259).Where(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmFallback)
+            .Should().ContainSingle().Which.GetProperty("reason").GetString().Should().Be("content_filter");
+    }
+
+    [Fact]
     public async Task AnalyzerCancellationIsNotConvertedToFallbackAnalysis()
     {
         using var attempt = AiLoopEvents.BeginRun(424254, "reverse-engineering", "analysis", _root);
