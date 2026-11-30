@@ -66,7 +66,9 @@ public sealed class ParityRepairAgent : AgentBase
         {
             ["Request"] = focus?.Request ?? full
         });
-        var (response, fallback, reason) = await ExecuteWithFallbackAsync(system, user, request.Program);
+        // Compile repair shares this agent but keeps the complexity-based tier.
+        var tier = request.CompilerDiagnostics is { Count: > 0 } ? null : ReasoningTier(Settings?.ParityRepair?.ReasoningEffort);
+        var (response, fallback, reason) = await ExecuteWithFallbackAsync(system, user, request.Program, reasoningTier: tier);
         if (fallback || string.IsNullOrWhiteSpace(response)
             || (!UseResponsesApi && !ProviderReportedNormalEnd(request.Program)))
         {
@@ -89,5 +91,15 @@ public sealed class ParityRepairAgent : AgentBase
         if (merged is null)
             Logger.LogWarning("Parity repair reply for {Program} could not be merged: {Reason}", request.Program, mergeReason);
         return merged;
+    }
+
+    // Null means "auto": the tier follows source complexity. Unknown values fall back to medium.
+    internal string? ReasoningTier(string? configured)
+    {
+        var value = string.IsNullOrWhiteSpace(configured) ? "medium" : configured.Trim().ToLowerInvariant();
+        if (value is "low" or "medium" or "high") return value;
+        if (value == "auto") return null;
+        Logger.LogWarning("ParityRepair.ReasoningEffort '{Value}' is not low, medium, high or auto; using medium.", configured);
+        return "medium";
     }
 }

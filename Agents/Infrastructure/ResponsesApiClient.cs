@@ -341,13 +341,15 @@ public class ResponsesApiClient : IDisposable
     /// </summary>
     public (int maxOutputTokens, string reasoningEffort) CalculateTokenSettings(
         string systemPrompt,
-        string userPrompt)
+        string userPrompt,
+        string? fixedTier = null)
     {
         var inputTokens = EstimateTokens(systemPrompt) + EstimateTokens(userPrompt);
 
         // Calculate complexity score from extracted COBOL source (not the full prompt with instructions)
         var cobolSource = ExtractCobolSource(userPrompt);
-        var complexityScore = CalculateComplexityScore(cobolSource);
+        var measuredScore = CalculateComplexityScore(cobolSource);
+        var complexityScore = ContentAwareReasoning.ApplyFixedTier(measuredScore, fixedTier, Profile);
 
         // Determine tier based on complexity score
         string reasoningEffort;
@@ -385,9 +387,9 @@ public class ResponsesApiClient : IDisposable
         _logger?.LogInformation(
             "Token settings: Input ~{InputTokens}, complexity={Score} → {Tier} (effort='{Effort}', " +
             "multiplier={Mult:F1}×), max_output_tokens={MaxOutput}",
-            inputTokens, complexityScore,
-            complexityScore >= Profile.HighThreshold ? "HIGH" :
-            complexityScore >= Profile.MediumThreshold ? "MEDIUM" : "LOW",
+            inputTokens, measuredScore,
+            (complexityScore >= Profile.HighThreshold ? "HIGH" :
+            complexityScore >= Profile.MediumThreshold ? "MEDIUM" : "LOW") + (fixedTier is null ? "" : " (fixed)"),
             reasoningEffort, multiplier, maxOutputTokens);
 
         return (maxOutputTokens, reasoningEffort);
@@ -400,9 +402,10 @@ public class ResponsesApiClient : IDisposable
         string systemPrompt,
         string userPrompt,
         CancellationToken cancellationToken = default,
-        Action<Microsoft.Extensions.AI.UsageDetails>? onUsage = null)
+        Action<Microsoft.Extensions.AI.UsageDetails>? onUsage = null,
+        string? fixedTier = null)
     {
-        var (maxOutputTokens, reasoningEffort) = CalculateTokenSettings(systemPrompt, userPrompt);
+        var (maxOutputTokens, reasoningEffort) = CalculateTokenSettings(systemPrompt, userPrompt, fixedTier);
         return await GetResponseAsync(systemPrompt, userPrompt, maxOutputTokens, reasoningEffort, cancellationToken, onUsage);
     }
 

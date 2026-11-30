@@ -227,6 +227,7 @@ After compiler repairs, parity is measured again from the files actually on disk
 | `PARITY_REPAIR_MAX_ROUNDS` | `2` | Maximum repair attempts per source; `0` measures only. A rejected or empty answer uses an attempt, and the next attempt is told why. Invalid or negative repair limits are rejected. |
 | `PARITY_REPAIR_MAX_PARALLEL` | `4` | Programs repaired at the same time (`ParityRepair.MaxConcurrentRepairs` in `Config/appsettings.json`). `1` repairs one at a time. Each program's repair and recheck touch only its own files, and the report keeps program order. |
 | `PARITY_REPAIR_FOCUS_MIN_TOKENS` | `15000` | Whole-file repair prompts at or above this many estimated tokens are replaced by a focused prompt for Java (`ParityRepair.FocusedPromptMinTokens`). Set it very high to always send whole files. |
+| `PARITY_REPAIR_REASONING_EFFORT` | `medium` | Reasoning tier of the model profile used for parity repair (`ParityRepair.ReasoningEffort`): `low`, `medium`, `high`, or `auto` to pick it from source complexity like other agents. Compile repair is not affected. |
 
 Under `stop`, the migration pipeline also rejects sources that could not be evaluated. Missing evidence is not a pass. Missing or diagnostic-only conversions fail completion even under `warn`; the policy controls structural-score acceptance, not whether source coverage may be silently omitted.
 

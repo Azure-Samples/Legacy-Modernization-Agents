@@ -473,6 +473,13 @@ public class ParityRepairSettings
     /// Override: PARITY_REPAIR_FOCUS_MIN_TOKENS.
     /// </summary>
     public int FocusedPromptMinTokens { get; set; } = 15_000;
+
+    /// <summary>
+    /// Reasoning tier for parity repair calls: "low", "medium" or "high" use that tier of the model
+    /// profile (effort and output-token multiplier); "auto" picks it from source complexity like
+    /// other agents. Compile repair is not affected. Override: PARITY_REPAIR_REASONING_EFFORT.
+    /// </summary>
+    public string ReasoningEffort { get; set; } = "medium";
 }
 
 /// <summary>

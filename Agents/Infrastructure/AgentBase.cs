@@ -69,6 +69,9 @@ public abstract class AgentBase
     /// <summary>The model profile controlling reasoning effort tiers and token limits.</summary>
     protected ModelProfileSettings Profile { get; }
 
+    // Reasoning tier fixed by the caller of ExecuteWithFallbackAsync; null keeps the complexity-based tier.
+    private static readonly AsyncLocal<string?> FixedReasoningTier = new();
+
     // Pre-compiled config-driven indicator regexes (built at construction)
     private readonly List<(Regex regex, int weight)> _compiledIndicators;
 
@@ -165,7 +168,8 @@ public abstract class AgentBase
             {
                 // Use Responses API for codex models with auto-optimized token settings
                 responseText = await ResponsesClient.GetResponseAutoAsync(systemPrompt, userPrompt, cancellationToken,
-                    reported => (usage, inputTokens, outputTokens) = (reported, reported.InputTokenCount, reported.OutputTokenCount));
+                    reported => (usage, inputTokens, outputTokens) = (reported, reported.InputTokenCount, reported.OutputTokenCount),
+                    FixedReasoningTier.Value);
                 _endedNormally.TryRemove(contextIdentifier, out _);
             }
             else if (ChatClient != null)
@@ -371,8 +375,11 @@ public abstract class AgentBase
         string systemPrompt,
         string userPrompt,
         string contextIdentifier,
-        int maxRetries = 3)
+        int maxRetries = 3,
+        string? reasoningTier = null)
     {
+        // Async-local, so it covers only this call even when one agent instance serves parallel calls.
+        FixedReasoningTier.Value = reasoningTier;
         int attempt = 0;
         Exception? lastException = null;
 
@@ -1175,19 +1182,21 @@ ADAPTIVE RE-CHUNK INSTRUCTIONS (PART 2 of 2):
         string systemPrompt,
         string userPrompt)
     {
+        var fixedTier = FixedReasoningTier.Value;
         var (maxOutputTokens, reasoningEffort) = ContentAwareReasoning.CalculateTokenSettings(
-            systemPrompt, userPrompt, Profile, Capabilities, _compiledIndicators);
+            systemPrompt, userPrompt, Profile, Capabilities, _compiledIndicators, fixedTier);
 
         var cobolSource = ContentAwareReasoning.ExtractCobolSourceFromPrompt(userPrompt);
-        var complexityScore = ContentAwareReasoning.CalculateComplexityScore(cobolSource, Profile, _compiledIndicators);
+        var measuredScore = ContentAwareReasoning.CalculateComplexityScore(cobolSource, Profile, _compiledIndicators);
+        var complexityScore = ContentAwareReasoning.ApplyFixedTier(measuredScore, fixedTier, Profile);
         var inputTokens = ContentAwareReasoning.EstimateTokens(systemPrompt) + ContentAwareReasoning.EstimateTokens(userPrompt);
 
         Logger.LogInformation(
             "[{Agent}] Token settings ({Model}/{Family}): Input ~{Input}, complexity={Score} → {Tier} " +
             "(effort='{Effort}', multiplier={Mult:F1}×), max_output_tokens={MaxOutput}",
-            AgentName, ModelId, Capabilities.Family, inputTokens, complexityScore,
-            complexityScore >= Profile.HighThreshold ? "HIGH" :
-            complexityScore >= Profile.MediumThreshold ? "MEDIUM" : "LOW",
+            AgentName, ModelId, Capabilities.Family, inputTokens, measuredScore,
+            (complexityScore >= Profile.HighThreshold ? "HIGH" :
+            complexityScore >= Profile.MediumThreshold ? "MEDIUM" : "LOW") + (fixedTier is null ? "" : " (fixed)"),
             reasoningEffort,
             complexityScore >= Profile.HighThreshold ? Profile.HighMultiplier :
             complexityScore >= Profile.MediumThreshold ? Profile.MediumMultiplier : Profile.LowMultiplier,

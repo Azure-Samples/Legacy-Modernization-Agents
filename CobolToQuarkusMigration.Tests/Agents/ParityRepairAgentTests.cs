@@ -172,6 +172,30 @@ public sealed class ParityRepairAgentTests : IDisposable
         result![path].Should().StartWith("package demo;").And.Contain("grandTotal += 1;").And.Contain("public void step07()");
     }
 
+    [Theory]
+    [InlineData(null, false, "medium")]
+    [InlineData("auto", false, "low")]
+    [InlineData("high", false, "high")]
+    [InlineData("medium", true, "low")]
+    public async Task Repair_UsesConfiguredReasoningTierButCompileRepairKeepsComplexityTier(
+        string? configured, bool compileRepair, string expectedEffort)
+    {
+        Environment.SetEnvironmentVariable("REPO_ROOT", _root);
+        var path = Path.Combine(_root, "Record.java");
+        using var client = new ControlledClient(JsonSerializer.Serialize(new Dictionary<string, string>
+            { [path] = "public class Record { int value = 1; }" }), normalEnd: true);
+        var settings = new AppSettings { ModelProfile = new ModelProfileSettings { LowReasoningEffort = "low" } };
+        if (configured is not null) settings.ParityRepair.ReasoningEffort = configured;
+        var agent = ParityRepairAgent.Create(null, client, NullLogger.Instance, "parity-codex", settings);
+
+        await agent.RepairAsync(new("RECORD.cpy", "Java", "       01 RECORD.\n          05 VALUE PIC 9.",
+            new Dictionary<string, string> { [path] = "public class Record {}" },
+            new ProgramParityResult { Program = "RECORD.cpy", Outcome = ParityOutcome.NotEvaluated },
+            CompilerDiagnostics: compileRepair ? [new("Record.java", 1, 1, "error", "x")] : null));
+
+        client.ReasoningEffort.Should().Be(expectedEffort);
+    }
+
     // A made-up ledger program: two gaps and many unrelated paragraphs and methods.
     private static ParityRepairRequest LedgerRequest(string javaPath)
     {
@@ -222,12 +246,15 @@ public sealed class ParityRepairAgentTests : IDisposable
     {
         public string? SystemPrompt { get; private set; }
         public string? UserPrompt { get; private set; }
+        public string? ReasoningEffort { get; private set; }
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
             CancellationToken cancellationToken = default)
         {
             SystemPrompt = messages.First().Text;
             UserPrompt = messages.Last().Text;
+            ReasoningEffort = options?.AdditionalProperties?.TryGetValue("reasoning_effort", out var effort) == true
+                ? effort?.ToString() : null;
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, response))
                 { FinishReason = normalEnd ? ChatFinishReason.Stop : ChatFinishReason.Length });
         }

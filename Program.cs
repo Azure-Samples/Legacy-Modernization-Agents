@@ -1413,6 +1413,8 @@ internal static class Program
         if (Environment.GetEnvironmentVariable("PARITY_REPAIR_FOCUS_MIN_TOKENS") is { Length: > 0 } focusTokens
             && int.TryParse(focusTokens, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ftVal) && ftVal >= 0)
             parityRepair.FocusedPromptMinTokens = ftVal;
+        if (Environment.GetEnvironmentVariable("PARITY_REPAIR_REASONING_EFFORT") is { Length: > 0 } parityEffort)
+            parityRepair.ReasoningEffort = parityEffort.Trim();
 
         // ── Speed-profile overrides for ChunkingSettings ────────────────────
         var chunkingSettings = settings.ChunkingSettings ??= new ChunkingSettings();
