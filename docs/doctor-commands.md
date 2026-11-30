@@ -323,7 +323,4 @@ dotnet build
 | `./helper-scripts/demo.sh` | Starts Neo4j and the portal without running a new migration, to browse existing data. Needs `docker` and `dotnet`. |
 | `./helper-scripts/open-portal.sh` | Opens the portal in a browser when it is running, trying VS Code, `xdg-open`, `open` and `$BROWSER` in turn. |
 | `./helper-scripts/verify-data-persistence.sh` | Checks that `Data/migration.db` exists, that the Neo4j Docker volumes exist, and that `Data/` is gitignored. |
-| `./helper-scripts/verify-port-standardization.sh` | Searches the repository for leftover references to the old port 5250 (the portal port is 5028) and runs a few related port checks. |
-| `./helper-scripts/cleanup-databases.sh` | Asks for confirmation, then deletes `Data/migration.db` (and its journal/WAL files) and removes the Neo4j containers and volumes. This cannot be undone. |
-
-`helper-scripts/test_mcp_communication.sh` is a developer test script that changes into a hard-coded local path (line 4); edit that path before using it.
+| `./helper-scripts/cleanup-databases.sh` | Asks for confirmation, then deletes `Data/migration.db` (and its journal/WAL files) and runs `docker compose down -v`, which removes this project's compose containers and **all** their volumes, including the Neo4j graph. This cannot be undone. |
