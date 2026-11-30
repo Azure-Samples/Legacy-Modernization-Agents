@@ -617,7 +617,7 @@ internal static class Program
                 // Parser evidence records real paths; a symlinked checkout (macOS /tmp) must compare the same form.
                 if (Directory.Exists(settings.ApplicationSettings.CobolSourceFolder))
                     settings.ApplicationSettings.CobolSourceFolder = PyCompat.Resolve(settings.ApplicationSettings.CobolSourceFolder);
-                var repositoryRoot = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+                var repositoryRoot = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
                 var scope = EstateEvidenceScope.Resolve(settings.ApplicationSettings.CobolSourceFolder,
                     ConversionEligibility.FactsDirectory(repositoryRoot),
                     programSelection is { Count: > 0 } ? programSelection : settings.ApplicationSettings.ProgramSelection);

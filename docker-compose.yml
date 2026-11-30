@@ -24,7 +24,20 @@ services:
         target: /app/Config
         bind:
           create_host_path: false
+      - type: bind
+        source: ./source
+        target: /app/source
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./output
+        target: /app/output
+        bind:
+          create_host_path: false
     environment:
+      # The image has no doctor.sh; REPO_ROOT tells the portal and the CLI where the mounts are.
+      - REPO_ROOT=/app
+      - MIGRATION_CLI_ASSEMBLY=/app/cli/CobolToQuarkusMigration.dll
       - MIGRATION_DB_PATH=/app/Data/migration.db
       - Mcp__DotnetExecutable=dotnet
       - Mcp__AssemblyPath=/app/cli/CobolToQuarkusMigration.dll

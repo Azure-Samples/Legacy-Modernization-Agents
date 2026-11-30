@@ -90,10 +90,8 @@ builder.Services.AddSingleton<IMcpClient, McpProcessClient>();
 // Register ProcessManager for run management from the portal
 builder.Services.AddSingleton<McpChatWeb.Services.ProcessManager>(sp =>
 {
-	var contentRoot = builder.Environment.ContentRootPath;
-	var repoRoot = Path.GetFullPath("..", contentRoot);
-	if (!File.Exists(Path.Combine(repoRoot, "doctor.sh")))
-		repoRoot = contentRoot; // fallback
+	// REPO_ROOT (set in the container image), else the checkout above the content root, else the content root.
+	var repoRoot = McpChatWeb.Services.RepositoryRoot.Resolve(builder.Environment.ContentRootPath);
 	return new McpChatWeb.Services.ProcessManager(repoRoot);
 });
 
@@ -4601,10 +4599,7 @@ app.MapPost("/api/models/save-config", async (McpChatWeb.Models.SaveModelConfigR
 		var configSaved = false;
 		try
 		{
-			var contentRoot = app.Environment.ContentRootPath;
-			var repoRoot = Path.GetFullPath("..", contentRoot);
-			if (!File.Exists(Path.Combine(repoRoot, "doctor.sh")))
-				repoRoot = contentRoot;
+			var repoRoot = McpChatWeb.Services.RepositoryRoot.Resolve(app.Environment.ContentRootPath);
 
 			var configPath = Path.Combine(repoRoot, "Config", "ai-config.local.env");
 			Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);

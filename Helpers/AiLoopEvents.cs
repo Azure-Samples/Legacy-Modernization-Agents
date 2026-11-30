@@ -212,7 +212,7 @@ public static class AiLoopEvents
     {
         try
         {
-            var root = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+            var root = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
             var full = Path.GetFullPath(folder, root);
             var relative = Path.GetRelativePath(root, full);
             return (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative)

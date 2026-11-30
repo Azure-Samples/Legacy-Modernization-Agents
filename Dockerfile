@@ -36,12 +36,16 @@ RUN apt-get update && apt-get install -y sqlite3 && rm -rf /var/lib/apt/lists/*
 # Copy artifacts
 COPY --from=build /app/cli /app/cli
 COPY --from=build /app/web /app/web
-# Note: We don't copy Config/Data/Logs here because we mount them for persistence & live updates
+# Note: We don't copy Config/Data/Logs/source/output here because we mount them for persistence & live updates
 
 # Setup environment variables
 ENV ASPNETCORE_URLS=http://+:5028
 ENV Mcp__DotnetExecutable=dotnet
 ENV Mcp__AssemblyPath=/app/cli/CobolToQuarkusMigration.dll
+# The image has no doctor.sh to find the repository by: /app holds the mounted source/, output/,
+# Data/, Logs/ and Config/. Portal-started runs use the published CLI (there is no SDK to build one).
+ENV REPO_ROOT=/app
+ENV MIGRATION_CLI_ASSEMBLY=/app/cli/CobolToQuarkusMigration.dll
 
 # Expose port
 EXPOSE 5028

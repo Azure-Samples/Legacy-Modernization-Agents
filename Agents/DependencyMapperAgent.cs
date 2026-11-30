@@ -15,16 +15,8 @@ public class DependencyMapperAgent : AgentBase, IDependencyMapperAgent
     protected override string AgentName => "DependencyMapperAgent";
 
     private RektDiscovery Discovery => new(ConversionEligibility.FactsDirectory(
-        RepositoryRoot ?? Environment.GetEnvironmentVariable("REPO_ROOT") ?? FindRepositoryRoot()));
-
-    private static string FindRepositoryRoot()
-    {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "doctor.sh")))
-            directory = directory.Parent;
-        return directory?.FullName
-            ?? throw new InvalidDataException("Repository root is required to verify dependency evidence.");
-    }
+        RepositoryRoot ?? RepositoryRootLocator.Find()
+        ?? throw new InvalidDataException("Repository root is required to verify dependency evidence.")));
 
     private string RequiredSourceDirectory => SourceDirectory
         ?? throw new InvalidDataException("A selected original source directory is required to verify dependency evidence.");

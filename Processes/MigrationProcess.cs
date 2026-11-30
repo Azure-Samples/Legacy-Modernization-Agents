@@ -39,7 +39,7 @@ public class MigrationProcess
     private GeneratedOutputValidationResult? _validation;
     private string? _sourceRoot;
     private CallTargetRegistry SourceCallTargets => CallTargetRegistryHolder.GetOrBuild(
-        _execution.RepositoryRoot ?? Directory.GetCurrentDirectory(), _sourceRoot!);
+        _execution.RepositoryRoot ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory(), _sourceRoot!);
     private IDependencyMapperAgent? _dependencyMapperAgent;
 
     /// <summary>
@@ -224,7 +224,7 @@ public class MigrationProcess
             // Pass run ID to agent for Spec Lookup (works for both C# and Java converters)
             _codeConverterAgent?.SetRunId(runId);
             var repositoryRoot = _execution.RepositoryRoot
-                ?? Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+                ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory();
             foreach (var agent in new AgentBase?[]
                      {
                          _codeConverterAgent as AgentBase, _cobolAnalyzerAgent as AgentBase,

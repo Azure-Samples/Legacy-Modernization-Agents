@@ -11,14 +11,9 @@ using CobolToQuarkusMigration.Agents;
 
 public static class RektPromptInjector
 {
-    /// <summary>The given root, or the nearest folder above the binaries that holds doctor.sh.</summary>
-    public static DirectoryInfo? ResolveRepositoryRoot(string? repositoryRoot)
-    {
-        var d = new DirectoryInfo(repositoryRoot ?? AppContext.BaseDirectory);
-        if (repositoryRoot is null)
-            while (d != null && !File.Exists(Path.Combine(d.FullName, "doctor.sh"))) d = d.Parent;
-        return d;
-    }
+    /// <summary>The given root, or the one <see cref="RepositoryRootLocator.Find"/> reports.</summary>
+    public static DirectoryInfo? ResolveRepositoryRoot(string? repositoryRoot) =>
+        (repositoryRoot ?? RepositoryRootLocator.Find()) is { } root ? new DirectoryInfo(root) : null;
 
     public static string ResolveSourceFolder(string? sourceDirectory) =>
         sourceDirectory ?? Environment.GetEnvironmentVariable("COBOL_SOURCE_FOLDER") ?? "source";
@@ -41,7 +36,7 @@ public static class RektPromptInjector
         {
             if (verifiedDraftContext)
                 throw new InvalidDataException("Required draft COPY context cannot be loaded without a verified repository root.");
-            logger?.LogWarning("[RektPromptInjector] Could not find repo root (doctor.sh) walking up from {Base}", repoRoot);
+            logger?.LogWarning("[RektPromptInjector] Could not find repo root (no REPO_ROOT, no doctor.sh above {Base} or the working directory)", repoRoot);
             return;
         }
 

@@ -141,7 +141,7 @@ public class SmartMigrationOrchestrator
                     _loggerFactory.CreateLogger<Agents.JavaConverterAgent>(),
                     _settings.AISettings.ResolveJavaConverterModelId(), settings: _settings, runId: runId);
                 converter.SourceDirectory = sourceRoot;
-                converter.RepositoryRoot = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+                converter.RepositoryRoot = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
                 var repair = Agents.ParityRepairAgent.Create(_responsesClient, _chatClient,
                     _loggerFactory.CreateLogger<Agents.ParityRepairAgent>(),
                     _settings.AISettings.ResolveJavaConverterModelId(), _settings);

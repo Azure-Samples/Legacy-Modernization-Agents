@@ -18,7 +18,7 @@ public sealed class RektEstateReader
     public RektEstateReader(ILogger<RektEstateReader> logger, string? repoRoot = null)
     {
         _logger = logger;
-        RepoRoot = repoRoot ?? ResolveRepoRoot();
+        RepoRoot = repoRoot ?? RepositoryRoot.Resolve();
     }
 
     public string RepoRoot { get; }
@@ -38,17 +38,6 @@ public sealed class RektEstateReader
         Environment.GetEnvironmentVariable("REKT_SCAN_DB") is { Length: > 0 } db
             ? db
             : Path.Join(RepoRoot, RektScanCacheCommand.DefaultDbPath);
-
-    private static string ResolveRepoRoot()
-    {
-        var envRoot = Environment.GetEnvironmentVariable("REPO_ROOT");
-        if (!string.IsNullOrEmpty(envRoot) && Directory.Exists(envRoot)) return envRoot;
-
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null && !File.Exists(Path.Join(dir.FullName, "doctor.sh")))
-            dir = dir.Parent;
-        return dir?.FullName ?? Directory.GetCurrentDirectory();
-    }
 
     // One dashboard load calls four endpoints, and each one walked the whole estate: without
     // facts every program was re-read to count lines and re-scanned for COPY statements.

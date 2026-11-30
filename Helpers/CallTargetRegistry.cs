@@ -545,11 +545,10 @@ public static class CallTargetRegistryHolder
     // The same registry the converter prompts were built from, located the way RektPromptInjector does.
     public static CallTargetRegistry? ForRunningRepository()
     {
-        var root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (root != null && !File.Exists(Path.Combine(root.FullName, "doctor.sh"))) root = root.Parent;
+        var root = RepositoryRootLocator.Find();
         return root is null
             ? null
-            : GetOrBuild(root.FullName, Environment.GetEnvironmentVariable("COBOL_SOURCE_FOLDER") ?? "source");
+            : GetOrBuild(root, Environment.GetEnvironmentVariable("COBOL_SOURCE_FOLDER") ?? "source");
     }
 
     public static CallTargetRegistry GetOrBuild(string repoRoot, string sourceFolder)

@@ -33,8 +33,7 @@ public static class MetricsSink
 
     private static string ResolveDir()
     {
-        var repoRoot = Environment.GetEnvironmentVariable("REPO_ROOT")
-                       ?? Directory.GetCurrentDirectory();
+        var repoRoot = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
         return Path.Combine(repoRoot, "output", ".metrics");
     }
 

@@ -28,7 +28,7 @@ public static class GeneratedOutputValidator
         var java = targetLanguage == TargetLanguage.Java;
         var language = java ? "Java" : "C#";
         var repositoryRoot = execution?.RepositoryRoot
-            ?? Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+            ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory();
         var requirementsBySource = new Dictionary<string, IReadOnlyList<RuntimeImplementationRequirement>>(StringComparer.Ordinal);
         foreach (var source in sources.Where(source => SourceTypeRegistry.IsCobolProgram(source.FileName)))
             requirementsBySource[SourcePathHelper.ForFile(source)] = VerifiedRuntimeContext.Load(

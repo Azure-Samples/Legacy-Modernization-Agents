@@ -31,10 +31,10 @@ public static class ConversionParityPostPass
         bool preserveRepairHistory = false,
         CancellationToken cancellationToken = default)
     {
-        var repoRoot = repositoryRoot ?? FindRepoRoot();
+        var repoRoot = repositoryRoot ?? RepositoryRootLocator.Find();
         if (repoRoot is null)
         {
-            logger?.LogWarning("[ConversionParity] Repo root (doctor.sh) not found; parity check skipped.");
+            logger?.LogWarning("[ConversionParity] Repo root not found (no REPO_ROOT, no doctor.sh above the binaries or working directory); parity check skipped.");
             return string.Empty;
         }
         var sourceFolder = sourceDirectory ?? Environment.GetEnvironmentVariable("COBOL_SOURCE_FOLDER") ?? "source";
@@ -516,13 +516,6 @@ public static class ConversionParityPostPass
 
         logger?.LogWarning("[ConversionParity] ON_LOW_SCORE='{Raw}' is not 'warn' or 'stop'; using 'warn'.", raw);
         return ParityGate.Warn;
-    }
-
-    private static string? FindRepoRoot()
-    {
-        var d = new DirectoryInfo(AppContext.BaseDirectory);
-        while (d != null && !File.Exists(Path.Join(d.FullName, "doctor.sh"))) d = d.Parent;
-        return d?.FullName;
     }
 
     internal enum ParityGate

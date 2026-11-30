@@ -192,7 +192,7 @@ public class ChunkedMigrationProcess
             // Pass run ID to converter for spec lookup
             _chunkAwareConverter.SetRunId(runId);
             var repositoryRoot = _execution.RepositoryRoot
-                ?? Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+                ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory();
             foreach (var agent in new AgentBase?[]
                      {
                          _chunkAwareConverter as AgentBase, _cobolAnalyzerAgent as AgentBase,

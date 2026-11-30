@@ -20,7 +20,7 @@ public sealed partial class AiUsageLog(string metricsFolder)
     public string FilePath(string source) => Path.Combine(metricsFolder, Folder, source + ".jsonl");
 
     public static AiUsageLog ForRepository(string? repoRoot = null) =>
-        new(Path.Combine(repoRoot ?? Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory(),
+        new(Path.Combine(repoRoot ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory(),
             "output", ".metrics"));
 
     public static string ProviderOf(IChatClient client) =>
