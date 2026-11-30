@@ -22,6 +22,7 @@
 .tku-card-label { color: var(--cp-text-muted); font-size: 12px; font-weight: 600; }
 .tku-card-value { font-size: 24px; font-weight: 700; margin: 4px 0 2px; }
 .tku-card-detail { color: var(--cp-text-soft); font-size: 12px; }
+.tku-areas { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: -4px 0 16px; color: var(--cp-text-soft); font-size: 13px; }
 .tku-section { margin: 0 0 18px; padding: 12px 14px; border: 1px solid var(--cp-border); border-radius: 16px; background: var(--cp-surface); }
 .tku-section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
 .tku-section-head h3 { margin: 0; font-size: 14px; }

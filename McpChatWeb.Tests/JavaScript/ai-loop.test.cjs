@@ -23,7 +23,7 @@ const deferred = () => {
 };
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(fetcher) {
+function fixture(fetcher, globals = {}) {
   const listeners = new Map(), timers = new Map(), calls = [];
   let timerId = 0;
   const motion = {};
@@ -42,7 +42,8 @@ function fixture(fetcher) {
     fetch: (url, options) => {
       calls.push({ url, signal: options.signal });
       return fetcher(url, options, calls.length);
-    }
+    },
+    ...globals
   });
   vm.runInContext(readinessSource, context);
   vm.runInContext(source, context);
@@ -608,6 +609,54 @@ test('work in progress leads the list and is what Follow newest selects', async 
   assert.equal(f.view.managedRunId, null);
   assert.match(f.root.innerHTML, /\[Portal AI\] portal:chat:s1/);
   assert.match(f.root.innerHTML, /\[Starforge parser\] native:all/);
+});
+
+test('the Parser / Code / Portal AI filter narrows the list, is remembered, and Follow newest stays inside it', async () => {
+  const stored = new Map([['ai-loop-area', 'parser']]);
+  const sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+  const f = fixture(url => Promise.resolve(response(isRunList(url) ? {
+    runs: [
+      { runId: '80', status: 'completed', lastEventAt: '2026-10-22T13:30:00Z' },
+      { runId: 'portal-a', activityKind: 'portal-ai', activityId: 'portal:chat:s1', status: 'completed', lastEventAt: '2026-10-22T13:20:00Z' },
+      { runId: 'teach-t', activityKind: 'teach-parser', activityId: 'teach:t1', status: 'completed', lastEventAt: '2026-10-22T13:10:00Z' },
+      { runId: 'native-b', activityKind: 'native-rekt', mode: 'rekt-parse', activityId: 'native:all', status: 'completed', lastEventAt: '2026-10-22T13:05:00Z' }
+    ], managedRuns: [{ runId: 'm1', status: 'completed', startedAt: '2026-10-22T13:40:00Z' }], pollSeconds: 5, hasMore: false
+  } : detail(new URL(url, 'http://portal').pathname.split('/').pop()))), { sessionStorage });
+  assert.equal(f.view.area, 'parser');
+  await f.view.loadAndRender();
+  assert.equal(f.view.selected, 'teach-t');
+  assert.equal(f.view.managedRunId, null);
+  assert.match(f.root.innerHTML, /\[Teach parser\] teach:t1/);
+  assert.match(f.root.innerHTML, /\[Starforge parser\] native:all/);
+  assert.doesNotMatch(f.root.innerHTML, /portal:chat:s1|Run 80|Managed m1/);
+  assert.match(f.root.innerHTML, /data-ail-area="parser" aria-pressed="true"/);
+
+  f.view.setArea('code');
+  await flush(); await flush();
+  assert.equal(stored.get('ai-loop-area'), 'code');
+  assert.equal(f.view.managedRunId, 'm1', 'the newest code work is the managed launch');
+  assert.doesNotMatch(f.root.innerHTML, /teach:t1|portal:chat:s1/);
+
+  await f.view.select('80');
+  f.view.setArea('portal');
+  await flush(); await flush();
+  assert.equal(f.view.followLatest, true, 'a pinned run outside the area gives way to that area');
+  assert.equal(f.view.selected, 'portal-a');
+  assert.equal(f.view.areaOf({ activityKind: 'migration-history' }), 'code');
+});
+
+test('teach sessions name the AI service and show the tokens the session used', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const d = { ...detail('teach-x'), summary: { runId: 'teach-x', activityKind: 'teach-parser', activityId: 'teach:t1', status: 'completed' },
+    teach: { name: 't1', groups: [], endpoint: { service: 'AzureOpenAI', model: 'm1', endpoint: 'https://example.invalid' },
+      usage: { calls: 3, callsWithTokens: 2, inputTokens: 1200, outputTokens: 80, providers: ['Azure OpenAI'] } } };
+  const html = f.view.renderDetail(d);
+  assert.match(html, /Your AI endpoint: Azure OpenAI · model m1/);
+  assert.match(html, /Model calls: 3 · tokens 1,200 in \/ 80 out/);
+  assert.match(html, /1 without a token count/);
+  assert.doesNotMatch(f.view.renderDetail({ ...d, teach: { ...d.teach, usage: null } }), /Model calls/);
+  assert.equal(f.view.serviceLabel('GitHubCopilotSDK'), 'GitHub Copilot');
+  assert.equal(f.view.serviceLabel('SomethingElse'), 'SomethingElse');
 });
 
 test('portal AI calls show endpoint, model, status and tokens, newest first, with no prompt or answer', () => {

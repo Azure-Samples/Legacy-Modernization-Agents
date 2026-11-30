@@ -237,8 +237,7 @@ public sealed partial class AiLoopReader
             return attemptId is null && attemptIndex is null
                 ? NativeActivities().FirstOrDefault(d => d.Summary.RunId == runId) : null;
         if (runId.StartsWith("teach-", StringComparison.Ordinal))
-            return attemptId is null && attemptIndex is null
-                ? TeachActivities().FirstOrDefault(d => d.Summary.RunId == runId) : null;
+            return attemptId is null && attemptIndex is null ? await TeachDetailAsync(runId, ct) : null;
         if (runId.StartsWith(PortalRunPrefix, StringComparison.Ordinal))
             return attemptId is null && attemptIndex is null
                 ? (await PortalAiActivitiesAsync(LoadOptions(out _), ct)).FirstOrDefault(d => d.Summary.RunId == runId) : null;

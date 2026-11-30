@@ -85,8 +85,11 @@ The **📊 Token usage** tab shows how many tokens the AI provider reported, so 
 
 - **Cards**: total tokens (input and output), calls and how many of them reported a count, tokens read from the provider's cache, reasoning tokens, and, for GitHub Copilot, premium requests and AI credits when Copilot reports them.
 - **Chart**: input and output tokens per hour (last 48 hours), day (last 30 days) or week (last 12 weeks, starting Monday), in your browser's time zone. Hover a bar for the numbers. An orange mark under a bar means some calls in it had no count.
-- **Runs**: one row per conversion run, teach-parser session, chat or Prompt Studio, with status, language, models, calls and tokens. Click a row to show only that run's agents and chart.
-- **Agents**: calls, input, output and total tokens, and the mean, median (p50), p95 and largest tokens per call, over the calls that reported a count.
+- **Parser · Code · Portal**: calls and tokens in the period for teach-parser (Parser), conversion runs (Code) and portal chat and Prompt Studio (Portal).
+- **Runs**: one row per conversion run, teach-parser session, chat or Prompt Studio, with status, language, AI service and models (for example `Azure OpenAI · gpt-4.1`), calls and tokens. Click a row to show only that run's agents and chart.
+- **Agents**: calls, input, output and total tokens, the mean, median (p50), p95 and largest tokens per call over the calls that reported a count, and the AI service and models.
+
+**AI service.** Each `llm_call` line has a `provider`. Conversion runs write `Azure OpenAI` or `GitHub Copilot`. Teach-parser writes the configured `ServiceType` (`AzureOpenAI` is shown as Azure OpenAI, `GitHubCopilot`/`GitHubCopilotSDK` as GitHub Copilot, `OpenAI` as OpenAI) and `endpoint` = `teach-parser run`; the endpoint URL stays in the session's `teach.json`. Portal chat and Prompt Studio write what the client reports; `openai` is the OpenAI client library, used for Azure OpenAI too, so it is shown as it is. Lines written before the service was recorded show "not recorded".
 - **Period**: last 24 hours, 7 days, 30 days, 90 days or all time. The page refreshes itself every 15 seconds while a run is in progress.
 
 **Calls without a count.** Calls recorded before this version have no token count: the app did not save the GitHub Copilot usage event then. Those calls are listed apart, never counted as zero, and the banner shows their text size in characters (not tokens).
@@ -223,6 +226,8 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 > - **Portal AI** lists the model calls the portal makes for its own endpoints (`POST /api/chat`, `POST /api/prompts/enhance-all`, `POST /api/prompts/score/{promptId}`), per chat session or per day: endpoint, agent, model, status, timing and tokens. Prompts and answers are never recorded.
 > - Work in progress (a parse, teach session, conversion or portal AI call) is listed first and shown as running while it lasts.
 > - **Follow newest** switches to the live run so you can watch a conversion as it happens.
+> - **All · Parser · Code · Portal AI** narrows the list: Parser is Starforge parser runs and teach sessions, Code is conversion model attempts and managed launches, Portal AI is chat and Prompt Studio. Follow newest stays inside the chosen part; the choice is kept for the browser tab.
+> - A **Teach parser** session names the AI service, model and endpoint it used, and the model calls and tokens it made (from `output/.metrics/usage/teach.jsonl`).
 
 ### AST Explorer: Structure and Raw AST
 

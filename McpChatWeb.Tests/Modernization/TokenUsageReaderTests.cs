@@ -44,7 +44,7 @@ public sealed class TokenUsageReaderTests : IDisposable
     // New-format lines always carry cacheReadTokens (possibly null); older ones never had the field.
     private static string Call(DateTime ts, string agent, long? input, long? output, bool success = true, bool older = false,
         string model = "model-a", long? cacheRead = null, double? cost = null, long? nanoAiu = null, string? session = null,
-        int promptChars = 100, int responseChars = 10)
+        int promptChars = 100, int responseChars = 10, string? provider = null)
     {
         var line = new Dictionary<string, object?>
         {
@@ -58,6 +58,7 @@ public sealed class TokenUsageReaderTests : IDisposable
             line["nanoAiu"] = nanoAiu;
         }
         if (session is not null) line["session"] = session;
+        if (provider is not null) line["provider"] = provider;
         return Line(line);
     }
 
@@ -93,6 +94,46 @@ public sealed class TokenUsageReaderTests : IDisposable
         Assert.Null(agentB.P50);
         var run = Assert.Single(report.ByRun);
         Assert.Equal(("7", "conversion", "completed", "csharp", 2), (run.RunId, run.Kind, run.Status, run.TargetLanguage, run.CallsWithoutTokens));
+    }
+
+    [Fact]
+    public async Task RunsAndAgentsListTheAiServiceAndOlderLinesListNone()
+    {
+        Write("7.jsonl", Started(Now.AddHours(-2)),
+            Call(Now.AddHours(-2), "AgentA", 10, 1, provider: "GitHub Copilot"),
+            Call(Now.AddHours(-2), "AgentA", 10, 1, provider: "GitHub Copilot"),
+            Call(Now.AddHours(-2), "AgentA", 10, 1, provider: "Azure OpenAI"));
+        Write("8.jsonl", Started(Now.AddHours(-1)), Call(Now.AddHours(-1), "AgentOld", 5, 1, older: true));
+        Write("usage/teach.jsonl", Call(Now.AddMinutes(-5), "ParserTeachAgent", 30, 3, session: "t1", provider: "Azure OpenAI"));
+
+        var report = await Reader().GetReportAsync("7d", null, 0, nowUtc: Now);
+
+        Assert.Equal(new[] { "GitHub Copilot", "Azure OpenAI" }, report.ByRun.Single(r => r.RunId == "7").Providers);
+        Assert.Empty(report.ByRun.Single(r => r.RunId == "8").Providers);
+        Assert.Equal(new[] { "Azure OpenAI" }, report.ByRun.Single(r => r.RunId == "teach:t1").Providers);
+        Assert.Equal(new[] { "GitHub Copilot", "Azure OpenAI" }, report.ByAgent.Single(a => a.Agent == "AgentA").Providers);
+        Assert.Empty(report.ByAgent.Single(a => a.Agent == "AgentOld").Providers);
+    }
+
+    [Fact]
+    public async Task WorkIsSplitIntoParserCodeAndPortalForTheWindow()
+    {
+        Write("7.jsonl", Started(Now.AddHours(-2)), Call(Now.AddHours(-2), "AgentA", 100, 20),
+            Call(Now.AddHours(-2), "AgentA", null, null), Call(Now.AddDays(-20), "AgentA", 1000, 1000));
+        Write("usage/teach.jsonl", Call(Now.AddMinutes(-5), "ParserTeachAgent", 30, 3, session: "t1"));
+        Write("usage/chat.jsonl", Call(Now.AddMinutes(-4), "PortalChat", 7, 2));
+        Write("usage/prompt-studio.jsonl", Call(Now.AddMinutes(-3), "PromptScorer", 5, 1));
+
+        var report = await Reader().GetReportAsync("7d", null, 0, nowUtc: Now);
+
+        Assert.Equal(new[]
+        {
+            new TokenUsageArea("parser", 1, 1, 33),
+            new TokenUsageArea("code", 2, 1, 120),
+            new TokenUsageArea("portal", 2, 2, 15),
+        }, report.ByArea);
+        var none = await Reader().GetReportAsync("24h", "teach:t1", 0, nowUtc: Now);
+        Assert.Equal(new[] { 1, 0, 0 }, none.ByArea.Select(a => a.Calls));
     }
 
     [Fact]

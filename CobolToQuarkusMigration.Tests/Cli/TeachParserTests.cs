@@ -243,6 +243,9 @@ public sealed class TeachParserTests : IDisposable
         line["model"]!.GetValue<string>().Should().Be("test-model");
         line["success"]!.GetValue<bool>().Should().BeTrue();
         line["inputTokens"].Should().BeNull("the fake endpoint reported no usage");
+        line["provider"]!.GetValue<string>().Should().Be("Azure OpenAI", "the configured service, not what the client reports");
+        line["endpoint"]!.GetValue<string>().Should().Be("teach-parser run");
+        File.ReadAllText(usageLog.FilePath("teach")).Should().NotContain("example.invalid", "the endpoint URL stays in teach.json");
     }
 
     [Fact]

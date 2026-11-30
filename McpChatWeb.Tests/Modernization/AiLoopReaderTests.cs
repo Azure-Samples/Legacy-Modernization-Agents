@@ -79,6 +79,12 @@ public sealed class AiLoopReaderTests : IDisposable
             },
         });
         TeachJournal("not-matching", new { schemaVersion = 1, activityKind = "teach-parser", name = "other", startedAt = T0, groups = Array.Empty<object>() });
+        var usage = new AiUsageLog(Path.Combine(_root, "output", ".metrics"));
+        usage.Record(AiUsageLog.Teach, "teach-1", "ParserTeachAgent", "Azure OpenAI", "m1", 900, true, 10, 20,
+            new Microsoft.Extensions.AI.UsageDetails { InputTokenCount = 40, OutputTokenCount = 6 }, endpoint: AiUsageLog.TeachEndpoint);
+        usage.Record(AiUsageLog.Teach, "teach-1", "ParserTeachAgent", "Azure OpenAI", "m1", 900, false, 10, 0, null, "HttpRequestException");
+        usage.Record(AiUsageLog.Teach, "teach-2", "ParserTeachAgent", "GitHub Copilot", "m1", 900, true, 10, 20,
+            new Microsoft.Extensions.AI.UsageDetails { InputTokenCount = 999, OutputTokenCount = 9 });
 
         var reader = Reader();
         var summary = Assert.Single(await reader.ListRunsAsync());
@@ -93,6 +99,9 @@ public sealed class AiLoopReaderTests : IDisposable
         Assert.Equal("++INCLUDE W1", teach.Groups[0].Prompt);
         Assert.True(teach.Groups[0].Check!.Passed);
         Assert.Equal(1, teach.After!.Places);
+        var used = teach.Usage!;
+        Assert.Equal((2, 1, 40L, 6L), (used.Calls, used.CallsWithTokens, used.InputTokens, used.OutputTokens));
+        Assert.Equal(new[] { "Azure OpenAI" }, used.Providers);
         Assert.Null(await reader.GetRunAsync(summary.RunId, attemptId: "x"));
     }
 

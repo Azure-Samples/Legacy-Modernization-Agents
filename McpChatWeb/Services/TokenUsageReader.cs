@@ -17,10 +17,15 @@ public sealed record TokenUsageCoverage(int CallsWithoutTokens, int FromOlderVer
 public sealed record TokenUsageRun(string RunId, string Kind, string Status, DateTime? StartedAt, DateTime? FinishedAt,
     DateTime? LastCallAt, string? TargetLanguage, IReadOnlyList<string> Models, int Calls, int CallsWithTokens,
     int CallsWithoutTokens, long InputTokens, long OutputTokens, long TotalTokens, long? CacheReadTokens, double? Cost,
-    double? AiCredits);
+    double? AiCredits, IReadOnlyList<string> Providers);
 
 public sealed record TokenUsageAgent(string Agent, int Calls, int CallsWithTokens, long InputTokens, long OutputTokens,
-    long TotalTokens, double? Mean, long? P50, long? P95, long? Max, IReadOnlyList<string> Models);
+    long TotalTokens, double? Mean, long? P50, long? P95, long? Max, IReadOnlyList<string> Models,
+    IReadOnlyList<string> Providers);
+
+// Work area: "parser" (teach-parser), "code" (conversion runs), "portal" (portal chat and Prompt Studio),
+// "other" for any other usage source.
+public sealed record TokenUsageArea(string Area, int Calls, int CallsWithTokens, long TotalTokens);
 
 public sealed record TokenUsageBucket(DateTime Start, int Calls, int CallsWithTokens, int CallsWithoutTokens,
     long InputTokens, long OutputTokens, long? CacheReadTokens);
@@ -31,7 +36,7 @@ public sealed record TokenUsageBuckets(IReadOnlyList<TokenUsageBucket> Hour, IRe
 public sealed record TokenUsageReport(DateTime GeneratedAt, string Window, DateTime? WindowStart, int TzOffsetMinutes,
     string? RunId, TokenUsageTotals Totals, TokenUsageCoverage Coverage, IReadOnlyList<TokenUsageRun> ByRun,
     IReadOnlyList<TokenUsageAgent> ByAgent, TokenUsageBuckets Buckets, DateTime? FirstCallAt, DateTime? LastCallAt,
-    bool AnyRunning);
+    bool AnyRunning, IReadOnlyList<TokenUsageArea> ByArea);
 
 // Token usage as the providers reported it, read from output/.metrics (conversion runs) and output/.metrics/usage
 // (teach-parser, portal chat, Prompt Studio). Read-only; a call without reported tokens is counted, never estimated.
@@ -75,9 +80,9 @@ public sealed partial class TokenUsageReader
 
     public static bool IsValidRunId(string? runId) => runId is not null && RunKeyPattern().IsMatch(runId);
 
-    private sealed record Call(DateTime Ts, string RunId, string Agent, string? Model, bool Success, long? Input,
-        long? Output, long? CacheRead, long? CacheWrite, long? Reasoning, double? Cost, long? NanoAiu, long PromptChars,
-        long ResponseChars, bool OlderVersion)
+    private sealed record Call(DateTime Ts, string RunId, string Kind, string Agent, string? Model, string? Provider,
+        bool Success, long? Input, long? Output, long? CacheRead, long? CacheWrite, long? Reasoning, double? Cost,
+        long? NanoAiu, long PromptChars, long ResponseChars, bool OlderVersion)
     {
         public bool HasTokens => Input is not null && Output is not null;
         public long Total => (Input ?? 0) + (Output ?? 0);
@@ -112,7 +117,7 @@ public sealed partial class TokenUsageReader
                 return new TokenUsageRun(r.Meta.RunId, r.Meta.Kind, r.Status, r.Meta.StartedAt ?? r.Calls.Min(c => c.Ts),
                     r.Meta.FinishedAt, r.Calls.Max(c => c.Ts), r.Meta.TargetLanguage, Models(r.Calls), t.Calls,
                     t.CallsWithTokens, t.Calls - t.CallsWithTokens, t.InputTokens, t.OutputTokens, t.TotalTokens,
-                    t.CacheReadTokens, t.Cost, t.AiCredits);
+                    t.CacheReadTokens, t.Cost, t.AiCredits, Providers(r.Calls));
             })
             .OrderByDescending(r => r.LastCallAt).ThenByDescending(r => r.RunId, StringComparer.Ordinal)
             .ToList();
@@ -124,7 +129,7 @@ public sealed partial class TokenUsageReader
                 var t = Totals(g.ToList());
                 return new TokenUsageAgent(g.Key, t.Calls, t.CallsWithTokens, t.InputTokens, t.OutputTokens, t.TotalTokens,
                     reported.Count > 0 ? reported.Average() : null, Percentile(reported, 0.50), Percentile(reported, 0.95),
-                    reported.Count > 0 ? reported[^1] : null, Models(g.ToList()));
+                    reported.Count > 0 ? reported[^1] : null, Models(g.ToList()), Providers(g.ToList()));
             })
             .OrderByDescending(a => a.TotalTokens).ThenByDescending(a => a.Calls).ThenBy(a => a.Agent, StringComparer.Ordinal)
             .ToList();
@@ -141,7 +146,29 @@ public sealed partial class TokenUsageReader
                 Buckets(allCalls, now, offset, WeekBuckets, WeekStart, TimeSpan.FromDays(7))),
             allCalls.Count > 0 ? allCalls.Min(c => c.Ts) : null,
             allCalls.Count > 0 ? allCalls.Max(c => c.Ts) : null,
-            runs.Any(r => r.Status == "running"));
+            runs.Any(r => r.Status == "running"),
+            Areas(calls));
+    }
+
+    internal static string AreaOf(string kind) => kind switch
+    {
+        Conversion => "code",
+        AiUsageLog.Teach => "parser",
+        AiUsageLog.Chat or AiUsageLog.PromptStudio => "portal",
+        _ => "other",
+    };
+
+    // Parser, code and portal are always listed so the split reads the same every time; "other" only when used.
+    private static IReadOnlyList<TokenUsageArea> Areas(List<Call> calls)
+    {
+        var groups = calls.GroupBy(c => AreaOf(c.Kind)).ToDictionary(g => g.Key, g => g.ToList());
+        return new[] { "parser", "code", "portal", "other" }
+            .Where(area => area != "other" || groups.ContainsKey(area))
+            .Select(area =>
+            {
+                var t = Totals(groups.GetValueOrDefault(area) ?? []);
+                return new TokenUsageArea(area, t.Calls, t.CallsWithTokens, t.TotalTokens);
+            }).ToList();
     }
 
     // Weeks start on Monday.
@@ -193,6 +220,11 @@ public sealed partial class TokenUsageReader
 
     private static IReadOnlyList<string> Models(IEnumerable<Call> calls) =>
         calls.Where(c => !string.IsNullOrWhiteSpace(c.Model)).GroupBy(c => c.Model!, StringComparer.Ordinal)
+            .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).Select(g => g.Key).ToList();
+
+    // Calls recorded before the provider was written have none; they add nothing here.
+    private static IReadOnlyList<string> Providers(IEnumerable<Call> calls) =>
+        calls.Where(c => !string.IsNullOrWhiteSpace(c.Provider)).GroupBy(c => c.Provider!, StringComparer.Ordinal)
             .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).Select(g => g.Key).ToList();
 
     private string Status(RunMeta run, DateTime lastWriteUtc, Dictionary<string, (string Status, DateTime? FinishedAt)> ended,
@@ -286,8 +318,8 @@ public sealed partial class TokenUsageReader
                         var session = source is null ? null : Str(root, "session");
                         var runId = source is null ? fileId
                             : session is not null && FileIdPattern().IsMatch(session) ? $"{source}:{session}" : source;
-                        calls.Add(new Call(ts, runId, Str(root, "agent") ?? "(unknown)", Str(root, "model"),
-                            Bool(root, "success") ?? Str(root, "outcome") == "succeeded",
+                        calls.Add(new Call(ts, runId, source ?? Conversion, Str(root, "agent") ?? "(unknown)",
+                            Str(root, "model"), Str(root, "provider"), Bool(root, "success") ?? Str(root, "outcome") == "succeeded",
                             Long(root, "inputTokens"), Long(root, "outputTokens"), Long(root, "cacheReadTokens"),
                             Long(root, "cacheWriteTokens"), Long(root, "reasoningTokens"), Double(root, "cost"),
                             Long(root, "nanoAiu"), Long(root, "promptChars") ?? 0, Long(root, "responseChars") ?? 0,

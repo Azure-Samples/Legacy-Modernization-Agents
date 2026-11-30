@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using CobolToQuarkusMigration.Helpers;
 using FileAccess = System.IO.FileAccess;
 
 namespace McpChatWeb.Services;
@@ -16,7 +17,10 @@ public sealed record TeachGroupRecord(string Label, string? Code, string? Meanin
     string? Outcome, bool Saved, string? Note = null);
 public sealed record TeachSession(string ManifestPath, string Name, IReadOnlyList<string> Sources, string? RulesFile,
     TeachEndpoint? Endpoint, TeachCounts? Before, TeachCounts? After, IReadOnlyList<TeachGroupRecord> Groups,
-    IReadOnlyList<string> SavedRules, bool Truncated, string Mode = "review");
+    IReadOnlyList<string> SavedRules, bool Truncated, string Mode = "review", TeachUsage? Usage = null);
+// Model calls this session made, from output/.metrics/usage/teach.jsonl. Tokens only as the provider reported them.
+public sealed record TeachUsage(int Calls, int CallsWithTokens, long InputTokens, long OutputTokens,
+    IReadOnlyList<string> Providers);
 
 // Reads teach-parser journals (output/teach-parser/<id>/teach.json). Read-only, bounded, regular files only.
 public sealed partial class AiLoopReader
@@ -75,6 +79,23 @@ public sealed partial class AiLoopReader
             foreach (var key in _teachCache.Keys.Where(k => !seen.Contains(k)).ToList()) _teachCache.Remove(key);
             return result;
         }
+    }
+
+    private async Task<AiLoopRunDetail?> TeachDetailAsync(string runId, CancellationToken ct)
+    {
+        var detail = TeachActivities().FirstOrDefault(d => d.Summary.RunId == runId);
+        if (detail?.Teach is not { } session) return detail;
+        var folder = Path.Join(RepoRoot, MetricsFolder, AiUsageLog.Folder);
+        if (!Directory.Exists(folder) || (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return detail;
+        var calls = (await PortalEventsAsync(Path.Join(folder, AiUsageLog.Teach + ".jsonl"), ct))
+            .Where(e => e.Event == AiLoopEvents.LlmCall && e.Str("session") == session.Name)
+            .ToList();
+        if (calls.Count == 0) return detail;
+        var reported = calls.Where(e => e.Long("inputTokens") >= 0 && e.Long("outputTokens") >= 0).ToList();
+        var usage = new TeachUsage(calls.Count, reported.Count, reported.Sum(e => e.Long("inputTokens")!.Value),
+            reported.Sum(e => e.Long("outputTokens")!.Value),
+            calls.Select(e => e.Str("provider")).OfType<string>().Where(p => p.Length > 0).Distinct(StringComparer.Ordinal).ToList());
+        return detail with { Teach = session with { Usage = usage } };
     }
 
     private AiLoopRunDetail RefreshTeachStatus(AiLoopRunDetail detail)

@@ -170,6 +170,29 @@ class TokenUsageView {
     return id;
   }
 
+  // Conversion runs write a readable name; teach-parser writes the configured service type. The OpenAI client
+  // library reports "openai" for Azure OpenAI too, so that lowercase value is shown as it is.
+  static services = {
+    azureopenai: 'Azure OpenAI', 'azure openai': 'Azure OpenAI',
+    githubcopilot: 'GitHub Copilot', githubcopilotsdk: 'GitHub Copilot', 'github copilot': 'GitHub Copilot',
+  };
+
+  serviceLabel(raw) {
+    const value = String(raw ?? '').trim();
+    if (!value) return 'not recorded';
+    if (value === 'OpenAI') return 'OpenAI';
+    return TokenUsageView.services[value.toLowerCase()] || value;
+  }
+
+  // "Azure OpenAI · gpt-4o"; records from before the service was written say "not recorded".
+  serviceAndModels(row) {
+    const services = [...new Set((row.providers || []).map(p => this.serviceLabel(p)))];
+    const models = (row.models || []).join(', ');
+    return `${services.length ? services.join(', ') : 'not recorded'}${models ? ` · ${models}` : ''}`;
+  }
+
+  static areas = { parser: 'Parser', code: 'Code', portal: 'Portal', other: 'Other' };
+
   kindLabel(kind) {
     return { conversion: 'Conversion', teach: 'Teach parser', chat: 'Chat', 'prompt-studio': 'Prompt Studio' }[kind] || kind;
   }
@@ -222,6 +245,7 @@ class TokenUsageView {
     return `${filter}
       ${this.renderCoverage(d)}
       ${this.renderCards(d)}
+      ${this.renderAreas(d)}
       ${this.renderChart(d)}
       ${t.calls ? this.renderRuns(d) + this.renderAgents(d) : `<div class="tku-empty"><p>No AI calls in this period.${d.lastCallAt ? ` The last one was on ${this.esc(this.when(d.lastCallAt))}; pick a longer period to see it.` : ''}</p></div>`}`;
   }
@@ -268,6 +292,14 @@ class TokenUsageView {
       cards.push(card('AI credits', this.decimal(t.aiCredits, 4), `${this.esc(this.num(t.aiCreditsCalls))} calls reported billing`,
         'Copilot AI credits as reported by the service'));
     return `<div class="tku-cards">${cards.join('')}</div>`;
+  }
+
+  renderAreas(d) {
+    const areas = d.byArea || [];
+    if (!areas.length) return '';
+    const parts = areas.map(a => `<span><strong>${this.esc(TokenUsageView.areas[a.area] || a.area)}</strong>
+      ${this.esc(this.num(a.calls))} calls · ${a.callsWithTokens ? `${this.esc(this.short(a.totalTokens))} tokens` : 'no token count'}</span>`);
+    return `<div class="tku-areas" title="Parser: teach-parser. Code: conversion runs. Portal: portal chat and Prompt Studio.">${parts.join('')}</div>`;
   }
 
   renderChart(d) {
@@ -333,7 +365,7 @@ class TokenUsageView {
         <td><span class="tku-status tku-status-${this.esc(String(r.status).replace(/[^a-z-]/g, ''))}">${this.esc(r.status === 'recorded' ? '—' : r.status)}</span></td>
         <td>${this.esc(this.when(r.startedAt))}</td>
         <td>${this.esc(r.targetLanguage || '—')}</td>
-        <td class="tku-models">${this.esc((r.models || []).join(', ') || '—')}</td>
+        <td class="tku-models">${this.esc(this.serviceAndModels(r))}</td>
         <td class="num">${this.num(r.calls)}</td>
         <td class="num">${r.callsWithTokens ? this.num(r.inputTokens) : '—'}</td>
         <td class="num">${r.callsWithTokens ? this.num(r.outputTokens) : '—'}</td>
@@ -343,7 +375,7 @@ class TokenUsageView {
     return `<section class="tku-section">
       <div class="tku-section-head"><h3>Runs <span class="tku-dim">(click a run to see only its agents and chart)</span></h3></div>
       <div class="tku-table-wrap"><table class="tku-table">
-        <thead><tr>${th('runId', 'Run')}${th('kind', 'Kind')}${th('status', 'Status')}${th('startedAt', 'Started')}${th('targetLanguage', 'Language')}<th>Models</th>
+        <thead><tr>${th('runId', 'Run')}${th('kind', 'Kind')}${th('status', 'Status')}${th('startedAt', 'Started')}${th('targetLanguage', 'Language')}<th>AI service · models</th>
           ${th('calls', 'Calls', 'num')}${th('inputTokens', 'Input', 'num')}${th('outputTokens', 'Output', 'num')}${th('totalTokens', 'Total', 'num')}${th('callsWithoutTokens', 'No count', 'num')}</tr></thead>
         <tbody>${rows}</tbody></table></div>
     </section>`;
@@ -362,13 +394,13 @@ class TokenUsageView {
         <td class="num">${this.num(a.p50)}</td>
         <td class="num">${this.num(a.p95)}</td>
         <td class="num">${this.num(a.max)}</td>
-        <td class="tku-models">${this.esc((a.models || []).join(', ') || '—')}</td>
+        <td class="tku-models">${this.esc(this.serviceAndModels(a))}</td>
       </tr>`).join('');
     return `<section class="tku-section">
       <div class="tku-section-head"><h3>Agents <span class="tku-dim">(mean, p50, p95 and max are tokens per call, over calls that reported tokens)</span></h3></div>
       <div class="tku-table-wrap"><table class="tku-table">
         <thead><tr><th>Agent</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Output</th><th class="num">Total</th>
-          <th class="num">Mean</th><th class="num">p50</th><th class="num">p95</th><th class="num">Max</th><th>Models</th></tr></thead>
+          <th class="num">Mean</th><th class="num">p50</th><th class="num">p95</th><th class="num">Max</th><th>AI service · models</th></tr></thead>
         <tbody>${rows}</tbody></table></div>
     </section>`;
   }

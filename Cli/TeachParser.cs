@@ -180,7 +180,8 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                 journal?.Decision("sent");
 
                 client ??= options.UsageLog is { } usageLog
-                    ? usageLog.Wrap(Helpers.AiUsageLog.Teach, TeachSession(journal), "ParserTeachAgent", ai.Model, ai.CreateClient())
+                    ? usageLog.Wrap(Helpers.AiUsageLog.Teach, TeachSession(journal), "ParserTeachAgent", ai.Model, ai.CreateClient(),
+                        Helpers.AiUsageLog.ServiceName(ai.Service), Helpers.AiUsageLog.TeachEndpoint)
                     : ai.CreateClient();
                 agent ??= new ParserTeachAgent(client, NullLogger<ParserTeachAgent>.Instance, ai.Model);
                 TeachAnswer answer;

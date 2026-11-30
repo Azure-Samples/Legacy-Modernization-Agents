@@ -106,6 +106,34 @@ test('the period toggle switches the chart without fetching again', async () => 
   assert.match(f.root.innerHTML, /<title>[^<]*Input: 400 tokens[^<]*Calls: 3 \(1 without a token count\)/);
 });
 
+test('runs and agents name the AI service; old records say not recorded; the parser / code / portal split is shown', async () => {
+  const f = fixture(report({
+    byRun: [
+      { ...report().byRun[0], providers: ['GitHub Copilot'] },
+      { runId: 'teach:t1', kind: 'teach', status: 'recorded', models: ['m-t'], providers: ['AzureOpenAI'], calls: 1, callsWithTokens: 1,
+        callsWithoutTokens: 0, inputTokens: 10, outputTokens: 5, totalTokens: 15, lastCallAt: '2026-01-07T10:30:00Z' },
+      { runId: 'chat', kind: 'chat', status: 'recorded', models: ['m-c'], providers: ['openai'], calls: 1, callsWithTokens: 1,
+        callsWithoutTokens: 0, inputTokens: 1, outputTokens: 1, totalTokens: 2, lastCallAt: '2026-01-07T10:20:00Z' },
+    ],
+    byArea: [
+      { area: 'parser', calls: 1, callsWithTokens: 1, totalTokens: 15000 },
+      { area: 'code', calls: 3, callsWithTokens: 2, totalTokens: 470 },
+      { area: 'portal', calls: 0, callsWithTokens: 0, totalTokens: 0 },
+    ],
+  }));
+  await f.view.loadAndRender();
+  const html = f.root.innerHTML;
+  assert.match(html, /GitHub Copilot · model-a/);
+  assert.match(html, /Azure OpenAI · m-t/);
+  assert.match(html, /openai · m-c/, 'the client library name is shown as it is, not guessed');
+  assert.match(html, /not recorded · model-&lt;b&gt;/, 'agents from older records have no service');
+  assert.match(html, /<strong>Parser<\/strong>\s*1 calls · 15.0k tokens/);
+  assert.match(html, /<strong>Code<\/strong>\s*3 calls · 470 tokens/);
+  assert.match(html, /<strong>Portal<\/strong>\s*0 calls · no token count/);
+  assert.equal(f.view.serviceLabel('OpenAI'), 'OpenAI');
+  assert.equal(f.view.serviceLabel(''), 'not recorded');
+});
+
 test('with nothing recorded it says so plainly', async () => {
   const empty = report({
     totals: { calls: 0, callsWithTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheReadTokens: 0, cost: null, aiCredits: null },

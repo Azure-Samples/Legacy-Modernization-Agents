@@ -191,3 +191,7 @@ html[data-theme="dark"], [data-portal-theme="dark"] {
   .ail-loop-layout { grid-template-columns: minmax(0, 1fr); }
   .ail .emc-head { flex-wrap: wrap; gap: 12px; }
 }
+.ail-segs { display: inline-flex; border: 1px solid var(--cp-border); border-radius: 8px; overflow: hidden; }
+.ail-seg { padding: 4px 12px; border: 0; background: var(--cp-surface); color: var(--cp-text); cursor: pointer; }
+.ail-seg + .ail-seg { border-left: 1px solid var(--cp-border); }
+.ail-seg.active { background: var(--cp-accent); color: var(--cp-accent-fg); }

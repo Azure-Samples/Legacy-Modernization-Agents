@@ -164,6 +164,34 @@ public sealed class TokenUsageCaptureTests : IDisposable
     }
 
     [Fact]
+    public async Task AWrappedClientRecordsTheServiceAndCommandItWasGiven()
+    {
+        var log = new AiUsageLog(Path.Combine(_root, "output", ".metrics"));
+        var reply = new FixedClient(() => new ChatResponse(new ChatMessage(ChatRole.Assistant, "ok")));
+
+        await log.Wrap(AiUsageLog.Teach, "t1", "ParserTeachAgent", "model-a", reply, "GitHub Copilot", AiUsageLog.TeachEndpoint)
+            .GetResponseAsync([new ChatMessage(ChatRole.User, "x")]);
+        await log.Wrap(AiUsageLog.Teach, "t2", "ParserTeachAgent", "model-a", reply)
+            .GetResponseAsync([new ChatMessage(ChatRole.User, "x")]);
+
+        var lines = Lines(log, AiUsageLog.Teach);
+        lines.Should().HaveCount(4);
+        lines.Take(2).Select(l => (l.GetProperty("provider").GetString(), l.GetProperty("endpoint").GetString()))
+            .Should().AllBeEquivalentTo(("GitHub Copilot", "teach-parser run"));
+        lines[3].GetProperty("provider").GetString().Should().Be("unknown", "without an override the client is asked");
+        lines[3].GetProperty("endpoint").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Theory]
+    [InlineData("AzureOpenAI", "Azure OpenAI")]
+    [InlineData(" githubcopilotsdk ", "GitHub Copilot")]
+    [InlineData("GitHubCopilot", "GitHub Copilot")]
+    [InlineData("openai", "OpenAI")]
+    [InlineData("SomethingNew", "SomethingNew")]
+    public void ServiceTypesGetTheNamesConversionRunsUse(string serviceType, string name) =>
+        AiUsageLog.ServiceName(serviceType).Should().Be(name);
+
+    [Fact]
     public void AnInvalidSourceCannotEscapeTheUsageFolder()
     {
         var log = new AiUsageLog(Path.Combine(_root, "m"));
