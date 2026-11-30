@@ -3228,11 +3228,23 @@ rekt_platform_contracts_for() {
 # An estate-specific target profile (contracts/estates/<estate>.json) replaces
 # the configured REKT_DEPENDENCY_PROFILE for that estate only, so estates never share contracts.
 rekt_dependency_profile_for() {
-    local estate_profile="$REKT_CONTRACTS_DIR/estates/$1.json"
-    if [[ "$1" != .* && -f "$estate_profile" ]]; then
+    local name
+    name="$(rekt_estate_name "$1")"
+    local estate_profile="$REKT_CONTRACTS_DIR/estates/$name.json"
+    if [[ "$name" != .* && -f "$estate_profile" ]]; then
         printf '%s\n' "$estate_profile"
     else
         printf '%s\n' "${REKT_DEPENDENCY_PROFILE:-}"
+    fi
+}
+
+# Files kept per estate name (contracts/estates/<name>.json, output/rekt/<name>/.commarea-closure.json) name a
+# single estate (.all) after the one folder its programs sit in, e.g. source/carddemo.
+rekt_estate_name() {
+    if [[ "$1" == .all && -n "${_REKT_SINGLE_ESTATE_NAME:-}" ]]; then
+        printf '%s\n' "$_REKT_SINGLE_ESTATE_NAME"
+    else
+        printf '%s\n' "$1"
     fi
 }
 
@@ -3291,10 +3303,11 @@ rekt_sql_declarations_for() {
 
 # Estate JCL with IDCAMS steps: the parser reads DEFINE CLUSTER/ALTERNATEINDEX/PATH for CSD file lengths.
 rekt_vsam_definitions_for() {
-    local estate="$1"
-    [[ "$estate" == .* || ! -d "$REPO_ROOT/source/$estate" ]] && return 0
-    (cd "$REPO_ROOT/source/$estate" && find . -path '*/.*' -prune -o -type f \( -iname '*.jcl' -o -iname '*.prc' \) -print0 \
-        | xargs -0 grep -lis 'PGM=IDCAMS' | LC_ALL=C sort | sed "s|^\./|/source/$estate/|" | paste -sd: -)
+    local estate="$1" dir="$1" prefix="/source/$1/"
+    [[ "$estate" != .all ]] || { dir=""; prefix="/source/"; }
+    [[ ( "$estate" == .* && "$estate" != .all ) || ! -d "$REPO_ROOT/source/$dir" ]] && return 0
+    (cd "$REPO_ROOT/source/$dir" && find . -path '*/.*' -prune -o -type f \( -iname '*.jcl' -o -iname '*.prc' \) -print0 \
+        | xargs -0 grep -lis 'PGM=IDCAMS' | LC_ALL=C sort | sed "s|^\./|$prefix|" | paste -sd: -)
 }
 
 # One line per estate: which dependency inputs were found or configured, so a gap is visible up front.
@@ -3558,8 +3571,10 @@ starforge_export_dependencies() {
     [[ -z "$sql_declarations" ]] || sql_host_paths="$(starforge_host_paths "$sql_declarations")"
     starforge_add_list_args --sql-declarations "$sql_host_paths"
     [[ -z "${REKT_PLATFORM_CONTRACTS:-}" ]] || profile_args+=(--platform-contracts "$(rekt_platform_contracts_for "$estate" host)")
-    if [[ "${rekt_commarea_pass:-false}" == true && -f "$REPO_ROOT/output/rekt/$estate/.commarea-closure.json" ]]; then
-        profile_args+=(--commarea-closure "$REPO_ROOT/output/rekt/$estate/.commarea-closure.json")
+    local closure
+    closure="$REPO_ROOT/output/rekt/$(rekt_estate_name "$estate")/.commarea-closure.json"
+    if [[ "${rekt_commarea_pass:-false}" == true && -f "$closure" ]]; then
+        profile_args+=(--commarea-closure "$closure")
     fi
     if lma_cli rekt-evidence dependency-search-view \
         --staging-root "$estate_staging" --relative-path "$rel_program" 2>>"$err_log"; then
@@ -3738,12 +3753,12 @@ run_rekt_parse_impl() {
     rekt_source_programs > "$rekt_programs_file" || return 1
 
     # Decided from every program, not the filter, so a filtered scan stages the same estates.
-    local _REKT_SINGLE_ESTATE=false
+    local _REKT_SINGLE_ESTATE=false _REKT_SINGLE_ESTATE_NAME=""
     local program_groups
-    program_groups=$(while IFS= read -r _rel; do rekt_estate_of "$_rel"; done < "$rekt_programs_file" \
-        | sort -u | wc -l | tr -d ' ')
-    if [[ "$program_groups" -le 1 ]]; then
+    program_groups=$(while IFS= read -r _rel; do rekt_estate_of "$_rel"; done < "$rekt_programs_file" | sort -u)
+    if [[ "$(grep -c . <<< "$program_groups")" -le 1 ]]; then
         _REKT_SINGLE_ESTATE=true
+        _REKT_SINGLE_ESTATE_NAME="$program_groups"
     else
         local _folder
         for _folder in "$REPO_ROOT"/source/*/; do
@@ -4337,7 +4352,7 @@ run_rekt_parse_impl() {
     local -a closure_pids=()
     for estate in "${rekt_estates[@]}"; do
         lma_cli rekt-evidence commarea-closure \
-            --source-root "$REPO_ROOT/source" --output-root "$REPO_ROOT/output/rekt" --estate "$estate" || {
+            --source-root "$REPO_ROOT/source" --output-root "$REPO_ROOT/output/rekt" --estate "$(rekt_estate_name "$estate")" || {
             echo -e "${RED}❌ COMMAREA closure failed for estate '$estate'.${NC}" >&2
             return 1
         }

@@ -71,9 +71,11 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         env["REKT_CONTRACTS_DIR"] = DoctorFixture.Posix(Path.Join(Root, "contracts"));
         env["REKT_DEPENDENCY_PROFILE"] = "/configured.json";
 
-        var output = Bash(env, function + "\nfor estate in carddemo bank-of-z .all; do rekt_dependency_profile_for \"$estate\"; done");
+        var output = Bash(env, function + "\nfor estate in carddemo bank-of-z .all; do rekt_dependency_profile_for \"$estate\"; done"
+            + "\nfor name in carddemo .root cbl; do _REKT_SINGLE_ESTATE_NAME=$name rekt_dependency_profile_for .all; done");
 
-        output.Should().Equal(DoctorFixture.Posix(profile), "/configured.json", "/configured.json");
+        output.Should().Equal(DoctorFixture.Posix(profile), "/configured.json", "/configured.json",
+            DoctorFixture.Posix(profile), "/configured.json", "/configured.json");
     }
 
     [Fact]
@@ -302,6 +304,27 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         foreach (var item in bound)
             DoctorFixture.ShouldBeSamePath(item["path"]!.GetValue<string>(),
                 DoctorFixture.RealPath(declarations.Single(path => path.Contains(item["name"]!.GetValue<string>(), StringComparison.Ordinal))));
+    }
+
+    [Fact]
+    public void Doctor_SingleEstate_FindsItsIdcamsJcl_AndNamesItsProfileAndCommareaClosureAfterItsFolder()
+    {
+        var job = Write("estate/jcl/DEFVSAM.jcl", "//DEFVSAM JOB\n//S1 EXEC PGM=IDCAMS\n//SYSIN DD *\n  DEFINE CLUSTER (NAME(TEST.KSDS) RECORDSIZE(80 80))\n/*\n");
+        _doctor.AddCheckoutFile("contracts/estates/carddemo.json");
+        var profile = Path.Join(Root, "contracts/estates/estate.json");
+        File.Copy(Path.Join(Root, "contracts/estates/carddemo.json"), profile);
+
+        var (current, exports) = RunDoctor(callee: false, otherEstate: false);
+
+        current["exportExitCode"]!.GetValue<int>().Should().Be(0, File.ReadAllText(Path.Join(RektOutput, Relative + ".parse.log")));
+        Regex.Replace(_lastStdOut, @"\x1b\[[0-9;]*m", "").Should().Contain("[.all] Found:")
+            .And.Contain("VSAM (IDCAMS JCL): 1 file(s) · IBM services: estate (estate.json)");
+        var export = exports.Should().ContainSingle().Which;
+        DoctorFixture.ShouldBeSamePath(DoctorFixture.After(export, "--vsam-definitions"), job);
+        DoctorFixture.ShouldBeSamePath(DoctorFixture.After(export, "--profile"), profile);
+        DoctorFixture.After(_doctor.Calls("dotnet").Should().ContainSingle(call => call.Contains("commarea-closure")).Which, "--estate")
+            .Should().Be("estate");
+        File.Exists(Path.Join(RektOutput, "estate", ".commarea-closure.json")).Should().BeTrue("the evidence writer reads the closure under the program's folder");
     }
 
     private static List<string> AllAfter(IReadOnlyList<string> args, string flag) =>
