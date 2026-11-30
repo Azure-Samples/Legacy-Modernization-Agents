@@ -7,7 +7,16 @@
     blocked: { label: 'Dependency check rejected - blocked', tone: 'warning' },
     eligible: { label: 'Dependency check passed', tone: 'success' },
     unknown: { label: 'Dependency readiness unknown', tone: 'text-muted' },
+    verified: { label: 'Verified', tone: 'success' },
+    assumptions: { label: 'Converts with assumptions', tone: 'warning' },
+    'hard-blocked': { label: 'Blocked', tone: 'danger' },
+    skipped: { label: 'Skipped: low confidence', tone: 'text-muted' },
   };
+  // Assisted (the default) labels each program once; strict/draft keep the evidence-check states.
+  const assistedKeys = ['verified', 'assumptions', 'hard-blocked', 'skipped', 'unknown'];
+  const strictKeys = ['missing', 'blocked', 'eligible', 'unknown'];
+  const assistedState = { verified: 'verified', assumptions: 'assumptions', blocked: 'hard-blocked', skipped: 'skipped' };
+  const legendKeys = report => report?.assisted || (report?.programs || []).some(p => p?.assisted) ? assistedKeys : strictKeys;
   const inputStates = {
     resolved: 'Present · hash matches',
     configured: 'Configured outside source',
@@ -102,6 +111,7 @@
       + (all.length > primary.length ? `<details><summary>All ${all.length} evidence conditions · technical details</summary>${all.map(row).join('')}</details>` : '');
   }
   function state(plan) {
+    if (plan?.assisted) return assistedState[plan.assisted.label] || 'unknown';
     if (plan?.status === 'eligible') return 'eligible';
     if (plan?.status !== 'blocked') return 'unknown';
     return (plan.blockers || []).some(b => String(b.raw || '').includes('missing dependency-evidence.json'))
@@ -111,9 +121,85 @@
     const key = state(plan);
     return `<span class="dep-state dep-state-${key}">${esc(states[key].label)}</span>`;
   }
+  const where = value => value ? `<code>${esc(value)}</code>` : '<span>whole program</span>';
+  function assumptionList(items) {
+    return items?.length ? `<ul class="dep-assumptions">${items.map(a => `<li><strong>${esc(a.title || a.kind)}:</strong> ${esc(a.what)}
+      <br><small>Where: ${where(a.where)} · ${esc(a.assumption)}</small></li>`).join('')}</ul>` : '';
+  }
+  function blockList(items) {
+    return items?.length ? `<ul class="dep-hard-blocks">${items.map(b => `<li><strong>${esc(b.title || b.category)}:</strong> ${esc(b.what)}
+      <br><small>Where: ${where(b.where)}</small><br><strong>Why:</strong> ${esc(b.why)}<br><strong>Fix:</strong> ${esc(b.action)}</li>`).join('')}</ul>` : '';
+  }
+  // One program's assisted label with its assumptions, hard blocks (what/where/why/fix) or skip reasons.
+  function assistedProgram(plan) {
+    if (!plan) return '';
+    return `${plan.label === 'assumptions' ? `<p>Converts; each assumption is tagged <code>// ASSUMPTION:</code> in the generated code.</p>` : ''}
+      ${assumptionList(plan.assumptions)}${blockList(plan.blocks)}
+      ${plan.skipReasons?.length ? `<p><strong>Not sent to the AI; a person should check it:</strong> ${plan.skipReasons.map(esc).join(' ')}</p>` : ''}`;
+  }
+  function assistedCounts(plans) {
+    const counts = { verified: 0, assumptions: 0, blocked: 0, skipped: 0 };
+    for (const plan of plans) if (plan && counts[plan.label] != null) counts[plan.label]++;
+    return counts;
+  }
+  // The most common hard-block reasons with their fix, as the terminal summary shows them.
+  function topReasons(plans, limit = 5) {
+    const groups = new Map();
+    for (const plan of plans)
+      for (const block of plan?.label === 'blocked' ? plan.blocks || [] : []) {
+        const key = `${block.category}\0${block.why}`;
+        const group = groups.get(key) || { title: block.title || block.category, why: block.why, action: block.action, programs: new Set() };
+        group.programs.add(plan.program);
+        groups.set(key, group);
+      }
+    return [...groups.values()].sort((a, b) => b.programs.size - a.programs.size || a.title.localeCompare(b.title)).slice(0, limit);
+  }
+  function countLine(counts) {
+    return `${counts.verified} verified · ${counts.assumptions} converted with assumptions · ${counts.blocked} blocked · ${counts.skipped} skipped (low confidence)`;
+  }
+  function assistedDetails(report, programs) {
+    const plans = programs.map(p => p.assisted).filter(Boolean);
+    const counts = assistedCounts(plans);
+    const reasons = topReasons(plans);
+    const error = report.selectionError || report.assistedSelectionError;
+    const overall = error || !(counts.verified + counts.assumptions) ? 'hard-blocked'
+      : counts.assumptions || counts.blocked || counts.skipped ? 'assumptions' : 'verified';
+    return `<section class="dep-readiness dep-panel-${overall}" aria-label="Program conversion labels">
+      <strong>Assisted conversion: ${countLine(counts)}</strong>
+      <p>Verified programs have complete evidence. Programs with assumptions convert too; unknown platform behaviour goes through a generated boundary interface and is tagged <code>// ASSUMPTION:</code>. Blocked and skipped programs are not sent to the AI.</p>
+      ${error ? `<p class="dep-state-hard-blocked">${esc(error)}</p>` : ''}
+      ${reasons.length ? `<div class="dep-top-reasons"><strong>Top block reasons</strong><ul>${reasons.map(r => `<li><strong>${esc(r.title)}</strong> (${r.programs.size} program${r.programs.size === 1 ? '' : 's'}): ${esc(r.why)}<br><strong>Fix:</strong> ${esc(r.action)}</li>`).join('')}</ul></div>` : ''}
+      <details ${counts.verified !== plans.length ? 'open' : ''}><summary>Programs, assumptions and blocks</summary>
+        <ul>${programs.map(p => `<li class="dep-evidence-item dep-row-${state(p)}"><strong>${esc(p.program)}</strong> ${badge(p)}
+          ${assistedProgram(p.assisted)}${inputs(p, report.sourceFolder)}
+          ${(p.blockers || []).length ? `<details><summary>Strict evidence check · technical details</summary>${blockers(p)}</details>` : ''}</li>`).join('')}</ul>
+      </details>
+      <details class="dep-check-location"><summary>Check time and evidence location</summary>
+        <small>Checked ${esc(report.checkedAt || 'time not recorded')}. Source: ${esc(report.sourceFolder)}. Evidence: ${esc(report.factsFolder)}.</small>
+      </details>
+    </section>`;
+  }
+  // Run detail: the labels the run's gate recorded in assisted-conversion-plan.json.
+  function runSummary(plan) {
+    if (!plan?.programs?.length) return '';
+    const counts = assistedCounts(plan.programs);
+    const reasons = topReasons(plan.programs, 3);
+    const group = (label, title) => {
+      const items = plan.programs.filter(p => p.label === label);
+      return items.length ? `<details><summary>${esc(title)} (${items.length})</summary><ul>${items.map(p =>
+        `<li><strong>${esc(p.program)}</strong>${assistedProgram(p)}</li>`).join('')}</ul></details>` : '';
+    };
+    return `<section class="dep-readiness dep-panel-${counts.verified === plan.programs.length ? 'verified' : 'assumptions'}" aria-label="Conversion labels for this run">
+      <strong>${counts.verified === plan.programs.length ? 'Verified' : 'Converted with assumptions — not verified'}: ${countLine(counts)}</strong>
+      ${reasons.length ? `<ul>${reasons.map(r => `<li><strong>${esc(r.title)}</strong> (${r.programs.size}): ${esc(r.why)} <strong>Fix:</strong> ${esc(r.action)}</li>`).join('')}</ul>` : ''}
+      ${group('verified', 'Verified')}${group('assumptions', 'Converted with assumptions')}${group('blocked', 'Blocked')}${group('skipped', 'Skipped: low confidence')}
+      ${plan.needsReconversion?.length ? `<p><strong>Needs re-conversion:</strong> ${plan.needsReconversion.map(esc).join(', ')}</p>` : ''}
+    </section>`;
+  }
   function details(report) {
     if (!report) return '<p class="dep-state dep-state-unknown">Dependency readiness is unavailable. No launch is authorised by this view.</p>';
     const programs = report.programs || [];
+    if (programs.some(p => p?.assisted)) return assistedDetails(report, programs);
     const passed = programs.filter(p => p.status === 'eligible').length;
     const overall = report.selectionError ? 'blocked'
       : programs.some(p => state(p) === 'missing') ? 'missing'
@@ -133,6 +219,15 @@
       </details>
     </section>`;
   }
+  // Puts each program's assisted plan on its readiness entry, so per-program views keep the label.
+  function attach(report) {
+    const byProgram = new Map((report?.assisted?.programs || []).map(plan => [plan.program, plan]));
+    for (const program of report?.programs || []) {
+      const plan = byProgram.get(program.program);
+      if (plan) program.assisted = plan;
+    }
+    return report;
+  }
   // refresh asks the server to discard its cached estate assessment and re-read every input.
   async function read(request, { refresh = false } = {}) {
     const response = await fetch(refresh && !request ? '/api/runs/readiness?refresh=true' : '/api/runs/readiness', request
@@ -140,10 +235,12 @@
       : { cache: 'no-store' });
     const report = await response.json();
     if (!response.ok) throw new Error(report.error || report.detail || `Dependency assessment failed (HTTP ${response.status}).`);
-    return report;
+    return attach(report);
   }
-  function allows(report, mode = 'strict') {
-    return mode === 'partial' || (mode === 'draft' ? report?.draftAllowed === true : report?.strictAllowed === true);
+  function allows(report, mode = 'assisted') {
+    if (mode === 'partial') return true;
+    if (mode === 'assisted') return report?.assistedAllowed === true;
+    return mode === 'draft' ? report?.draftAllowed === true : report?.strictAllowed === true;
   }
   async function reviewPrompts(request) {
     const response = await fetch('/api/prompts', { cache: 'no-store' });
@@ -187,7 +284,7 @@
     const variable = `--cp-${states[state(plan)].tone}`;
     return getComputedStyle(element).getPropertyValue(variable).trim();
   }
-  function command(report, programs, language, mode = 'strict') {
+  function command(report, programs, language, mode = 'assisted') {
     if (!report?.sourceFolder || !report?.factsFolder || !programs.length)
       throw new Error('A conversion command requires an assessed source, evidence root and nonempty program selection.');
     const quote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
@@ -195,5 +292,5 @@
       + `./doctor.sh convert-only --source ${quote(report.sourceFolder)} --language ${quote(language)} `
       + `--programs ${quote(programs.join(','))}`;
   }
-  window.ConversionReadiness = { states, state, badge, details, inputs, inputTotals, overview, diagnosticLabel, read, allows, reviewPrompts, graphColor, command };
+  window.ConversionReadiness = { states, legendKeys, state, badge, details, assistedProgram, runSummary, topReasons, attach, inputs, inputTotals, overview, diagnosticLabel, read, allows, reviewPrompts, graphColor, command };
 })();

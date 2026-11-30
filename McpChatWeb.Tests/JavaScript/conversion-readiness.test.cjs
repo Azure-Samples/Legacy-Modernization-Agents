@@ -173,7 +173,8 @@ test('copied commands always use doctor convert-only with assessed source, evide
   assert.match(command, /--language 'Java'/);
   assert.doesNotMatch(command, /dotnet|--skip-reverse-engineering/);
   assert.match(command, /REKT_FACTS_FOLDER='\/repo\/output\/bound-facts'/);
-  assert.match(command, /CONVERSION_DEPENDENCY_MODE='strict'/);
+  assert.match(command, /CONVERSION_DEPENDENCY_MODE='assisted'/);
+  assert.match(api.command({ sourceFolder: '/s', factsFolder: '/f' }, ['a.cbl'], 'Java', 'strict'), /CONVERSION_DEPENDENCY_MODE='strict'/);
   assert.match(command, /--programs 'batch\/PAY\$ONE.cbl,online\/PAY.cbl'/);
   assert.throws(() => api.command({}, [], 'Java'), /requires an assessed/);
   const root = mkdtempSync(join(tmpdir(), 'doctor-command-'));
@@ -181,7 +182,7 @@ test('copied commands always use doctor convert-only with assessed source, evide
     writeFileSync(join(root, 'doctor.sh'),
       '#!/bin/sh\nprintf "%s\\n" "$REKT_FACTS_FOLDER" "$CONVERSION_DEPENDENCY_MODE" "$@"\n', { mode: 0o755 });
     const args = execFileSync('bash', ['-c', command], { cwd: root, encoding: 'utf8' }).trim().split('\n');
-    assert.deepEqual(args, ['/repo/output/bound-facts', 'strict', 'convert-only',
+    assert.deepEqual(args, ['/repo/output/bound-facts', 'assisted', 'convert-only',
       '--source', "/repo/it's source", '--language', 'Java', '--programs', 'batch/PAY$ONE.cbl,online/PAY.cbl']);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -236,7 +237,7 @@ test('ProgramPickerView keeps unselected programs\' readiness after assessing a 
 test('Mission Control blocks missing evidence, honours prompt cancellation and prevents duplicate launch while reviewing', async () => {
   for (const mode of ['blocked', 'cancel', 'continue']) {
     const f = fixture(url => reply(url === '/api/runs/readiness'
-      ? { programs: [], strictAllowed: mode !== 'blocked' } : { runId: 'managed-one' }));
+      ? { programs: [], assistedAllowed: mode !== 'blocked' } : { runId: 'managed-one' }));
     const buttons = [{ disabled: false }], alerts = [];
     f.document.addEventListener = () => {};
     f.document.querySelectorAll = () => buttons;
@@ -292,4 +293,57 @@ test('an explicit readiness refresh asks the server to bypass its cache', async 
   await f.api.read();
   await f.api.read(undefined, { refresh: true });
   assert.deepEqual(f.requests.map(r => r[0]), ['/api/runs/readiness', '/api/runs/readiness?refresh=true']);
+});
+
+const assistedReport = () => ({
+  sourceFolder: '/repo/source', factsFolder: '/repo/output/rekt', assistedAllowed: true,
+  programs: [
+    { program: 'app/LEAF.cbl', status: 'eligible', blockers: [] },
+    { program: 'app/CALLER.cbl', status: 'blocked', blockers: [{ reason: 'Callee incomplete', raw: 'x' }] },
+    { program: 'app/BROKEN.cbl', status: 'blocked', blockers: [{ reason: 'Parse error', raw: 'y' }] },
+    { program: 'app/HEAVY.cbl', status: 'blocked', blockers: [] }
+  ],
+  assisted: { programs: [
+    { program: 'app/LEAF.cbl', label: 'verified', assumptions: [], blocks: [], skipReasons: [] },
+    { program: 'app/CALLER.cbl', label: 'assumptions', blocks: [], skipReasons: [], assumptions: [
+      { kind: 'platform-operation', title: 'Platform operation with unknown behaviour', what: 'EXEC CICS START has no contract yet.',
+        where: 'app/CALLER.cbl:42', assumption: 'Calls the generated boundary method; the behaviour is not invented.' }] },
+    { program: 'app/BROKEN.cbl', label: 'blocked', assumptions: [], skipReasons: [], blocks: [
+      { category: 'unreadable-code', title: 'Code the parser could not read', what: 'Syntax error', where: 'BROKEN.cbl:12',
+        why: 'The parser could not read this code.', action: 'Fix the source, then run ./doctor.sh rekt-parse.' }] },
+    { program: 'app/HEAVY.cbl', label: 'skipped', assumptions: [], blocks: [], skipReasons: ['80% of its procedure lines are operations with unknown behaviour; the limit is 50%.'] }
+  ] }
+});
+
+test('assisted labels each program once and explains assumptions, blocks and skips', async () => {
+  const { api } = fixture(() => reply(assistedReport()));
+  const report = await api.read();
+  assert.deepEqual(report.programs.map(api.state), ['verified', 'assumptions', 'hard-blocked', 'skipped']);
+  assert.deepEqual([...api.legendKeys(report)], ['verified', 'assumptions', 'hard-blocked', 'skipped', 'unknown']);
+  assert.deepEqual([...api.legendKeys({ programs: [{ status: 'eligible' }] })], ['missing', 'blocked', 'eligible', 'unknown']);
+  const html = api.details(report);
+  assert.match(html, /1 verified · 1 converted with assumptions · 1 blocked · 1 skipped \(low confidence\)/);
+  assert.match(html, /EXEC CICS START has no contract yet\./);
+  assert.match(html, /app\/CALLER\.cbl:42/);
+  assert.match(html, /\/\/ ASSUMPTION:/);
+  assert.match(html, /Top block reasons[\s\S]*Code the parser could not read[\s\S]*Fix:<\/strong> Fix the source/);
+  assert.match(html, /Why:<\/strong> The parser could not read this code\./);
+  assert.match(html, /a person should check it:<\/strong> 80% of its procedure lines/);
+  assert.match(html, /Strict evidence check · technical details/);
+  assert.equal(api.allows(report), true);
+  assert.equal(api.allows({ ...report, assistedAllowed: false }), false);
+  assert.equal(api.allows(report, 'strict'), false);
+});
+
+test('run summary shows the recorded labels, top block reasons and the re-conversion list', () => {
+  const { api } = fixture();
+  const plan = { ...assistedReport().assisted, needsReconversion: ['app/CALLER.cbl'] };
+  const html = api.runSummary(plan);
+  assert.match(html, /Converted with assumptions — not verified: 1 verified · 1 converted with assumptions · 1 blocked · 1 skipped/);
+  for (const title of ['Verified \\(1\\)', 'Converted with assumptions \\(1\\)', 'Blocked \\(1\\)', 'Skipped: low confidence \\(1\\)'])
+    assert.match(html, new RegExp(`<summary>${title}</summary>`));
+  assert.match(html, /Needs re-conversion:<\/strong> app\/CALLER\.cbl/);
+  assert.equal(api.runSummary(null), '');
+  const verified = api.runSummary({ programs: [assistedReport().assisted.programs[0]] });
+  assert.match(verified, /<strong>Verified: 1 verified/);
 });

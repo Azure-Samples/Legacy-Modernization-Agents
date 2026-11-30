@@ -128,7 +128,8 @@
               <option value="thorough">🔬 Thorough</option>
             </select>
             <select id="mc-dependency-mode" class="mc-select" aria-label="Conversion dependency policy">
-              <option value="strict">Strict dependency verification (default)</option>
+              <option value="assisted" selected>Assisted — convert what is safe, list every assumption (default)</option>
+              <option value="strict">Strict — every program must have complete evidence</option>
               <option value="draft">Partial draft — not verified (whole justified programs only)</option>
             </select>
           </div>

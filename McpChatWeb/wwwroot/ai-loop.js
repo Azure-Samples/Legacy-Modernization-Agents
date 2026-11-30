@@ -149,11 +149,15 @@ class AiLoopView {
       }
       const processId = detail?.summary.managedRunId || managedRunId;
       this.processLog = null;
+      this.assistedPlan = null;
       if (processId) {
         const process = await this.get(`/api/runs/managed/${encodeURIComponent(processId)}`, controller.signal, true);
         if (!current()) return;
         this.managedStatus = process?.info ?? this.managedRuns.find(r => r.runId === processId) ?? null;
         this.processLog = process?.log ?? null;
+        const assisted = await this.get(`/api/runs/managed/${encodeURIComponent(processId)}/assisted-plan`, controller.signal, true);
+        if (!current()) return;
+        this.assistedPlan = assisted?.available ? assisted.plan : null;
       }
       this.detail = detail;
       this.lastRefreshedAt = new Date().toISOString();
@@ -320,6 +324,7 @@ class AiLoopView {
       ${this.managedStatus?.error ? `<p>${this.esc(this.managedStatus.error)}</p>` : ''}
       ${this.managedStatus?.historyWarning ? `<p>${this.esc(this.managedStatus.historyWarning)}</p>` : ''}
       ${this.managedStatus?.dependencyMode === 'draft' ? '<p>Draft dependency mode · partial/unverified, not a verified migration.</p>' : ''}
+      ${this.renderAssisted()}
       ${this.renderProcessLog()}</div>`;
   }
 
@@ -363,6 +368,10 @@ class AiLoopView {
   renderAreaFilter() {
     return `<div class="ail-segs" role="group" aria-label="Show work">${AiLoopView.areas.map(a =>
       `<button type="button" class="ail-seg${a.id === this.area ? ' active' : ''}" data-ail-area="${a.id}" aria-pressed="${a.id === this.area}"${a.title ? ` title="${this.esc(a.title)}"` : ''}>${this.esc(a.label)}</button>`).join('')}</div>`;
+  }
+
+  renderAssisted() {
+    return this.assistedPlan && window.ConversionReadiness?.runSummary ? window.ConversionReadiness.runSummary(this.assistedPlan) : '';
   }
 
   renderProcessLog() {
@@ -523,6 +532,7 @@ class AiLoopView {
         Display limits do not delete JSONL history. Unreadable lines in file: ${this.esc(d.telemetry.unreadableLines)};
         invalid/unrecorded timestamps: ${this.esc(d.telemetry.invalidTimestamps)}.</p>` : ''}
       ${this.renderEvents(d.events)}
+      ${this.renderAssisted()}
       ${this.renderProcessLog()}
       <details><summary>Recorded logs and artifacts</summary>
         ${d.logs?.length ? d.logs.map(log => `<div><code>${this.esc(log.path)}</code> · ${this.esc(log.kind)}

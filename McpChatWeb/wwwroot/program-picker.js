@@ -157,7 +157,7 @@ class ProgramPickerView {
         ${this.note ? `<div class="pp-note">${this.escape(this.note)}</div>` : ''}
         ${this.readinessWarning ? `<div class="dep-readiness" role="alert">${this.escape(this.readinessWarning)}</div>` : ''}
         <div class="dep-readiness">Dependency evidence (separate from parse fidelity):
-          ${Object.keys(window.ConversionReadiness.states).map(key =>
+          ${window.ConversionReadiness.legendKeys(this.readiness).map(key =>
             `<span class="dep-state dep-state-${key}">${this.escape(window.ConversionReadiness.states[key].label)}</span>`).join('')}
         </div>
 
@@ -317,7 +317,7 @@ class ProgramPickerView {
   async assessSelection() {
     const request = {
       command: 'convert-only', programs: await this.resolveSelection(),
-      targetLanguage: this.language === 'java' ? 'Java' : 'CSharp', dependencyMode: 'strict',
+      targetLanguage: this.language === 'java' ? 'Java' : 'CSharp', dependencyMode: 'assisted',
       sourceFolder: this.readiness?.sourceFolderId
     };
     const revision = this.readinessRevision;
@@ -372,8 +372,9 @@ class ProgramPickerView {
     }
     if (revision !== this.commandRevision) return;
     const selectedPlans = identities.map(id => this.dependencyPlans.get(id));
-    if (selectedPlans.some(p => p?.status !== 'eligible')) {
-      target.innerHTML = `<p class="dep-state dep-state-missing" role="status">Conversion will not start: required program dependency evidence is missing, rejected or not checked.</p>`
+    if (!window.ConversionReadiness.allows(this.readiness)) {
+      target.innerHTML = `<p class="dep-state dep-state-missing" role="status">${this.escape(this.readiness?.assistedSelectionError
+        || 'Conversion will not start: every selected program is blocked or skipped. Each one lists what, where, why and the fix.')}</p>`
         + window.ConversionReadiness.details(this.readiness
           ? { ...this.readiness, programs: selectedPlans.filter(Boolean) } : null);
       return;

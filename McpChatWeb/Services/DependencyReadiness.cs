@@ -12,17 +12,31 @@ public sealed record DependencyReadiness(
     // SourceFolder is absolute and may hold characters the launch path validation rejects.
     public string? SourceFolderId { get; init; }
 
+    // The default assisted assessment: Verified, Converted with assumptions, Blocked or Skipped per program.
+    public AssistedConversionPlan? Assisted { get; init; }
+    public string? AssistedSelectionError { get; init; }
+
+    public bool AssistedAllowed => Assisted is { } plan && plan.Programs.Any(p => AssistedLabels.Converts(p.Label))
+        && SelectionError is null && AssistedSelectionError is null;
+
     public bool StrictAllowed => Programs.Count > 0
         && Programs.All(p => p.Status == "eligible") && SelectionError is null;
     public bool DraftAllowed => Programs.Any(p => p.Status == "eligible") && SelectionError is null;
 
     public bool Allows(string mode) => mode switch
     {
+        "assisted" => AssistedAllowed,
         "strict" => StrictAllowed,
         "draft" => DraftAllowed,
         "partial" => true,
         _ => false
     };
+
+    public string BlockedMessageFor(string mode) => mode == "assisted"
+        ? SelectionError ?? AssistedSelectionError
+          ?? "Conversion will not start: the dependency evidence blocks or skips (low confidence) every selected program. "
+          + "Each program lists what is wrong, where, why and how to fix it."
+        : BlockedMessage;
 
     public string BlockedMessage => SelectionError
         ?? "Conversion will not start: the selected programs lack valid program dependency evidence. "
@@ -79,6 +93,26 @@ public sealed record DependencyReadiness(
                 catch (InvalidDataException ex) { error = ex.Message; }
             }
         }
-        return new(plans, sourceRoot, factsRoot, DateTime.UtcNow, error);
+        var conversion = new CobolToQuarkusMigration.Models.ConversionSettings();
+        var assisted = AssistedConversionPlanner.Assess(gate, factsRoot, files, sourceRoot,
+            new AssistedThresholds(conversion.AssumptionLimit, conversion.AssumptionShare));
+        string? assistedError = null;
+        if (selectors is not null)
+        {
+            var converting = assisted.Converting.Select(p => p.Program).ToHashSet(StringComparer.Ordinal);
+            var selected = files.Where(file => converting.Contains(DependencyEvidenceGate.Identity(file, sourceRoot))).ToList();
+            if (selected.Count > 0)
+            {
+                AssistedConversionScope.Set(assisted);
+                try { gate.RequireVerified(selected, sourceRoot); }
+                catch (InvalidDataException ex) { assistedError = ex.Message; }
+                finally { AssistedConversionScope.Clear(); }
+            }
+        }
+        return new(plans, sourceRoot, factsRoot, DateTime.UtcNow, error)
+        {
+            Assisted = assisted,
+            AssistedSelectionError = assistedError,
+        };
     }
 }

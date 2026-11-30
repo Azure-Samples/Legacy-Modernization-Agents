@@ -12,7 +12,7 @@ public sealed record EstateConvertRequest(
     string? Provider = null,
     string? ModelId = null,
     string? Name = null,
-    string DependencyMode = "strict");
+    string DependencyMode = "assisted");
 
 public static class EstateEndpoints
 {
@@ -192,7 +192,7 @@ public static class EstateEndpoints
             return Rejected("The slice has no programs to convert.", 400);
         if (request.DependencyMode != "partial" && slice.Readiness?.Allows(request.DependencyMode) != true)
         {
-            var message = slice.Readiness?.BlockedMessage ?? "Dependency readiness is unavailable; no conversion started.";
+            var message = slice.Readiness?.BlockedMessageFor(request.DependencyMode) ?? "Dependency readiness is unavailable; no conversion started.";
             var rejected = pm.RecordRejectedLaunch(request.Name ?? "Estate dependency preflight",
                 message, request.TargetLanguage, request.SpeedProfile);
             return Results.Conflict(new { error = message, runId = rejected.RunId, readiness = slice.Readiness });

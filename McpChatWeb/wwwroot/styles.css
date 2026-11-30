@@ -47,6 +47,16 @@
 .dep-panel-blocked { border-left: 4px solid var(--cp-warning); }
 .dep-panel-eligible { border-left: 4px solid var(--cp-success); }
 .dep-panel-unknown { border-left: 4px solid var(--cp-border-strong); }
+.dep-state-verified { color: var(--cp-success); }
+.dep-state-assumptions { color: var(--cp-warning); }
+.dep-state-hard-blocked { color: var(--cp-danger); }
+.dep-state-skipped { color: var(--cp-text-muted); }
+.dep-row-verified, .dep-panel-verified { border-left: 4px solid var(--cp-success); }
+.dep-row-assumptions, .dep-panel-assumptions { border-left: 4px solid var(--cp-warning); }
+.dep-row-hard-blocked, .dep-panel-hard-blocked { border-left: 4px solid var(--cp-danger); }
+.dep-row-skipped, .dep-panel-skipped { border-left: 4px dashed var(--cp-border-strong); }
+.dep-assumptions, .dep-hard-blocks, .dep-top-reasons ul { margin: 4px 0; padding-left: 18px; }
+.dep-assumptions li, .dep-hard-blocks li { margin-bottom: 4px; }
 .dep-readiness summary { cursor: pointer; }
 .dep-input-inventory { margin: 8px 0; }
 .dep-input-inventory > ul { max-height: 320px; overflow: auto; }

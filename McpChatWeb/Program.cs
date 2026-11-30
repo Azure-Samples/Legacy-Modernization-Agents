@@ -6218,9 +6218,10 @@ app.MapPost("/api/runs/start", async Task<IResult> (
                 request.SourceFolder, request.RektFactsFolder, request.Programs ?? [], ct);
             if (!readiness.Allows(dependencyMode))
             {
+                var blocked = readiness.BlockedMessageFor(dependencyMode);
                 var rejected = pm.RecordRejectedLaunch(request.Name ?? "Dependency preflight",
-                    readiness.BlockedMessage, request.TargetLanguage, request.SpeedProfile);
-                return Results.Conflict(new { error = readiness.BlockedMessage, runId = rejected.RunId, readiness });
+                    blocked, request.TargetLanguage, request.SpeedProfile);
+                return Results.Conflict(new { error = blocked, runId = rejected.RunId, readiness });
             }
         }
         var environment = new Dictionary<string, string>
@@ -6318,6 +6319,21 @@ app.MapGet("/api/runs/managed/{runId}", (string runId, McpChatWeb.Services.Proce
 			run.Error, run.OutputFolder, $"/api/runs/managed/{run.RunId}/log", run.HistoryWarning),
 		log = run.GetLogLines(200)
 	});
+});
+
+app.MapGet("/api/runs/managed/{runId}/assisted-plan", (string runId, McpChatWeb.Services.ProcessManager pm) =>
+{
+	var run = pm.GetRun(runId);
+	if (run == null) return Results.NotFound("Run not found");
+	try
+	{
+		var plan = pm.AssistedPlan(run);
+		return Results.Ok(new { dependencyMode = run.DependencyMode, available = plan is not null, plan });
+	}
+	catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+	{
+		return Results.Ok(new { dependencyMode = run.DependencyMode, available = false, plan = (object?)null, error = "The run's assisted plan could not be read." });
+	}
 });
 
 app.MapGet("/api/runs/managed/{runId}/log", (string runId, int? lines, McpChatWeb.Services.ProcessManager pm) =>

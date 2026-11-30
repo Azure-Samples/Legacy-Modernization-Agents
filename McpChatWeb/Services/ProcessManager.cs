@@ -25,7 +25,7 @@ public class ManagedRun
     public string Command { get; init; } = "";
     public string TargetLanguage { get; set; } = "Java";
     public string SpeedProfile { get; set; } = "balanced";
-    public string DependencyMode { get; set; } = "strict";
+    public string DependencyMode { get; set; } = ConversionEligibility.DefaultMode;
     public string Status { get; set; } = "pending";  // pending | running | paused | completed | failed | stopped
     public DateTime StartedAt { get; set; } = DateTime.UtcNow;
     public DateTime? CompletedAt { get; set; }
@@ -216,7 +216,7 @@ public class ProcessManager : IDisposable
             Name = string.IsNullOrWhiteSpace(name) ? $"launch-{DateTime.UtcNow:HHmmss}" : name,
             TargetLanguage = targetLanguage,
             SpeedProfile = speedProfile,
-            DependencyMode = extraEnv?.GetValueOrDefault("CONVERSION_DEPENDENCY_MODE") ?? "strict",
+            DependencyMode = extraEnv?.GetValueOrDefault("CONVERSION_DEPENDENCY_MODE") ?? ConversionEligibility.DefaultMode,
         };
         _runs[run.RunId] = run;
         run.Save = () => PersistRun(run);
@@ -423,6 +423,29 @@ public class ProcessManager : IDisposable
             return directory;
         }
         return ConversionEligibility.FactsDirectory(_repoRoot);
+    }
+
+    // An assisted run with any assumption, block or skip is partial, never a plain "completed".
+    private bool AssistedVerified(ManagedRun run)
+    {
+        if (run.DependencyMode != "assisted" || string.IsNullOrWhiteSpace(run.OutputFolder)) return true;
+        try
+        {
+            return AssistedPlan(run) is not { Verified: false };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    // The plan the run's gate wrote into its output folder; null before the gate ran or for other modes.
+    public CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedConversionPlan? AssistedPlan(ManagedRun run)
+    {
+        if (string.IsNullOrWhiteSpace(run.OutputFolder)) return null;
+        var folder = Path.GetFullPath(Path.Combine(_repoRoot, run.OutputFolder));
+        if (!folder.StartsWith(_repoRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
+        return CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedConversionPlan.Load(folder);
     }
 
     private string ReserveOutputFolder(string targetLanguage)
@@ -656,7 +679,7 @@ public class ProcessManager : IDisposable
             run.AppendLog(line);
     }
 
-    private static async Task MonitorProcessAsync(ManagedRun run, Task stdout, Task stderr)
+    private async Task MonitorProcessAsync(ManagedRun run, Task stdout, Task stderr)
     {
         if (run.Process == null) return;
 
@@ -670,7 +693,7 @@ public class ProcessManager : IDisposable
             if (run.Status is "running" or "paused")
             {
                 run.Status = run.Process.ExitCode == 0 && run.Error is null
-                    ? run.DependencyMode is "draft" or "partial" ? "partial" : "completed" : "failed";
+                    ? run.DependencyMode is "draft" or "partial" || !AssistedVerified(run) ? "partial" : "completed" : "failed";
             }
 
             if (run.Process.ExitCode != 0 && run.Status is not ("stopped" or "interrupted"))
