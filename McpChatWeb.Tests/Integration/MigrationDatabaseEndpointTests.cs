@@ -64,6 +64,21 @@ public sealed class MigrationDatabaseEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task RunSearchEndpoint_PointsAtTheDatabaseNamedByMigrationDbPath()
+    {
+        await CreateDatabaseAsync();
+
+        using var factory = new WebAppFactory();
+        using var portal = PortalOn(factory);
+
+        var body = await portal.CreateClient().GetFromJsonAsync<JsonObject>("/api/search/run/1");
+
+        var sqliteData = body!["sources"]!["sqlite"]!["data"]!;
+        Assert.Equal(Path.GetFullPath(DbPath), sqliteData["database_path"]!.GetValue<string>());
+        Assert.True(sqliteData["database_exists"]!.GetValue<bool>());
+    }
+
+    [Fact]
     public async Task ChatEndpoint_WithEmptyDatabase_StillSendsDatabaseContext()
     {
         await CreateDatabaseAsync();

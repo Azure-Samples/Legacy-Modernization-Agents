@@ -598,7 +598,7 @@ app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, Cancella
 		}
 
 		// If MCP fails, try direct database query
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 		if (File.Exists(dbPath))
 		{
 			try
@@ -741,7 +741,7 @@ app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, Cancella
 		try
 		{
 			// Build the response directly by calling the search endpoint logic
-			var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+			var dbPath = GetMigrationDbPath();
 			var dbExists = File.Exists(dbPath);
 
 			// Get Neo4j data
@@ -1715,7 +1715,7 @@ app.MapGet("/api/runs/{runId}/report", async (string runId) =>
 		Console.WriteLine($"📝 Generating migration report for run {parsedRunId.Value}...");
 
 		// Get all data for the run from SQLite
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 
 		if (!File.Exists(dbPath))
 		{
@@ -3080,7 +3080,7 @@ app.MapGet("/api/search/run/{runId}", async (string runId, IMcpClient client, Ca
 			return Results.BadRequest(new { error = "Invalid runId" });
 		}
 		// Get SQLite data - provide query instructions
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 		var sqliteData = new
 		{
 			run_id = parsedRunId.Value,
