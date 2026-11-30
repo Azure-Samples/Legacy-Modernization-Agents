@@ -56,7 +56,7 @@ public class ModelCapabilities
     public int DefaultMaxOutputTokens { get; init; }
 
     /// <summary>
-    /// Context window (tokens) assumed for prompt + requested output when
+    /// Input limit (prompt tokens; output not counted) assumed when
     /// <see cref="AISettings.ContextWindowSize"/> is not set. Values are conservative family defaults,
     /// not provider-published limits; set ContextWindowSize when the deployment allows more or less.
     /// Whole-program conversions are routed to chunking against this via <c>ContextWindowBudget</c>.

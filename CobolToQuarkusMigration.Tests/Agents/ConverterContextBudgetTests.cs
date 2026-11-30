@@ -41,7 +41,7 @@ public sealed class ConverterContextBudgetTests
         public void Dispose() { }
     }
 
-    // 500 lines, ~35k chars (~10k tokens): the source alone fits a 60k window.
+    // 500 lines, ~35k chars (~10k tokens): the source alone fits a 41k input limit.
     private static readonly CobolFile Program = new()
     {
         FileName = "SAMPLE.cbl",
@@ -79,8 +79,8 @@ public sealed class ConverterContextBudgetTests
     [Fact]
     public async Task AnAssembledPromptOverTheBudgetIsConvertedInChunksWithoutAModelCall()
     {
-        // ~10k source + ~28k analysis tokens + prompt text > 37.6k (60k window - 16k output - 10%).
-        var (file, modelCalls, sizes) = await Convert(contextWindowSize: 60_000, analysisChars: 100_000);
+        // ~10k source + ~28k analysis tokens + prompt text > 36.9k (41k input limit - 10%).
+        var (file, modelCalls, sizes) = await Convert(contextWindowSize: 41_000, analysisChars: 100_000);
 
         modelCalls.Should().Be(0);
         sizes.Should().NotBeNull();
@@ -107,7 +107,7 @@ public sealed class ConverterContextBudgetTests
     public async Task AWholeProgramChunkOverTheBudgetIsReturnedUnsent(bool java)
     {
         var client = new CountingChatClient();
-        var settings = Settings(contextWindowSize: 20_000);
+        var settings = Settings(contextWindowSize: 5_000);
         IChunkAwareConverter converter = java
             ? new ChunkAwareJavaConverter(client, NullLogger<ChunkAwareJavaConverter>.Instance, "model",
                 new ConversionSettings(), settings: settings)

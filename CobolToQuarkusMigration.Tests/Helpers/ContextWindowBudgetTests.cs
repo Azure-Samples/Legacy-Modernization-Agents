@@ -36,7 +36,25 @@ public sealed class ContextWindowBudgetTests
         detected.Source.Should().StartWith("model capabilities");
         configured.ContextWindowTokens.Should().Be(60_000);
         configured.Source.Should().Be("ContextWindowSize setting");
-        configured.MaxPromptTokens.Should().Be(54_000 - configured.ReservedOutputTokens);
+        configured.MaxPromptTokens.Should().Be(54_000);
+    }
+
+    // The setting is the provider's input limit, so the output reserve is not taken off it: a 272k
+    // setting must not refuse a prompt between ~189k and 272k that the provider accepts.
+    [Theory]
+    [InlineData("gpt-6.2-sol")]
+    [InlineData("gpt-5.3-codex")]
+    public void TheConfiguredSizeIsTheInputLimitWithNoOutputReserveTakenOff(string model)
+    {
+        var budget = ContextWindowBudget.For(new AppSettings
+        {
+            AISettings = new AISettings { ModelId = model, ContextWindowSize = 272_000 }
+        });
+
+        budget.SendLimitTokens.Should().Be(272_000);
+        budget.CertainlyTooLarge(250_000).Should().BeFalse();
+        budget.CertainlyTooLarge(300_000).Should().BeTrue();
+        budget.MaxPromptTokens.Should().Be(244_800);
     }
 
     [Fact]
