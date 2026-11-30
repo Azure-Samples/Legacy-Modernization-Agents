@@ -45,7 +45,7 @@ public sealed class TeachParserTests : IDisposable
             A("++INCLUDE CUSTREC"), A("PROCEDURE DIVISION."), B("MOVE 0 TO CUST-BALANCE."), B("GOBACK."));
     }
 
-    private sealed class FakeClient(string answer, int failures = 0) : IChatClient
+    private sealed class FakeClient(string answer, int failures = 0, System.Net.HttpStatusCode failure = System.Net.HttpStatusCode.ServiceUnavailable) : IChatClient
     {
         public List<string> Prompts { get; } = [];
 
@@ -57,7 +57,7 @@ public sealed class TeachParserTests : IDisposable
             Token = cancellationToken;
             if (Prompts.Count <= failures)
             {
-                throw new HttpRequestException("service unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable);
+                throw new HttpRequestException(failure == System.Net.HttpStatusCode.ServiceUnavailable ? "service unavailable" : "unauthorized", null, failure);
             }
 
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, answer)));
@@ -81,9 +81,10 @@ public sealed class TeachParserTests : IDisposable
         => new(Automatic: true, Consent: new TeachConsent(ConsentPath), CanAsk: canAsk, JournalRoot: journalRoot, Notes: new TeachNotes(NotesDir), SensitiveTermsPath: null);
 
     private async Task<(string Output, FakeClient Client, bool Created)> Run(string answers, string aiAnswer, string? journalRoot = null,
-        TeachRunOptions? options = null, int exitCode = 0, int failures = 0)
+        TeachRunOptions? options = null, int exitCode = 0, int failures = 0,
+        System.Net.HttpStatusCode failure = System.Net.HttpStatusCode.ServiceUnavailable)
     {
-        var client = new FakeClient(aiAnswer, failures);
+        var client = new FakeClient(aiAnswer, failures, failure);
         var created = false;
         var output = new StringWriter();
         var exit = await new TeachParser(new StringReader(answers), output).RunAsync([_estate], _rulesPath, TeachParserCommand.LoadRules(_rulesPath),
@@ -201,6 +202,62 @@ public sealed class TeachParserTests : IDisposable
 
     private JsonNode Journal(string root)
         => JsonNode.Parse(File.ReadAllText(Directory.GetFiles(root, TeachJournal.FileName, SearchOption.AllDirectories).Should().ContainSingle().Subject))!;
+
+    private TeachAnswers AnswerStore => new(Path.Combine(_root, "answers.json"));
+
+    [Fact]
+    public async Task ALaterRunReusesTheAnswerToTheSameTextWithoutCallingTheEndpoint()
+    {
+        Write("cobol/BAD.cbl", A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. BAD."), A("PROCEDURE DIVISION."), B("DISPLAY 'OPEN"), B("GOBACK."));
+        const string sourceError = """{"category":"source-error","explanation":"The literal has no closing quote."}""";
+
+        var (_, firstClient, _) = await Run("y\n", sourceError, options: Review() with { Answers = AnswerStore });
+        var journalRoot = Path.Combine(_root, "journal");
+        var (second, secondClient, created) = await Run(string.Empty, "{}", options: Review(journalRoot) with { Answers = AnswerStore });
+
+        firstClient.Prompts.Should().ContainSingle();
+        created.Should().BeFalse();
+        secondClient.Prompts.Should().BeEmpty();
+        second.Should().Contain("reusing that answer. Nothing sent.").And.Contain("Fix the source; no rule is saved.");
+        var group = Journal(journalRoot)["groups"]!.AsArray().Should().ContainSingle().Subject!;
+        group["decision"]!.GetValue<string>().Should().Be("reused");
+        group["category"]!.GetValue<string>().Should().Be("source-error");
+    }
+
+    [Fact]
+    public async Task AnAnswerThatSavedARuleIsAskedAgainAfterTheRuleIsRemoved()
+    {
+        IncludeProgram();
+        await Run("y\ny\n", IncludeAnswer, options: Review() with { Answers = AnswerStore });
+        new TeachParser(new StringReader(string.Empty), new StringWriter())
+            .Remove(TeachParserCommand.LoadRules(_rulesPath), _rulesPath, "copy-include").Should().Be(0);
+
+        var (output, client, _) = await Run("y\ny\n", IncludeAnswer, options: Review() with { Answers = AnswerStore });
+
+        client.Prompts.Should().ContainSingle();
+        output.Should().NotContain("reusing that answer");
+        TeachParserCommand.LoadRules(_rulesPath).Rules.Should().ContainSingle().Which.Id.Should().Be("copy-include");
+    }
+
+    [Fact]
+    public async Task TheRunStopsWhenTwoGroupsInARowCannotReachTheEndpoint()
+    {
+        IncludeProgram();
+        Write("cobol/LOG.cbl", A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. LOG."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
+            A("01  WS-A PIC X."), A("PROCEDURE DIVISION."), B("SITELOG WS-A."), B("GOBACK."));
+        Write("cobol/TRC.cbl", A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. TRC."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
+            A("01  WS-A PIC X."), A("PROCEDURE DIVISION."), B("XTRACE WS-A."), B("GOBACK."));
+        var journalRoot = Path.Combine(_root, "journal");
+
+        var (output, client, _) = await Run("y\ny\ny\n", IncludeAnswer, journalRoot, failures: 100, failure: System.Net.HttpStatusCode.Unauthorized);
+
+        client.Prompts.Distinct().Should().HaveCount(2, "the third group is never sent");
+        output.Should().Contain("Two calls in a row failed");
+        var doc = Journal(journalRoot);
+        doc["status"]!.GetValue<string>().Should().Be("stopped");
+        doc["groups"]!.AsArray().Should().HaveCount(2);
+        File.Exists(_rulesPath).Should().BeFalse();
+    }
 
     [Fact]
     public async Task TheJournalRecordsWhatWasSentTheAnswerTheCheckAndTheChoice()

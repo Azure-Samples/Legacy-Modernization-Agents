@@ -722,10 +722,10 @@ class AiLoopView {
         ${step('Problem', `${this.esc(g.places ?? '?')} place(s) in ${this.esc(g.programs ?? '?')} program(s)${g.firstFile
           ? ` · first at <code>${this.esc(g.firstFile)}</code> line ${this.esc(g.firstLine ?? '?')}` : ''}
           ${g.programsMissingCopybooks ? `<div class="emc-dim">${this.esc(g.programsMissingCopybooks)} of these program(s) miss copybooks; the problem may come from those.</div>` : ''}`)}
-        ${step(g.decision === 'sent' ? 'Sent to your AI' : 'Not sent', `<details data-ail-detail="teach-prompt:${i}" data-ail-open="${g.decision === 'sent'}">
-          <summary>Exact text${g.decision === 'sent' ? ' that was sent' : ' it would have sent'}</summary>
+        ${step(g.decision === 'sent' ? 'Sent to your AI' : g.decision === 'reused' ? 'Not sent · answered in an earlier run' : 'Not sent', `<details data-ail-detail="teach-prompt:${i}" data-ail-open="${g.decision === 'sent'}">
+          <summary>Exact text${g.decision === 'sent' ? ' that was sent' : g.decision === 'reused' ? ' your AI answered before' : ' it would have sent'}</summary>
           <pre class="ail-teach-pre">${this.esc(g.prompt || 'not recorded')}</pre></details>`)}
-        ${g.decision === 'sent' ? step('Your AI said', `${g.category ? `<span class="ail-teach-chip ail-teach-info">${this.esc(g.category)}</span> ${this.esc(g.explanation || '')}` : ''}
+        ${g.decision === 'sent' || g.decision === 'reused' ? step(g.decision === 'reused' ? 'Your AI said (earlier run, reused)' : 'Your AI said', `${g.category ? `<span class="ail-teach-chip ail-teach-info">${this.esc(g.category)}</span> ${this.esc(g.explanation || '')}` : ''}
           ${g.answerError ? `<div class="emc-warn">${this.esc(g.answerError)}</div>` : ''}
           ${g.answer ? `<details data-ail-detail="teach-answer:${i}"><summary>Full answer</summary><pre class="ail-teach-pre">${this.esc(g.answer)}</pre></details>` : ''}`) : ''}
         ${g.rule ? step('Proposed rule', `<code>${this.esc(g.ruleId)}</code> · ${this.esc(g.rule)}

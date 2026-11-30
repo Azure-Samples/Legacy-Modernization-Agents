@@ -54,7 +54,8 @@ public static class TeachParserCommand
                 CanAsk: !Console.IsInputRedirected,
                 JournalRoot: TeachJournal.Folder,
                 Notes: new TeachNotes(TeachNotes.DefaultFolder),
-                UsageLog: Helpers.AiUsageLog.ForRepository());
+                UsageLog: Helpers.AiUsageLog.ForRepository(),
+                Answers: new TeachAnswers(TeachAnswers.DefaultPath));
             Environment.ExitCode = await new TeachParser(Console.In, Console.Out).RunAsync(sources, rulesPath, rules, endpoint, options);
         }, runSource, rulesOption, reviewOption, agreeOption);
 

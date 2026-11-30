@@ -164,11 +164,13 @@ public sealed partial class AiLoopReader
         var relative = Path.GetRelativePath(RepoRoot, directory).Replace('\\', '/');
         var locator = "teach-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(relative)))[..24].ToLowerInvariant();
         var sent = records.Count(r => r.Decision == "sent");
+        var reused = records.Count(r => r.Decision == "reused");
         var failed = records.Count(r => r.AnswerError is not null);
         var saved = Strings(doc, "savedRules");
         var stage = status == "running"
             ? records.LastOrDefault() is { } current ? $"Group {records.Count}: {current.Label}" : "Reading the estate"
-            : $"{records.Count} group(s) looked at · {sent} sent · {saved.Count} rule(s) saved";
+            : $"{records.Count} group(s) looked at · {sent} sent" + (reused > 0 ? $" · {reused} earlier answer(s) reused" : string.Empty)
+                + $" · {saved.Count} rule(s) saved";
         var summary = new AiLoopRunSummary(locator, "teach-parser", null, status, start, finish,
             finish is { } end ? Math.Max(0, (long)(end - start.Value).TotalMilliseconds) : null,
             sent, failed, 0, 0, stage, RequestCoverage: "teach-journal", FailureReason: Text(doc, "error", 2000),

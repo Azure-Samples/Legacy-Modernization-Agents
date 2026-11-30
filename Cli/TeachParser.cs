@@ -23,7 +23,8 @@ public sealed record TeachRunOptions(
     string? JournalRoot = null,
     TeachNotes? Notes = null,
     string? SensitiveTermsPath = EstateNames.SensitiveTermsPath,
-    Helpers.AiUsageLog? UsageLog = null);
+    Helpers.AiUsageLog? UsageLog = null,
+    TeachAnswers? Answers = null);
 
 // Teaches Starforge the site's own COBOL words. The AI only classifies a pseudonymised excerpt; the rule itself is
 // built from what Starforge found, checked by reading the whole estate again, and saved only when the person agrees.
@@ -126,6 +127,8 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         var visited = new HashSet<string>(StringComparer.Ordinal);
         var saved = new List<string>();
         var status = "completed";
+        string? stopReason = null;
+        var failedCallsInARow = 0;
         try
         {
             while (scan.Groups.FirstOrDefault(g => !visited.Contains(g.Key)) is { } group)
@@ -146,8 +149,15 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                 }
 
                 journal?.Group(group, Label(group), Meaning(group.Code), missing.Count, prompt);
+                var answerKey = options.Answers is null ? null : TeachAnswers.Key(ai, SystemPrompt, prompt);
+                var earlier = answerKey is null ? null : options.Answers!.Find(answerKey);
                 string send;
-                if (automatic)
+                if (earlier is { } previous)
+                {
+                    output.WriteLine($"   Your AI answered this exact text before ({previous.At}); reusing that answer. Nothing sent.");
+                    send = "reuse";
+                }
+                else if (automatic)
                 {
                     output.WriteLine($"   Sending it to {ai.Service}…");
                     send = "y";
@@ -171,23 +181,33 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                     break;
                 }
 
-                if (send != "y")
+                if (send is not ("y" or "reuse"))
                 {
                     journal?.Decision("skipped");
                     continue;
                 }
 
-                journal?.Decision("sent");
+                journal?.Decision(send == "y" ? "sent" : "reused");
 
-                client ??= options.UsageLog is { } usageLog
-                    ? usageLog.Wrap(Helpers.AiUsageLog.Teach, TeachSession(journal), "ParserTeachAgent", ai.Model, ai.CreateClient(),
-                        Helpers.AiUsageLog.ServiceName(ai.Service), Helpers.AiUsageLog.TeachEndpoint)
-                    : ai.CreateClient();
-                agent ??= new ParserTeachAgent(client, NullLogger<ParserTeachAgent>.Instance, ai.Model);
                 TeachAnswer answer;
                 try
                 {
-                    var reply = await agent.AskAsync(SystemPrompt, prompt, cancellationToken);
+                    string reply;
+                    if (earlier is not null)
+                    {
+                        reply = earlier.Value.Reply;
+                    }
+                    else
+                    {
+                        client ??= options.UsageLog is { } usageLog
+                            ? usageLog.Wrap(Helpers.AiUsageLog.Teach, TeachSession(journal), "ParserTeachAgent", ai.Model, ai.CreateClient(),
+                                Helpers.AiUsageLog.ServiceName(ai.Service), Helpers.AiUsageLog.TeachEndpoint)
+                            : ai.CreateClient();
+                        agent ??= new ParserTeachAgent(client, NullLogger<ParserTeachAgent>.Instance, ai.Model);
+                        reply = await agent.AskAsync(SystemPrompt, prompt, cancellationToken);
+                        failedCallsInARow = 0;
+                    }
+
                     try
                     {
                         answer = ParseAnswer(reply);
@@ -195,16 +215,30 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                     catch (InvalidDataException)
                     {
                         journal?.Answer(new TeachAnswer("(unreadable)", string.Empty, null, null), reply);
+                        options.Answers?.Forget(answerKey!);
                         throw;
                     }
 
                     journal?.Answer(answer, reply);
+                    if (earlier is null)
+                    {
+                        options.Answers?.Keep(answerKey!, reply);
+                    }
                 }
                 catch (Exception ex) when (ex is InvalidDataException or HttpRequestException or InvalidOperationException or TaskCanceledException)
                 {
                     output.WriteLine($"   The AI answer could not be used ({ex.Message}). Nothing saved.");
                     journal?.AnswerFailed(ex.Message);
                     journal?.Outcome("The AI answer could not be used. Nothing saved.");
+                    // Retries already ran inside the call; a second group failing the same way means the endpoint is down.
+                    if (ex is not InvalidDataException && ++failedCallsInARow >= 2)
+                    {
+                        stopReason = "Two calls in a row failed after their retries, so nothing more was sent. Check the endpoint with ./doctor.sh setup and run again.";
+                        output.WriteLine($"   {stopReason}");
+                        status = "stopped";
+                        break;
+                    }
+
                     continue;
                 }
 
@@ -213,7 +247,13 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                 {
                     var advice = NoRuleAdvice(answer, missing);
                     output.WriteLine(advice);
-                    if (answer.Category == "parser-gap" && options.Notes is { } notes)
+                    if (answer.Category == "parser-gap" && earlier is not null)
+                    {
+                        const string written = "   The note for this answer was left when it was first given; ./doctor.sh teach-parser list shows the notes.";
+                        output.WriteLine(written);
+                        advice += "\n" + written;
+                    }
+                    else if (answer.Category == "parser-gap" && options.Notes is { } notes)
                     {
                         estateNames ??= EstateNames.From(roots, options.SensitiveTermsPath);
                         advice += "\n" + WriteGapNote(notes, estateNames, group, answer, excerpt, journal);
@@ -277,6 +317,12 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
 
                 Save(rulesPath, candidate);
                 saved.Add(rule.Id);
+                // After 'remove', the rule should be asked about again rather than restored from an old answer.
+                if (answerKey is not null)
+                {
+                    options.Answers!.Forget(answerKey);
+                }
+
                 journal?.Outcome(automatic ? $"Saved automatically to {rulesPath}; remove it with teach-parser remove {rule.Id}." : $"Saved to {rulesPath}.", saved: true);
                 output.WriteLine($"   Saved. Reading the estate again with {candidate.Rules.Count} rule(s)…");
                 scan = TeachScan.Run(roots, candidate);
@@ -293,7 +339,7 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
             client?.Dispose();
         }
 
-        journal?.Finish(status, scan);
+        journal?.Finish(status, scan, stopReason);
 
         output.WriteLine();
         output.WriteLine(saved.Count == 0
