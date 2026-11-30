@@ -106,6 +106,22 @@ public sealed class DoctorParserEngineTests : IDisposable
     }
 
     [Fact]
+    public void LooseRootProgram_EmitsAloneAndDoesNotResolveCopybooksFromAnEstateFolder()
+    {
+        Write("LOOSE.cbl", Program.Replace("PROG.", "LOOSE.", StringComparison.Ordinal) + "\n");
+        _doctor.Env["_REKT_PROGRAM_FILTER"] = "LOOSE.cbl";
+
+        var result = _doctor.Run("rekt-parse");
+
+        result.ShouldSucceed();
+        _doctor.Calls("dotnet").Where(call => call[0] == DoctorFixture.StarforgeAssembly && call[1] == "emit")
+            .Should().ContainSingle().Which.Should().ContainInOrder("--scope", "top-level");
+        var export = JsonNode.Parse(File.ReadAllText(Path.Join(RektOutput, "LOOSE.cbl-deps.json")))!;
+        export["dependencies"]!.AsArray().Should().BeEmpty();
+        export["dependencyDiagnostics"]!.AsArray().Select(d => d!.GetValue<string>()).Should().Contain("copy-unresolved:REAL");
+    }
+
+    [Fact]
     public void DclgenMemberWithDclExtension_ResolvesLikeACopybook()
     {
         Write("estate/DBPROG.cbl", """

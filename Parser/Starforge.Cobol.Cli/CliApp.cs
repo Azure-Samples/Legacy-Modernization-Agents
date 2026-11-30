@@ -6,7 +6,7 @@ public static class CliApp
         Usage:
           starforge coverage --source <estate-dir> [--source <estate-dir>...] --out <dir> [--rekt-baseline <dir>] [--rules <file>]
           starforge parse <program-file> [--source <estate-dir>...] [--out <file.json>] [--rules <file>]
-          starforge emit --source <estate-dir> [--source <estate-dir>...] --out <dir> [--rules <file>]
+          starforge emit --source <estate-dir> [--source <estate-dir>...] --out <dir> [--rules <file>] [--scope all|top-level]
           starforge native-export --program <file> --copybooks <dir> [--profile <file.json>] [--cics-definitions <csd|yaml>...]
             [--vsam-definitions <idcams-jcl>...] [--sql-declarations <member>...] [--platform-contracts <file.json>]
             [--commarea-closure <.commarea-closure.json>] [--rules <file>] --out <file-deps.json>
@@ -16,6 +16,7 @@ public static class CliApp
           starforge diff-rekt --model --rekt <rekt-baseline-dir> --starforge <emit-dir> --source <estate-dir>... --out <dir>
             [--starforge-evidence <PARSER_ENGINE=starforge output/rekt>]
             (runs Parser/Starforge.Cobol.ModelDiff, which loads both trees through the application's own readers)
+        emit --scope top-level reads only the files directly in each --source folder (loose programs beside estate folders).
         --rules reads the site's taught dialect rules (Config/starforge-dialect.local.json; see docs/teach-the-parser.md).
         """;
 

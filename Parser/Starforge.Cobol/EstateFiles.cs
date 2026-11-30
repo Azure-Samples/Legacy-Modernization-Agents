@@ -4,7 +4,10 @@ public static class EstateFiles
 {
     private static readonly string[] ProgramExtensions = { ".cbl", ".cob" };
 
-    public static IEnumerable<string> DiscoverPrograms(string root)
+    public static IEnumerable<string> DiscoverPrograms(string root) => DiscoverPrograms(root, topLevelOnly: false);
+
+    // topLevelOnly reads only the files directly in root: loose programs beside estate folders are an estate of their own.
+    public static IEnumerable<string> DiscoverPrograms(string root, bool topLevelOnly)
     {
         var stack = new Stack<string>();
         stack.Push(root);
@@ -14,7 +17,7 @@ public static class EstateFiles
             foreach (var sub in Directory.EnumerateDirectories(dir))
             {
                 // Dot folders hold generated output (.preprocessed, .previous snapshots), never source programs.
-                if (!Path.GetFileName(sub).StartsWith('.'))
+                if (!topLevelOnly && !Path.GetFileName(sub).StartsWith('.'))
                 {
                     stack.Push(sub);
                 }

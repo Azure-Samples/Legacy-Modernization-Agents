@@ -138,6 +138,31 @@ public sealed class CliTests
     }
 
     [Fact]
+    public void EmitTopLevelScope_ReadsOnlyLooseProgramsAndNeverResolvesCopybooksFromEstateFolders()
+    {
+        using var estate = new TestEstate();
+        estate.Write("LOOSE.cbl", A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. LOOSE."), A("DATA DIVISION."),
+            A("WORKING-STORAGE SECTION."), A("COPY MEMBER."), A("PROCEDURE DIVISION."), B("GOBACK."));
+        estate.Write("other/copy/MEMBER.cpy", A("01 MEMBER-FIELD PIC X."));
+        estate.Write("other/OTHER.cbl", A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. OTHER."), A("PROCEDURE DIVISION."), B("GOBACK."));
+        var outDir = Path.Combine(estate.Root, ".out");
+        var label = Path.GetFileName(estate.Root);
+
+        var (exit, stdout, stderr) = Run("emit", "--source", estate.Root, "--out", outDir, "--scope", "top-level");
+
+        exit.Should().Be(0, stderr);
+        stdout.Should().StartWith("programs=1 ");
+        Directory.GetFiles(outDir, "*-deps.json", SearchOption.AllDirectories)
+            .Select(f => Path.GetRelativePath(outDir, f).Replace('\\', '/'))
+            .Should().Equal($"{label}/LOOSE.cbl-deps.json");
+        var copy = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, label, "LOOSE.cbl-deps.json")))!["dependencies"]!
+            .AsArray().Should().ContainSingle().Which!;
+        ((string?)copy["callTarget"]!["name"]).Should().Be("MEMBER.cpy");
+        ((string?)copy["copyStatus"]).Should().Be("Missing");
+        Run("emit", "--source", estate.Root, "--out", outDir, "--scope", "loose").Err.Should().Contain("--scope must be all or top-level");
+    }
+
+    [Fact]
     public void EmitRejectsAPositionalArgument()
     {
         var (exit, _, stderr) = Run("emit", "estate", "--out", "x");

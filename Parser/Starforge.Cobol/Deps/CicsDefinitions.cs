@@ -20,14 +20,14 @@ public sealed partial class CicsDefinitions
         _transactions.TryGetValue(name.Trim(), out var binding) && binding.Program.Length > 0 ? binding : null;
 
     // Every *.csd under the estate, and YAML files that declare resourceDefinitions; dot folders hold generated copies.
-    public static CicsDefinitions Discover(string estateRoot)
+    public static CicsDefinitions Discover(string estateRoot, bool topLevelOnly = false)
     {
         if (!Directory.Exists(estateRoot))
         {
             return Empty;
         }
 
-        var files = Directory.EnumerateFiles(estateRoot, "*", SearchOption.AllDirectories)
+        var files = Directory.EnumerateFiles(estateRoot, "*", topLevelOnly ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories)
             .Where(f => !Path.GetRelativePath(estateRoot, f).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.')))
             .Where(f => Path.GetExtension(f).ToLowerInvariant() switch
             {

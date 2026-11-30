@@ -11,7 +11,7 @@ internal static class EmitCommand
 {
     public static int Run(CommandLine cmd, TextWriter stdout, TextWriter stderr)
     {
-        cmd.RejectUnknown("source", "out", "rules");
+        cmd.RejectUnknown("source", "out", "rules", "scope");
         if (cmd.Positional.Count > 0)
         {
             throw new UsageException($"unexpected argument '{cmd.Positional[0]}' (repeat --source for each estate)");
@@ -29,11 +29,17 @@ internal static class EmitCommand
             return 2;
         }
 
+        var topLevelOnly = cmd.Single("scope") switch
+        {
+            null or "all" => false,
+            "top-level" => true,
+            var other => throw new UsageException($"--scope must be all or top-level, not '{other}'"),
+        };
         var outDir = Path.GetFullPath(cmd.Required("out"));
         var display = new PathDisplay(roots.Select(r => (r, Path.GetFileName(r))));
         var rules = CliApp.LoadRules(cmd);
         var discovered = roots
-            .SelectMany(CoverageCommand.DiscoverPrograms)
+            .SelectMany(r => EstateFiles.DiscoverPrograms(r, topLevelOnly))
             .OrderBy(display.Show, StringComparer.Ordinal)
             .ToList();
         var programs = discovered.Where(p => rules.NotProgram(display.Show(p)) is null).ToList();
@@ -45,8 +51,8 @@ internal static class EmitCommand
             File.WriteAllText(Path.Combine(outDir, "not-programs.txt"), string.Join("\n", excluded) + "\n");
         }
 
-        var frontEnd = new CobolFrontEnd(new FrontEndOptions(roots, Rules: rules));
-        var options = roots.ToDictionary(r => r, EstateOptions, StringComparer.Ordinal);
+        var frontEnd = new CobolFrontEnd(new FrontEndOptions(roots, Rules: rules, TopLevelOnly: topLevelOnly));
+        var options = roots.ToDictionary(r => r, r => EstateOptions(r, topLevelOnly), StringComparer.Ordinal);
         var failures = new ConcurrentBag<(string Program, string Error)>();
         var counts = new ConcurrentBag<int>();
         var clock = Stopwatch.StartNew();
@@ -86,9 +92,9 @@ internal static class EmitCommand
     }
 
     // Each estate carries its own CICS resource definitions and platform-contracts snapshot.
-    internal static RektEmitOptions EstateOptions(string root)
+    internal static RektEmitOptions EstateOptions(string root, bool topLevelOnly)
     {
         var contracts = Path.Combine(root, ".preprocessed", "platform-contracts.json");
-        return new RektEmitOptions(CicsDefinitions.Discover(root), File.Exists(contracts) ? contracts : null);
+        return new RektEmitOptions(CicsDefinitions.Discover(root, topLevelOnly), File.Exists(contracts) ? contracts : null);
     }
 }

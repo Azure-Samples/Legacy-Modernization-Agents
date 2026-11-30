@@ -3347,7 +3347,10 @@ run_starforge_emit() {
     fi
     for estate in "$@"; do
         echo -e "  ${BLUE}[$estate] Starforge: parsing in-process (no container)${NC}"
-        starforge_cli emit --source "$(rekt_estate_dir "$estate")" --out "$tree/$estate" \
+        local -a scope_args=()
+        # .root is source/ itself; its estate is the loose files, not the estate folders beside them.
+        [[ "$estate" != .root ]] || scope_args=(--scope top-level)
+        starforge_cli emit --source "$(rekt_estate_dir "$estate")" --out "$tree/$estate" ${scope_args[@]+"${scope_args[@]}"} \
             ${_STARFORGE_RULES_ARGS[@]+"${_STARFORGE_RULES_ARGS[@]}"} || status=$?
         # Exit 1 lists programs that threw; they fail on their own below, the rest still parse.
         if (( status > 1 )); then

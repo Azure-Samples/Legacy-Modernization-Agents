@@ -123,6 +123,20 @@ public class DepsTests
     }
 
     [Fact]
+    public void TopLevelCicsDefinitionsLeaveOutTheEstateFoldersBelow()
+    {
+        using var estate = new TestEstate();
+        estate.Write("LOOSE.csd", "DEFINE TRANSACTION(LOS1) GROUP(G) PROGRAM(LOOSE)");
+        estate.Write("other/csd/OTHER.csd", "DEFINE TRANSACTION(OTH1) GROUP(G) PROGRAM(OTHER)");
+
+        var topLevel = CicsDefinitions.Discover(estate.Root, topLevelOnly: true);
+
+        topLevel.Transaction("LOS1").Should().Be(new CicsDefinitions.Binding("LOOSE", Path.Combine(estate.Root, "LOOSE.csd")));
+        topLevel.Transaction("OTH1").Should().BeNull();
+        CicsDefinitions.Discover(estate.Root).Transaction("OTH1").Should().NotBeNull();
+    }
+
+    [Fact]
     public void CicsDefinitionsReadCsdAndYamlAndNeverResolveAConflictingTransaction()
     {
         using var estate = new TestEstate();

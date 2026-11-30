@@ -15,7 +15,8 @@ public sealed record FrontEndOptions(
     bool? DecimalPointIsComma = null,
     int MaxCopyDepth = 50,
     SourceFormat? Format = null,
-    Dialect.DialectRules? Rules = null);
+    Dialect.DialectRules? Rules = null,
+    bool TopLevelOnly = false);
 
 public sealed class CompilationResult
 {
@@ -136,7 +137,7 @@ public sealed class CobolFrontEnd
     public CobolFrontEnd(FrontEndOptions options)
     {
         _options = options;
-        _resolver = new CopybookResolver(options.EstateRoots);
+        _resolver = new CopybookResolver(options.EstateRoots, options.TopLevelOnly);
     }
 
     public CopybookResolver Resolver => _resolver;

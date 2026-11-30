@@ -22,13 +22,14 @@ public sealed class CopybookResolver
     private readonly List<Estate> _estates;
     private readonly Dictionary<string, DirectoryIndex> _extraDirs = new(StringComparer.Ordinal);
 
-    public CopybookResolver(IEnumerable<string> estateRoots)
+    // topLevelOnly searches only each root folder itself (and its .preprocessed), never the estate folders below it.
+    public CopybookResolver(IEnumerable<string> estateRoots, bool topLevelOnly = false)
     {
         _estates = estateRoots
             .Select(r => System.IO.Path.GetFullPath(r))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(r => r, StringComparer.Ordinal)
-            .Select(BuildEstate)
+            .Select(r => BuildEstate(r, topLevelOnly))
             .ToList();
     }
 
@@ -237,7 +238,7 @@ public sealed class CopybookResolver
         return (a.Length - common) + (b.Length - common);
     }
 
-    private static Estate BuildEstate(string root)
+    private static Estate BuildEstate(string root, bool topLevelOnly)
     {
         var dirs = new List<DirectoryIndex>();
         var stack = new Stack<string>();
@@ -246,6 +247,11 @@ public sealed class CopybookResolver
         {
             var dir = stack.Pop();
             dirs.Add(DirectoryIndex.Build(dir));
+            if (topLevelOnly)
+            {
+                break;
+            }
+
             foreach (var sub in Directory.GetDirectories(dir).OrderBy(s => s, StringComparer.Ordinal).Reverse())
             {
                 if (!System.IO.Path.GetFileName(sub).StartsWith('.'))
