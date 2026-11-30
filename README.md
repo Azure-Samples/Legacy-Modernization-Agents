@@ -418,6 +418,7 @@ flowchart TD
 | What can the AI change? | Nothing directly. It only picks a category, the rule kind and where a statement ends. Starforge builds the rule from what it found itself and keeps it only if the estate-wide check passes. |
 | What is kept? | Rules in `Config/starforge-dialect.local.json`, agreement in `Config/starforge-teach-consent.local.json` (both git-ignored). Every parse records the rules' SHA-256, so results show which rules they were made with. |
 | What is shared? | Nothing on its own. `teach-parser share <id>` writes a note checked against your estate's names; posting it is your choice. |
+| What does it cost? | One call per group of places with the same problem and word, with a seven-line excerpt. Text answered before is not sent again, and a run stops after two failed calls in a row. There is no per-run call limit; `teach-parser report` shows the groups first. |
 | How is it audited? | Each run writes `output/teach-parser/<run>/teach.json` (what was sent, what the AI said, the check, the decision), shown in the **🔁 AI Loop** as **Teach parser**. Each model call is logged with tokens, model and AI service in `output/.metrics/usage/teach.jsonl`, shown in **Token usage** as **Teach parser**. |
 
 **For developers**
@@ -426,12 +427,12 @@ flowchart TD
 |---|---|
 | Command (`report`, `run`, `list`, `remove`, `share`, `forget`) | `Cli/TeachParserCommand.cs`, `Cli/TeachParser.cs` |
 | Model call (AgentBase: retries, AI Loop events) | `Agents/ParserTeachAgent.cs` |
-| Agreement, run record, notes | `Cli/TeachConsent.cs`, `Cli/TeachJournal.cs`, `Cli/TeachNotes.cs` |
+| Agreement, run record, notes, reused answers | `Cli/TeachConsent.cs`, `Cli/TeachJournal.cs`, `Cli/TeachNotes.cs`, `Cli/TeachAnswers.cs` |
 | Rules read by every parse | `Parser/Starforge.Cobol/Dialect/DialectRules.cs` (`STARFORGE_RULES` picks another file) |
 | After-parse trigger (`STARFORGE_TEACH`) | `doctor.sh` |
 | Portal views | `McpChatWeb/Services/TeachRunActivity.cs` (AI Loop), `McpChatWeb/Services/TokenUsageReader.cs` (Token usage) |
 
-Commands, categories and rule kinds in detail: [Teach the parser](docs/teach-the-parser.md).
+Commands, what is sent and returned, the check, cost, undo and troubleshooting: [Teach the parser](docs/teach-the-parser.md).
 
 ### Docker containers
 

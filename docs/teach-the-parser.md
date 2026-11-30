@@ -1,5 +1,7 @@
 # Teach the parser
 
+**Last updated**: 2026-11-30
+
 Sites add their own words to COBOL: a preprocessor include such as `++INCLUDE`, or a
 site statement that a precompiler expands. Starforge does not guess what those words
 mean. A program that holds one is marked **Partial**, and the place is listed.
@@ -65,7 +67,9 @@ With `--review`, for each group of places with the same problem and word:
    data terms apply. The endpoint is the one set up by `./doctor.sh setup`.
 2. You answer `y` to send, `s` to skip, or `q` to stop. Nothing is sent without `y`.
    A rate limit or a short outage is retried with the same text (at most three tries).
-   If the call still fails, nothing is saved for that group and the run moves on.
+   If the call still fails, nothing is saved for that group and the run moves on. When
+   two groups in a row fail, the run stops (see [Cost and limits](#cost-and-limits)).
+   Text your AI has answered before is not sent again (see [Answers are reused](#answers-are-reused)).
 3. Your AI sorts the place into one of five categories:
 
    | Category | Meaning | Result |
@@ -88,6 +92,111 @@ With `--review`, for each group of places with the same problem and word:
    *effects unknown*, and programs that use it stay Partial in the dependency evidence.
 6. You choose whether to save it (`y`; the default is no).
 
+## What is sent and what comes back
+
+One message per group. The system text explains the five categories and asks for JSON
+only. The group text looks like this (made-up example):
+
+```text
+Problem: Starforge expected a statement here (expected-statement).
+Word at the place: XYZCALL
+Places with the same problem and word: 12 in 4 program(s).
+Copybooks missing in these programs: no.
+Excerpt:
+     120 |      MOVE W1 TO W2
+     121 | (comment removed)
+>>   122 |      XYZCALL W3 USING W4
+     123 |      END-XYZCALL
+     124 |      IF W5 = '...'
+```
+
+- The excerpt is the first place of the group with three lines before and after.
+- Names your site chose become `W1`, `W2`, …; the word at the place is kept, because it
+  is what is being taught. COBOL keywords, numbers and `PIC` strings are kept.
+- Literal contents become `'...'`. Comment lines become `(comment removed)`, and `*>`
+  comments are cut.
+- File names, paths, program names and copybook names are not sent.
+
+Your AI answers with one JSON object:
+
+```json
+{"category": "dialect-rule",
+ "explanation": "XYZCALL is a site statement that ends at END-XYZCALL.",
+ "rule": {"kind": "statement", "end": "END-XYZCALL"}}
+```
+
+`category` must be one of the five above. `explanation` is cut to 400 characters. `rule`
+is read only for `dialect-rule` (and for `not-cobol`, which becomes a `notProgram` rule
+only when the whole file fails from its first line). `rule.word` may name a placeholder
+such as `W2`. Any other answer counts as unreadable: nothing is saved for that group.
+
+## The check
+
+Starforge, not the AI, decides whether a rule is kept. It builds the rule from the word and
+the files it found, adds it to the current rules and reads the whole estate again. The rule
+passes only when:
+
+- every place in the group is read with it,
+- no new unread place appears anywhere, and
+- the rule is not used anywhere that was already read, so code Starforge read before is
+  read the same way.
+
+A rule that fails is shown with the reason and dropped. After a rule is saved, Starforge
+reads the estate again, so one rule can also clear other groups before they are sent.
+
+## What it never does
+
+- It never sends anything before you agree for that estate and endpoint.
+- It never lets the AI write a rule directly; the AI only picks a category, a kind and
+  where a statement ends.
+- It never gives a site statement invented effects. In automatic mode every statement is
+  kept as *effects unknown*; only you can say `none` in `--review`.
+- It never marks a file as not a program unless the whole file fails from its first line.
+- It never shares a `notProgram` rule, and it never sends a note on its own.
+- It never changes your source files.
+
+## Answers are reused
+
+Each readable answer is kept on your machine in `output/teach-parser/answers.json`
+(git-ignored, at most 2000 answers, oldest dropped first). It is keyed by the AI service,
+the endpoint, the model and the exact text sent. When a later run would send the same
+text to the same endpoint and model, it uses the kept answer instead: the terminal says
+`Nothing sent`, and the AI Loop shows the group as **reused**. The answer is still checked
+against the estate as usual.
+
+An answer that led to a saved rule is not kept, so after `remove <id>` the next run asks
+your AI again. To ask everything again, delete `output/teach-parser/answers.json`.
+
+## Cost and limits
+
+- One call per group of places with the same problem and word, not per place.
+- Only the excerpt (seven lines) and four short lines of context are sent.
+- A call is tried at most three times (rate limits and short outages).
+- Text answered before is not sent again.
+- When two groups in a row fail their call after retries (for example a wrong key or a
+  missing deployment), the run stops with status `stopped` and asks you to check
+  `./doctor.sh setup`.
+- There is no limit on the number of groups per run. Use `report` first to see how many
+  groups there are, or `--review` to choose.
+- The model is the chat model set by `./doctor.sh setup`.
+
+Every call is logged with its tokens, model and AI service in
+`output/.metrics/usage/teach.jsonl`. The portal's **Token usage** tab shows these as
+**Teach parser** (the Parser part of the Parser / Code / Portal split).
+
+## Undo
+
+| To | Do |
+|---|---|
+| Take a rule out | `./doctor.sh teach-parser remove <id>`, then parse again |
+| See what is taught | `./doctor.sh teach-parser list` |
+| Withdraw your agreement | `./doctor.sh teach-parser forget` |
+| Stop teaching after a parse | `STARFORGE_TEACH=off` |
+| Ask your AI again for everything | Delete `output/teach-parser/answers.json` |
+| Start from no rules | Delete `Config/starforge-dialect.local.json` |
+
+Rule ids are `copy-<word>`, `stmt-<word>` and `not-programs`.
+
 ## See a run in the portal
 
 Each `run` is recorded in `output/teach-parser/<run>/teach.json` and shows up in the
@@ -95,8 +204,9 @@ portal's **🔁 AI Loop** tab as **Teach parser**. For each group you see the pr
 its first place, the exact text that was sent (or would have been, if you skipped it),
 what your AI said, the proposed rule, the check over the whole estate and what was decided.
 The header shows the endpoint and model, whether the run was automatic or reviewed by you,
-and how many places were unread before and after. A group that left a note shows its id
-and the `share` command.
+and how many places were unread before and after, and the calls and tokens the run used.
+A group answered from an earlier run is shown as **reused** ("Not sent"). A group that
+left a note shows its id and the `share` command.
 The record is updated after every step, so you can follow a run while it is going. It
 holds the same text the terminal showed and stays on your machine under `output/`, like
 every other scan result. A record that cannot be written never stops the run.
@@ -115,6 +225,16 @@ Rules are saved in `Config/starforge-dialect.local.json`, which git ignores. Set
 `STARFORGE_RULES` to use another file. Starforge reads the file on every parse when it
 exists, and records its SHA-256 (`rulesSha256`) in the parse output, so results show
 which rules they were made with. Taught rules are never pushed anywhere.
+
+Everything else teaching keeps is also local:
+
+| What | Where |
+|---|---|
+| Your agreement per estate and endpoint | `Config/starforge-teach-consent.local.json` |
+| Run records | `output/teach-parser/<run>/teach.json` |
+| Answers for reuse | `output/teach-parser/answers.json` |
+| Notes for the Starforge team | `output/teach-parser/notes/` |
+| Calls and tokens | `output/.metrics/usage/teach.jsonl` |
 
 ## Sharing with the Starforge team
 
@@ -137,3 +257,17 @@ so; tell the team the real word only if it is not confidential. If anything else
 nothing is written. Read the note, then paste it into a GitHub issue yourself, or use
 `--github`: it shows the note, asks `y/N`, and posts it with `gh issue create` to
 Azure-Samples/Legacy-Modernization-Agents. The issue is public.
+
+## Troubleshooting
+
+| You see | Why and what to do |
+|---|---|
+| `Your AI endpoint is not set up` (exit 1) | Run `./doctor.sh setup`. |
+| Nothing sent, exit 2, in a script or CI | No agreement for this estate and no terminal to ask. Run once in a terminal or add `--agree`. |
+| `run --review … needs a terminal` (exit 2) | Review asks before each send. Use `report` in scripts. |
+| `error: …` and `Fix or remove Config/starforge-dialect.local.json` (exit 2) | The rules file cannot be read. `list` shows what it holds; fix it or delete it. |
+| `Two calls in a row failed after their retries` | The endpoint, key or model deployment is wrong or down. Check with `./doctor.sh setup`, then run again. |
+| `The AI answer could not be used (…)` | The call failed after its retries, or the answer was not the JSON above. Nothing is saved for that group; the next run asks again. |
+| A rule is shown but not saved | Its check failed: some places stay unread, or it changed code that was read before. The run record lists the places. |
+| A group says `reused` and you want a fresh answer | Delete `output/teach-parser/answers.json`. A different endpoint or model is asked again anyway. |
+| Programs stay Partial after a saved statement rule | Statements kept as *effects unknown* keep dependency evidence Partial on purpose. Use `--review` and answer `n` only when the statement can neither change data nor decide what runs next. |
