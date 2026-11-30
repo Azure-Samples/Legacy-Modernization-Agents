@@ -203,7 +203,8 @@ public sealed class GraphIngestion(IGraphTarget target, TextWriter log)
             .Where(path => !GraphSourcePaths.RelativeParts(path, sourceDir).Any(part => part is ".rekt-staging" or ".preprocessed"))
             .ToList();
         var programs = sources.Where(path => Suffix(path) is ".cbl" or ".cob").Order(StringComparer.Ordinal);
-        var copybooks = sources.Where(path => Suffix(path) == ".cpy").Order(StringComparer.Ordinal);
+        var copybooks = CobolToQuarkusMigration.Helpers.SourceTypeRegistry.PreferCpyOverDcl(
+            sources.Where(path => Suffix(path) is ".cpy" or ".dcl")).Order(StringComparer.Ordinal);
 
         var fileNodes = new List<Dictionary<string, object?>>();
         foreach (var file in programs.Concat(copybooks))
@@ -220,7 +221,7 @@ public sealed class GraphIngestion(IGraphTarget target, TextWriter log)
                 ["fileName"] = identity,
                 ["baseName"] = Path.GetFileName(file),
                 ["filePath"] = PythonPath(sourceDir) + "/" + identity,
-                ["isCopybook"] = Suffix(file) == ".cpy",
+                ["isCopybook"] = Suffix(file) is ".cpy" or ".dcl",
                 ["content"] = content,
                 ["lineCount"] = (long)(content.Count(c => c == '\n') + 1),
                 ["dependencyEvidenceAvailable"] = evidenceAvailable,

@@ -10,11 +10,14 @@ public sealed class CopybookResolver
 {
     public const string PreprocessedFolder = ".preprocessed";
 
-    private static readonly Tier[] ExtensionTiers =
+    // Db2 DCLGEN members are exported as .dcl; a tier of their own lets a .cpy of the same name win without an ambiguity.
+    private static readonly Tier[] CopybookTiers =
     {
         new(ExactName: true, new[] { ".cpy", ".CPY", ".copy" }),
-        new(ExactName: false, new[] { ".cbl", ".CBL" }),
+        new(ExactName: false, new[] { ".dcl", ".DCL" }),
     };
+
+    private static readonly Tier ProgramTier = new(ExactName: false, new[] { ".cbl", ".CBL" });
 
     private readonly List<Estate> _estates;
     private readonly Dictionary<string, DirectoryIndex> _extraDirs = new(StringComparer.Ordinal);
@@ -44,7 +47,7 @@ public sealed class CopybookResolver
 
     // Search order: including file's folder, program folder, every non-dot folder of the estate (nearest first),
     // then <estate>/.preprocessed for generated members (BMS maps, DFHAID, SQLCA) that only exist there.
-    // The whole order runs first for copybook extensions and only then for .cbl, so a program never shadows its copybook.
+    // The folders are searched for .cpy, then .dcl, then .preprocessed, and only then for .cbl, so a program never shadows its copybook.
     public CopybookResolution Resolve(string name, string? library, string includingFile, string programFile)
     {
         var member = NormalizeName(name);
@@ -54,19 +57,30 @@ public sealed class CopybookResolver
         var programDir = System.IO.Path.GetDirectoryName(programFull) ?? string.Empty;
         var estate = FindEstate(programDir);
 
-        foreach (var tier in ExtensionTiers)
+        foreach (var tier in CopybookTiers)
         {
-            var found = ResolveTier(member, lib, tier, includingDir, programDir, programFull, estate);
+            var found = ResolveTier(member, lib, tier, includingDir, programDir, programFull, estate, preprocessed: false);
             if (found is not null)
             {
                 return found;
             }
         }
 
-        return new CopybookResolution(member, lib, null, null, Array.Empty<string>());
+        // A generated member in .preprocessed must not hide a genuine .dcl of the same name.
+        foreach (var tier in CopybookTiers)
+        {
+            var hit = estate is null ? null : Probe(estate.Preprocessed, member, tier);
+            if (hit is not null && !string.Equals(hit, programFull, StringComparison.Ordinal))
+            {
+                return new CopybookResolution(member, lib, hit, "preprocessed-fallback", Array.Empty<string>());
+            }
+        }
+
+        return ResolveTier(member, lib, ProgramTier, includingDir, programDir, programFull, estate, preprocessed: true)
+            ?? new CopybookResolution(member, lib, null, null, Array.Empty<string>());
     }
 
-    private CopybookResolution? ResolveTier(string member, string? lib, Tier tier, string includingDir, string programDir, string programFull, Estate? estate)
+    private CopybookResolution? ResolveTier(string member, string? lib, Tier tier, string includingDir, string programDir, string programFull, Estate? estate, bool preprocessed)
     {
         string? P(DirectoryIndex? dir)
         {
@@ -109,7 +123,7 @@ public sealed class CopybookResolver
             return new CopybookResolution(member, lib, matches[0], "estate-folder", matches.Skip(1).ToList());
         }
 
-        hit = P(estate.Preprocessed);
+        hit = preprocessed ? P(estate.Preprocessed) : null;
         return hit is null ? null : new CopybookResolution(member, lib, hit, "preprocessed-fallback", Array.Empty<string>());
     }
 

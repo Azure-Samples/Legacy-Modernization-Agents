@@ -108,7 +108,7 @@ The wizard asks for the provider, credentials, models and the Neo4j password, an
 #### 2. Copy your COBOL into `source/`
 
 > [!IMPORTANT]
-> **The clone does not contain your estate. Copy your files into `source/` before scanning**, and again whenever they change: COBOL programs (`.cbl`), copybooks (`.cpy`), BMS maps (`.bms`), CICS definitions and JCL jobs (`.jcl`) with their procedures and INCLUDE members (`.proc`, `.prc`, `.inc`). Subfolders are fine; each top-level folder of `source/` is treated as its own estate. Set `JCL_SOURCE_FOLDER` for an external JCL library.
+> **The clone does not contain your estate. Copy your files into `source/` before scanning**, and again whenever they change: COBOL programs (`.cbl`), copybooks (`.cpy`, and Db2 DCLGEN members as `.dcl`), BMS maps (`.bms`), CICS definitions and JCL jobs (`.jcl`) with their procedures and INCLUDE members (`.proc`, `.prc`, `.inc`). Subfolders are fine; each top-level folder of `source/` is treated as its own estate. Set `JCL_SOURCE_FOLDER` for an external JCL library.
 
 ```bash
 cp -r /path/to/your/cobol/* source/

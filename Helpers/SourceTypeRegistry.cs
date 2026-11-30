@@ -13,8 +13,9 @@ public static class SourceTypeRegistry
     private static readonly HashSet<string> ProgramExtensions =
         new(StringComparer.OrdinalIgnoreCase) { ".cbl", ".cob" };
 
+    // Db2 DCLGEN members are exported as .dcl and included like any copybook.
     private static readonly HashSet<string> CopybookExtensions =
-        new(StringComparer.OrdinalIgnoreCase) { ".cpy" };
+        new(StringComparer.OrdinalIgnoreCase) { ".cpy", ".dcl" };
 
     private static readonly HashSet<string> JobExtensions =
         new(StringComparer.OrdinalIgnoreCase) { ".jcl" };
@@ -62,7 +63,20 @@ public static class SourceTypeRegistry
         EnumerateByPredicate(root, IsCobolProgram);
 
     public static IEnumerable<string> EnumerateCopybookFiles(string root) =>
-        EnumerateByPredicate(root, IsCopybook);
+        PreferCpyOverDcl(EnumerateByPredicate(root, IsCopybook));
+
+    public static bool IsDclgen(string path) =>
+        Path.GetExtension(path).Equals(".dcl", StringComparison.OrdinalIgnoreCase);
+
+    // Some estates carry a DCLGEN member as both X.cpy and X.dcl; COPY and INCLUDE resolve to X.cpy,
+    // so the .dcl is not a second definition.
+    public static IEnumerable<string> PreferCpyOverDcl(IEnumerable<string> paths)
+    {
+        var list = paths.ToList();
+        var cpyStems = list.Where(path => !IsDclgen(path))
+            .Select(Path.GetFileNameWithoutExtension).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return list.Where(path => !IsDclgen(path) || !cpyStems.Contains(Path.GetFileNameWithoutExtension(path)));
+    }
 
     public static IEnumerable<string> EnumerateJclFiles(string root) =>
         EnumerateByPredicate(root, IsJcl);

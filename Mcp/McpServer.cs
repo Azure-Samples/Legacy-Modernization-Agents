@@ -1287,7 +1287,7 @@ public sealed class McpServer
                         }
                         
                         // Check common extensions
-                        var extensions = new[] { ".cbl", ".cpy", ".cob", ".pl1", ".jcl" };
+                        var extensions = new[] { ".cbl", ".cpy", ".dcl", ".cob", ".pl1", ".jcl" };
                         foreach (var ext in extensions)
                         {
                              if (name.Equals(fileName + ext, StringComparison.OrdinalIgnoreCase))

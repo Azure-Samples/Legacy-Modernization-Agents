@@ -201,6 +201,45 @@ public sealed class CopyExpansionTests
     }
 
     [Fact]
+    public void DclgenMemberWithDclExtensionResolvesForIncludeAndCopy()
+    {
+        using var estate = new TestEstate();
+        estate.Write("dcl/DCLX.dcl", A("01 DCLX-ROW PIC X."));
+        var r = estate.Program(
+            B("EXEC SQL INCLUDE DCLX END-EXEC."),
+            B("COPY DCLX REPLACING ==DCLX-ROW== BY ==DCLX-COPY==."));
+
+        r.Inclusions.Should().HaveCount(2).And.OnlyContain(i => i.ResolvedPath == Path.Combine(estate.Root, "dcl", "DCLX.dcl"));
+        r.Texts().Should().Equal("01", "DCLX-ROW", "PIC", "X", ".", "01", "DCLX-COPY", "PIC", "X", ".");
+    }
+
+    [Fact]
+    public void CpyWinsOverDclOfTheSameNameWithoutAmbiguity()
+    {
+        using var estate = new TestEstate();
+        estate.Write("src/BOTH.dcl", A("01 FROM-DCL PIC X."));
+        estate.Write("copy/BOTH.cpy", A("01 FROM-CPY PIC X."));
+        var r = estate.Program(B("EXEC SQL INCLUDE BOTH END-EXEC."));
+
+        var inclusion = r.Inclusions.Should().ContainSingle().Subject;
+        inclusion.ResolvedPath.Should().Be(Path.Combine(estate.Root, "copy", "BOTH.cpy"));
+        inclusion.OtherCandidates.Should().BeEmpty();
+        r.Texts().Should().Equal("01", "FROM-CPY", "PIC", "X", ".");
+    }
+
+    [Fact]
+    public void GenuineDclWinsOverAGeneratedPreprocessedCopybook()
+    {
+        using var estate = new TestEstate();
+        estate.Write(".preprocessed/SQLX.cpy", A("01 GENERATED PIC X."));
+        estate.Write("dcl/SQLX.dcl", A("01 GENUINE PIC X."));
+        var r = estate.Program(B("EXEC SQL INCLUDE SQLX END-EXEC."));
+
+        r.Inclusions.Should().ContainSingle().Which.SearchStage.Should().Be("estate-folder");
+        r.Texts().Should().Equal("01", "GENUINE", "PIC", "X", ".");
+    }
+
+    [Fact]
     public void ReplaceStatementAppliesUntilReplaceOff()
     {
         using var estate = new TestEstate();

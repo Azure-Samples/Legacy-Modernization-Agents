@@ -61,7 +61,7 @@ while IFS= read -r -d '' cpy; do
         cpy_count=$((cpy_count + 1))
     fi
 done < <(find "$SOURCE_DIR" ${FIND_DEPTH[@]+"${FIND_DEPTH[@]}"} \
-    \( -name "*.cpy" -o -name "*.CPY" \) \
+    \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) \
     -type f \
     ! -path "*/.rekt-staging/*" \
     ! -path "*/.preprocessed/*" \
@@ -138,7 +138,7 @@ while IFS= read -r -d '' cpy; do
         fi
     fi
 done < <(find "$SOURCE_DIR" ${FIND_DEPTH[@]+"${FIND_DEPTH[@]}"} \
-    \( -name "*.cpy" -o -name "*.CPY" \) \
+    \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) \
     -type f \
     ! -path "*/.rekt-staging/*" \
     ! -path "*/.preprocessed/*" \
@@ -161,7 +161,7 @@ if [[ -d "$SYS_CPY_DIR" ]]; then
                 break
             fi
         done < <(find "$SOURCE_DIR" ${FIND_DEPTH[@]+"${FIND_DEPTH[@]}"} \
-            \( -iname "${sys_base}.cpy" -o -iname "${sys_base}.CPY" -o -iname "${sys_base}.cpb" \) \
+            \( -iname "${sys_base}.cpy" -o -iname "${sys_base}.cpb" -o -iname "${sys_base}.dcl" \) \
             -type f \
             ! -path "*/.rekt-staging/*" \
             ! -path "*/.preprocessed/*" \

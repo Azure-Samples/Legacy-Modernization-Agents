@@ -51,7 +51,7 @@ public static class ConversionParityPostPass
             {
                 source = FileIdentity(file),
                 generated = Path.GetRelativePath(outputFolder, file.FilePath).Replace('\\', '/'),
-                kind = Path.GetExtension(FileIdentity(file)).Equals(".cpy", StringComparison.OrdinalIgnoreCase)
+                kind = Helpers.SourceTypeRegistry.IsCopybook(FileIdentity(file))
                     ? "copybook" : "program"
             }), new JsonSerializerOptions { WriteIndented = true }), cancellationToken);
 

@@ -105,6 +105,40 @@ public sealed class DoctorParserEngineTests : IDisposable
         File.ReadAllText(Path.Join(RektOutput, ".work/parser-engine")).Should().Be("starforge\n");
     }
 
+    [Fact]
+    public void DclgenMemberWithDclExtension_ResolvesLikeACopybook()
+    {
+        Write("estate/DBPROG.cbl", """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. DBPROG.
+                   DATA DIVISION.
+                   WORKING-STORAGE SECTION.
+                       EXEC SQL INCLUDE MYDCL END-EXEC.
+                   PROCEDURE DIVISION.
+                       EXEC SQL SELECT ROW_KEY INTO :ROW-KEY FROM MYTAB END-EXEC.
+                       GOBACK.
+            """ + "\n");
+        Write("estate/dcl/MYDCL.dcl", """
+                   EXEC SQL DECLARE MYTAB TABLE
+                   ( ROW_KEY CHAR(4) NOT NULL ) END-EXEC.
+                   01 DCLMYTAB.
+                      10 ROW-KEY PIC X(4).
+            """ + "\n");
+        _doctor.Env["_REKT_PROGRAM_FILTER"] = "estate/DBPROG.cbl";
+
+        var result = _doctor.Run("rekt-parse");
+
+        result.ShouldSucceed();
+        var missing = Path.Join(RektOutput, "missing-copybooks.txt");
+        (File.Exists(missing) ? File.ReadAllText(missing) : "").Should().NotContain("MYDCL");
+        var export = JsonNode.Parse(File.ReadAllText(Path.Join(RektOutput, "estate/DBPROG.cbl-deps.json")))!;
+        export["dependencies"]!.AsArray().Select(dependency => dependency!["callTarget"]!["name"]!.GetValue<string>())
+            .Should().Contain("MYDCL.cpy");
+        var evidence = JsonNode.Parse(File.ReadAllText(Path.Join(RektOutput, "estate/DBPROG.cbl.report/dependency-evidence.json")))!;
+        evidence["unresolvedDiagnostics"]!.AsArray().Should().BeEmpty();
+        File.Exists(Path.Join(RektOutput, "estate/DBPROG.cbl.report/parse-diagnostics.json")).Should().BeFalse();
+    }
+
     private void Write(string relative, string text)
     {
         var path = Path.Join(_doctor.Root, "source", relative);

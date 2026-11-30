@@ -91,7 +91,7 @@ public static class RektEvidenceCommand
     private static int ShadowedCopybooks(string sourceRoot)
     {
         foreach (var path in RektEvidence.OriginalFiles(sourceRoot))
-            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" && RektEvidence.DefinitionProblem(path) is { Length: > 0 })
+            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".dcl" && RektEvidence.DefinitionProblem(path) is { Length: > 0 })
                 Console.Out.Write(path + "\n");
         return 0;
     }

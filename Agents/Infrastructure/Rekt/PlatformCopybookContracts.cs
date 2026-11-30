@@ -422,7 +422,7 @@ public static class PlatformCopybookContracts
         {
             var candidates = RektEvidence.OriginalFiles(sourceRoot).Where(path =>
                 (!topLevelOnly || RektEvidence.SamePath(Path.GetDirectoryName(path)!, sourceRoot))
-                && PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".copy"
+                && PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".copy" or ".dcl"
                 && PyCompat.Stem(path).ToUpperInvariant() == name).ToList();
             if (candidates.Any(path => RektEvidence.DefinitionProblem(path) is null))
             {

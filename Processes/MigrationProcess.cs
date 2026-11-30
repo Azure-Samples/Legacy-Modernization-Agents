@@ -266,7 +266,7 @@ public class MigrationProcess
             }
 
             _enhancedLogger.LogBehindTheScenes("MIGRATION", "FILES_DISCOVERED",
-                $"Discovered {cobolFiles.Count} COBOL files ({cobolFiles.Count(f => f.FileName.EndsWith(".cbl"))} programs, {cobolFiles.Count(f => f.FileName.EndsWith(".cpy"))} copybooks)");
+                $"Discovered {cobolFiles.Count} COBOL files ({cobolFiles.Count(f => f.FileName.EndsWith(".cbl"))} programs, {cobolFiles.Count(f => SourceTypeRegistry.IsCopybook(f.FileName))} copybooks)");
             _enhancedLogger.ShowSuccess($"Found {cobolFiles.Count} COBOL files");
 
             // Step 2: Dependency analysis (reused from RE when available)
@@ -694,7 +694,7 @@ public class MigrationProcess
         {
             var generatedFile = generatedFiles.FirstOrDefault(j => j.OriginalSourcePath == SourcePathHelper.ForFile(cobolFile));
             var generatedFileName = generatedFile?.ClassName ?? "Not Generated";
-            var fileType = cobolFile.FileName.EndsWith(".cpy") ? "Copybook" : "Program";
+            var fileType = SourceTypeRegistry.IsCopybook(cobolFile.FileName) ? "Copybook" : "Program";
             report.AppendLine($"| {cobolFile.FileName} | {generatedFileName} | {fileType} |");
         }
 
