@@ -212,6 +212,28 @@ test('dependency graph counts and details are hidden on other dashboards', () =>
   assert.equal(elements.get('node-details').style.display, '');
 });
 
+test('a removed dashboard tab falls back to the dependency graph', () => {
+  const elements = new Map([
+    ['dependency-graph', { style: { display: 'none' } }],
+    ['services-container', { style: {} }]
+  ]);
+  const context = vm.createContext({
+    window: {},
+    document: {
+      addEventListener() {},
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      getElementById: id => elements.get(id) || null
+    }
+  });
+  vm.runInContext(readFileSync(
+    join(__dirname, '../../McpChatWeb/wwwroot/dashboard-tabs.js'), 'utf8'), context);
+
+  vm.runInContext("switchDashboard('services')", context);
+  assert.equal(elements.get('dependency-graph').style.display, '');
+  assert.equal(elements.get('services-container').style.display, undefined);
+});
+
 test('scan coverage includes programs without AST and lists their names collapsed, scoped to their snapshot', async () => {
   const metadata = {
     expectedProgramCount: 117, astProgramCount: 78,

@@ -249,8 +249,6 @@ Names are preserved exactly as the parser emitted them and compared case-insensi
 | `GET /api/modernization/service-chain` | JCL → program → copybook chains and Mermaid source. Optional `?job=` and `?program=` |
 | `GET /api/modernization/flow/{**identity}` | Per-program procedural detail: `sections` (each with its `paragraphs`), `paragraphCount`, `performEdges`, `sqlStatements` (operation, tables, line) and `callTargets`, plus artifact-presence flags. Reads both the report-directory and flat REKT layouts |
 | `GET /api/graph/rekt/runs` | Scan runs with file counts |
-| `GET /api/graph/rekt/architect` | Program inventory with AST availability |
-| `GET /api/graph/rekt/services` | Service-layer projection with call and SQL counts |
 
 The `/api/graph/rekt/*` group reads Neo4j and degrades to an explanatory banner when the graph is unreachable. The `/api/modernization/*` group reads the filesystem and scan cache, and therefore works without Neo4j running.
 
@@ -279,7 +277,6 @@ These subviews render a labelled empty state. Their endpoints are not part of th
 - Service Inventory
 - Wave Planning
 - Capability Mapping
-- Reachability, within the services view
 
 The Runtime subview is no longer wholly a placeholder: it renders the [conversion parity report](conversion-parity-validation.md), while its runtime-telemetry half still has no data source.
 

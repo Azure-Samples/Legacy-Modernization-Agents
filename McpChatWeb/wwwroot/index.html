@@ -352,7 +352,6 @@
 
       <div class="dashboard-tabs">
         <button class="dashboard-tab active" data-tab="dependency" onclick="switchDashboard('dependency')">🕸 Dependency Graph</button>
-        <button class="dashboard-tab" data-tab="services" onclick="switchDashboard('services')">🏗️ Architecture</button>
         <button class="dashboard-tab" data-tab="estate" onclick="switchDashboard('estate')">🛰 Estate Mission Control</button>
         <button class="dashboard-tab" data-tab="ailoop" onclick="switchDashboard('ailoop')">🔁 AI Loop</button>
         <button class="dashboard-tab" data-tab="tokenusage" onclick="switchDashboard('tokenusage')">📊 Token usage</button>
@@ -571,35 +570,6 @@
           <div id="ast-node-inspector" style="flex: 2; min-width: 180px; max-width: 300px; background: #0f172a; padding: 12px; overflow-y: auto; font-size: 13px; color: #cbd5e1;">
             <h4 style="margin: 0 0 8px; color: #60a5fa;">Inspector</h4>
             <div id="ast-inspector-content">Select a paragraph to inspect statements</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Architecture & Services — REKT graph projections -->
-      <div id="services-container" class="dashboard-panel" style="display: none;">
-        <div id="services-controls" style="padding: 8px; display: flex; gap: 8px; align-items: center; background: rgba(15,23,42,0.8); border-bottom: 1px solid #334155;">
-          <span style="color: #60a5fa; font-weight: 600;">🏗️ Architecture</span>
-          <div class="arch-view-toggle" style="display:flex;gap:2px;background:#0f172a;border-radius:6px;padding:2px;border:1px solid #334155;">
-            <button class="arch-mode-btn active" data-mode="layers" onclick="servicesView?.setViewMode('layers')">Layers</button>
-            <button class="arch-mode-btn" data-mode="components" onclick="servicesView?.setViewMode('components')">Components</button>
-            <button class="arch-mode-btn" data-mode="techmap" onclick="servicesView?.setViewMode('techmap')">Tech Map</button>
-            <button class="arch-mode-btn" data-mode="dependencies" onclick="servicesView?.setViewMode('dependencies')">Dependencies</button>
-            <button class="arch-mode-btn" data-mode="modules" onclick="servicesView?.setViewMode('modules')">Modules</button>
-            <button class="arch-mode-btn" data-mode="deadcode" onclick="servicesView?.setViewMode('deadcode')">Reachability</button>
-          </div>
-          <input type="text" id="services-search" placeholder="Search programs..." oninput="servicesView?.searchNode(this.value)" style="flex: 1; padding: 6px 10px; background: #1e293b; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; font-size: 13px;">
-          <span id="services-stats" style="color: #94a3b8; font-size: 12px; margin-left: auto;">Loading...</span>
-          <button onclick="servicesView?.zoomToFit()" class="btn-small">Fit</button>
-          <button onclick="servicesView?.refresh()" class="btn-small">Refresh</button>
-        </div>
-        <div style="display: flex; height: calc(100% - 42px);">
-          <div id="services-content" style="flex: 1; min-width: 0; position: relative; height: 100%;"></div>
-          <div id="services-legend" style="width: 220px; background: #0f172a; border-left: 1px solid #334155; padding: 12px; overflow-y: auto; font-size: 12px; color: #cbd5e1;">
-            <div id="services-legend-content">
-              <h4 class="sv-legend-title">Legend</h4>
-              <div class="sv-dim">Select a view mode</div>
-            </div>
-            <div id="services-detail" style="margin-top: 16px; border-top: 1px solid #334155; padding-top: 10px;"></div>
           </div>
         </div>
       </div>
@@ -1362,7 +1332,6 @@ curl http://localhost:5028/api/data-retrieval-guide</code></pre>
   <script src="conversion-readiness.js"></script>
   <script src="mission-control.js"></script>
   <script src="ast-explorer.js"></script>
-  <script src="services-view.js"></script>
   <script src="modernization-intelligence.js"></script>
   <!-- Cytoscape + fCoSE (MIT, see lib/cytoscape/LICENSE.*) for the estate graph -->
   <script src="lib/cytoscape/cytoscape.min.js"></script>

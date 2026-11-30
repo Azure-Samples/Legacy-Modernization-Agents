@@ -19,8 +19,6 @@ public class ModernizationEndpointsTests : IClassFixture<Integration.WebAppFacto
     [InlineData("/api/modernization/conversion-parity")]
     [InlineData("/api/modernization/flow/CUSTOMER.cbl")]
     [InlineData("/api/graph/rekt/runs")]
-    [InlineData("/api/graph/rekt/architect")]
-    [InlineData("/api/graph/rekt/services")]
     public async Task Endpoints_AreMappedAndReturnJson(string url)
     {
         var client = _factory.CreateClient();

@@ -9,7 +9,6 @@
 | Tab | What it shows |
 |---|---|
 | 🕸 Dependency Graph | Programs and copybooks with their CALL, COPY and file dependencies |
-| 🏗️ Architecture | The REKT graph as layers, components, a technology map, dependencies, modules and reachability |
 | 🛰 Estate Mission Control | The whole estate as one graph, and the carve-out plan |
 | 🔁 AI Loop | Model calls, retries, fallbacks and quality gates per run |
 | 📊 Token usage | Tokens the AI provider reported, per run, per agent and per hour, day or week |
