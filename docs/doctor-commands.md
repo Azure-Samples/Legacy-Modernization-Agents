@@ -28,7 +28,7 @@ flowchart LR
 | `portal` | Only for chat | No for Estate Mission Control; Neo4j for the graph tabs | Nothing (reads) |
 | `estate` / Estate Mission Control | No | No (built from `source/` alone) | `output/estate/` |
 | `convert-only` / `run` | Yes | Neo4j for the dependency graph, if it is running (not started for you; without it the graph goes to SQLite only) | `output/<language>/<run>/`, `Data/migration.db`, Neo4j |
-| `reverse-eng` | Yes | Neo4j, if it is running | `output/reverse-engineering-details.md`, `Data/migration.db` |
+| `reverse-eng` | Yes | Neo4j, if it is running | `output/reverse-engineering-details.md`, `Data/migration.db`; parser evidence in `output/rekt/` for programs it had to parse |
 | `jcl` | No | No | `output/<language>/<run>/` |
 
 Which containers exist, their ports and volumes: see [Docker containers](../README.md#docker-containers).

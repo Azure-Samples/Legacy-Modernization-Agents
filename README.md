@@ -165,6 +165,8 @@ Unchanged programs are skipped as `(cached)`, so a rerun after a small change ta
 - read them in the portal (each run card has **🔬 RE Results**) and ask questions with **Ask the Report**;
 - reuse them in a later conversion: `./doctor.sh convert-only` asks whether to load the saved results from the last reverse-engineering run over the same source folder (answer **Y**).
 
+Before any model call, the run reads the Starforge parser evidence in `output/rekt/`. Programs whose evidence is missing or older than the source are parsed first, the same way `./doctor.sh rekt-parse` does (set `RE_PARSER_STEP=off` to skip this). The report then gets a **Parser Facts (Starforge)** section built without a model: program inventory with read status, the CALL / LINK / XCTL map, data access (SQL tables, files, copybooks), CICS transactions and BMS screens, JCL jobs, platform contracts and gaps. Each fact is marked **parser** or **AI-inferred**; parser facts win over the AI dependency map, and `BusinessLogicExtractorAgent` gets each program's parser facts in its prompt. If no evidence can be read or made, the run continues with AI-only analysis and the report says so.
+
 Reusing them is off by default, because converters given only a summary tend to skip paragraphs; the COBOL source and the REKT facts always take precedence over the report. See [Reverse engineering reports](docs/REVERSE_ENGINEERING_ARCHITECTURE.md#reverse-engineering-reports) and [Business logic persistence](docs/doctor-commands.md#business-logic-persistence-and---reuse-re).
 
 #### 7. Optional: tune the agent prompts

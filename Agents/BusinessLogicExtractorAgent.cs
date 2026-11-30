@@ -22,6 +22,9 @@ public class BusinessLogicExtractorAgent : AgentBase
     /// <inheritdoc/>
     protected override string AgentName => "BusinessLogicExtractorAgent";
 
+    // Compact Starforge facts for a file (keyed by its path), added to the prompt so the model cites them instead of guessing.
+    public Func<CobolFile, string?>? ParserFactsProvider { get; set; }
+
     /// <summary>
     /// Creates a BusinessLogicExtractorAgent, routing to Responses API or Chat API based on availability.
     /// </summary>
@@ -125,6 +128,7 @@ public class BusinessLogicExtractorAgent : AgentBase
             var userPrompt = PromptLoader.LoadSection("BusinessLogicExtractor", "User", new Dictionary<string, string>
             {
                 ["GlossaryContext"] = glossaryContext,
+                ["ParserFacts"] = ParserFactsProvider?.Invoke(cobolFile) ?? "",
                 ["FileName"] = cobolFile.FileName,
                 ["CobolContent"] = AddSourceLineNumbers(contentToAnalyze)
             });

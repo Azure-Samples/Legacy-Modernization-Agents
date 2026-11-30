@@ -439,6 +439,8 @@ public static class PromptBuilders
 			sb.AppendLine("## Glossary Context");
 			sb.AppendLine("{{GlossaryContext}}");
 			sb.AppendLine();
+			sb.AppendLine("{{ParserFacts}}");
+			sb.AppendLine();
 			sb.AppendLine("## Source File: {{FileName}}");
 			sb.AppendLine("```cobol");
 			sb.AppendLine("{{CobolContent}}");

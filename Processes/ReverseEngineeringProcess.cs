@@ -84,7 +84,7 @@ public class ReverseEngineeringProcess
             // Load glossary if available
             await LoadGlossaryAsync();
 
-            var totalSteps = 4;
+            var totalSteps = 5;
 
             // Step 1: Scan for COBOL files
             _enhancedLogger.ShowStep(1, totalSteps, "File Discovery", "Scanning for COBOL files");
@@ -112,9 +112,16 @@ public class ReverseEngineeringProcess
                 await _migrationRepository.SaveCobolFilesAsync(runId, cobolFiles);
             }
 
-            // Step 2: Analyze COBOL structure
-            _enhancedLogger.ShowStep(2, totalSteps, "Technical Analysis", "Analyzing COBOL code structure");
-            progressCallback?.Invoke("Analyzing COBOL structure", 2, totalSteps);
+            // Step 2: Parser facts (Starforge evidence; parses programs whose evidence is missing or stale)
+            _enhancedLogger.ShowStep(2, totalSteps, "Parser Facts", "Reading Starforge parser evidence");
+            progressCallback?.Invoke("Reading parser facts", 2, totalSteps);
+            var parserFacts = await ParserFactsReport.RunStepAsync(
+                cobolSourceFolder, cobolFiles, _enhancedLogger, _businessLogicExtractorAgent, cancellationToken);
+            result.ParserFacts = parserFacts;
+
+            // Step 3: Analyze COBOL structure
+            _enhancedLogger.ShowStep(3, totalSteps, "Technical Analysis", "Analyzing COBOL code structure");
+            progressCallback?.Invoke("Analyzing COBOL structure", 3, totalSteps);
 
             var analyses = await _cobolAnalyzerAgent.AnalyzeCobolFilesAsync(
                 cobolFiles,
@@ -123,9 +130,9 @@ public class ReverseEngineeringProcess
             _enhancedLogger.ShowSuccess($"Completed technical analysis of {analyses.Count} files");
             result.TechnicalAnalyses = analyses;
 
-            // Step 3: Extract business logic
-            _enhancedLogger.ShowStep(3, totalSteps, "Business Logic Extraction", "Extracting feature descriptions and use cases");
-            progressCallback?.Invoke("Extracting business logic", 3, totalSteps);
+            // Step 4: Extract business logic
+            _enhancedLogger.ShowStep(4, totalSteps, "Business Logic Extraction", "Extracting feature descriptions and use cases");
+            progressCallback?.Invoke("Extracting business logic", 4, totalSteps);
 
             var businessLogicList = await _businessLogicExtractorAgent.ExtractBusinessLogicAsync(
                 cobolFiles,
@@ -148,13 +155,12 @@ public class ReverseEngineeringProcess
                 result.RunId = runId;
             }
 
-            // Step 4: Map dependencies
-            if (_dependencyMapperAgent is Agents.Infrastructure.AgentBase dependencyAgent)
-                dependencyAgent.SourceDirectory = Path.GetFullPath(cobolSourceFolder);
-            _enhancedLogger.ShowStep(4, totalSteps, "Dependency Mapping", "Analyzing inter-program dependencies and copybook usage");
-            progressCallback?.Invoke("Mapping dependencies", 4, totalSteps);
+            // Step 5: Map dependencies
+            _enhancedLogger.ShowStep(5, totalSteps, "Dependency Mapping", "Analyzing inter-program dependencies and copybook usage");
+            progressCallback?.Invoke("Mapping dependencies", 5, totalSteps);
 
-            var dependencyMap = await _dependencyMapperAgent.AnalyzeDependenciesAsync(cobolFiles, analyses);
+            var dependencyMap = await ParserFactsReport.MapDependenciesAsync(
+                _dependencyMapperAgent, parserFacts, cobolFiles, analyses, _enhancedLogger);
             _enhancedLogger.ShowSuccess($"Dependency analysis complete - {dependencyMap.Dependencies.Count} relationships found");
             result.DependencyMap = dependencyMap;
 
@@ -268,6 +274,9 @@ public class ReverseEngineeringProcess
             result.TotalFeatures,
             result.TotalBusinessRules);
         sb.AppendLine();
+        sb.AppendLine("---");
+        sb.AppendLine();
+        ParserFactsReport.AppendSections(sb, result.ParserFacts, result.TechnicalAnalyses);
         sb.AppendLine("---");
         sb.AppendLine();
         sb.AppendLine("## Business Logic");
@@ -439,4 +448,5 @@ public class ReverseEngineeringResult
     public List<CobolAnalysis> TechnicalAnalyses { get; set; } = new List<CobolAnalysis>();
     public List<BusinessLogic> BusinessLogicExtracts { get; set; } = new List<BusinessLogic>();
     public DependencyMap? DependencyMap { get; set; }
+    public ParserFactsSnapshot? ParserFacts { get; set; }
 }
