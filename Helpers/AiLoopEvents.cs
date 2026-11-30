@@ -167,9 +167,10 @@ public static class AiLoopEvents
 
     public static void Call(string agent, string provider, string model, string context, long durationMs,
         bool success, int promptChars, int responseChars, long? inputTokens, long? outputTokens, string? error,
-        string? requestId = null, bool cancelled = false)
+        string? requestId = null, bool cancelled = false, Microsoft.Extensions.AI.UsageDetails? usage = null)
     {
         if (MetricsSink.CurrentRunId is null) return;
+        var reported = LlmUsage.From(usage);
         MetricsSink.EmitAmbient(new
         {
             Event = LlmCall,
@@ -185,6 +186,11 @@ public static class AiLoopEvents
             ResponseChars = responseChars,
             InputTokens = inputTokens,
             OutputTokens = outputTokens,
+            reported.CacheReadTokens,
+            reported.CacheWriteTokens,
+            reported.ReasoningTokens,
+            reported.Cost,
+            reported.NanoAiu,
             Error = error?.Split(':', 2)[0],
         });
     }

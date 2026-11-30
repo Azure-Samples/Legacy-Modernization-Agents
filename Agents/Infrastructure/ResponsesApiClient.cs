@@ -399,10 +399,11 @@ public class ResponsesApiClient : IDisposable
     public async Task<string> GetResponseAutoAsync(
         string systemPrompt,
         string userPrompt,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<Microsoft.Extensions.AI.UsageDetails>? onUsage = null)
     {
         var (maxOutputTokens, reasoningEffort) = CalculateTokenSettings(systemPrompt, userPrompt);
-        return await GetResponseAsync(systemPrompt, userPrompt, maxOutputTokens, reasoningEffort, cancellationToken);
+        return await GetResponseAsync(systemPrompt, userPrompt, maxOutputTokens, reasoningEffort, cancellationToken, onUsage);
     }
 
     /// <summary>
@@ -419,7 +420,8 @@ public class ResponsesApiClient : IDisposable
         string userPrompt,
         int maxOutputTokens = 32768,
         string reasoningEffort = "medium",
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<Microsoft.Extensions.AI.UsageDetails>? onUsage = null)
     {
         var estimatedInputTokens = EstimateTokens(systemPrompt) + EstimateTokens(userPrompt);
         var estimatedTotalTokens = estimatedInputTokens + maxOutputTokens;
@@ -553,6 +555,7 @@ public class ResponsesApiClient : IDisposable
 
                 // Extract actual token usage for rate limiting
                 var usage = parsed?["usage"];
+                if (usage is JsonObject && onUsage is not null) onUsage(ReportedUsage(usage));
                 var actualInputTokens = usage?["input_tokens"]?.GetValue<int>() ?? estimatedInputTokens;
                 var actualOutputTokens = usage?["output_tokens"]?.GetValue<int>() ?? 0;
                 var reasoningTokens = usage?["output_tokens_details"]?["reasoning_tokens"]?.GetValue<int>() ?? 0;
@@ -611,6 +614,20 @@ public class ResponsesApiClient : IDisposable
         }
 
         throw new InvalidOperationException("Should not reach here");
+    }
+
+    // Only the counts the service returned; the rate-limit bookkeeping above falls back to estimates, this must not.
+    internal static Microsoft.Extensions.AI.UsageDetails ReportedUsage(JsonNode usage)
+    {
+        static long? Count(JsonNode? node) => node is JsonValue value && value.TryGetValue<long>(out var n) ? n : null;
+        return new Microsoft.Extensions.AI.UsageDetails
+        {
+            InputTokenCount = Count(usage["input_tokens"]),
+            OutputTokenCount = Count(usage["output_tokens"]),
+            TotalTokenCount = Count(usage["total_tokens"]),
+            CachedInputTokenCount = Count(usage["input_tokens_details"]?["cached_tokens"]),
+            ReasoningTokenCount = Count(usage["output_tokens_details"]?["reasoning_tokens"]),
+        };
     }
 
     /// <summary>

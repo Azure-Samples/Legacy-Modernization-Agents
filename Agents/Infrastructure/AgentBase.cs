@@ -155,6 +155,7 @@ public abstract class AgentBase
         var requestId = AiLoopEvents.RequestStarted(AgentName, ProviderName, ModelId, contextIdentifier, systemPrompt, userPrompt);
         ChatLogger?.LogUserMessage(AgentName, contextIdentifier, userPrompt, systemPrompt, requestId);
         long? inputTokens = null, outputTokens = null;
+        UsageDetails? usage = null;
         var outcomeRecorded = false;
         try
         {
@@ -163,7 +164,8 @@ public abstract class AgentBase
             if (UseResponsesApi && ResponsesClient != null)
             {
                 // Use Responses API for codex models with auto-optimized token settings
-                responseText = await ResponsesClient.GetResponseAutoAsync(systemPrompt, userPrompt, cancellationToken);
+                responseText = await ResponsesClient.GetResponseAutoAsync(systemPrompt, userPrompt, cancellationToken,
+                    reported => (usage, inputTokens, outputTokens) = (reported, reported.InputTokenCount, reported.OutputTokenCount));
                 _endedNormally.TryRemove(contextIdentifier, out _);
             }
             else if (ChatClient != null)
@@ -190,6 +192,7 @@ public abstract class AgentBase
                 responseText = ExtractResponseText(response);
                 inputTokens = response.Usage?.InputTokenCount;
                 outputTokens = response.Usage?.OutputTokenCount;
+                usage = response.Usage;
 
                 // ── Truncation detection ──
                 DetectTruncation(response, responseText, maxTokens, reasoningEffort, contextIdentifier);
@@ -201,7 +204,8 @@ public abstract class AgentBase
             }
 
             AiLoopEvents.Call(AgentName, ProviderName, ModelId, contextIdentifier, stopwatch.ElapsedMilliseconds,
-                true, systemPrompt.Length + userPrompt.Length, responseText.Length, inputTokens, outputTokens, null, requestId);
+                true, systemPrompt.Length + userPrompt.Length, responseText.Length, inputTokens, outputTokens, null, requestId,
+                usage: usage);
             outcomeRecorded = true;
             reservation?.Commit((int)((inputTokens ?? estimatedInputTokens) + (outputTokens ?? TokenHelper.EstimateTokens(responseText))));
             ChatLogger?.LogAIResponse(AgentName, contextIdentifier, responseText, requestId: requestId);
@@ -216,7 +220,7 @@ public abstract class AgentBase
             if (!outcomeRecorded)
                 AiLoopEvents.Call(AgentName, ProviderName, ModelId, contextIdentifier, stopwatch.ElapsedMilliseconds,
                     false, systemPrompt.Length + userPrompt.Length, 0, inputTokens, outputTokens,
-                    ex.GetType().Name, requestId, ex is OperationCanceledException);
+                    ex.GetType().Name, requestId, ex is OperationCanceledException, usage);
             Logger.LogError(ex, "[{Agent}] Error executing {ApiType} for {Context}",
                 AgentName, UseResponsesApi ? "Responses API" : "Chat Completions", contextIdentifier);
             throw;
@@ -234,13 +238,15 @@ public abstract class AgentBase
         ChatLogger?.LogUserMessage(AgentName, context, userPrompt, systemPrompt, requestId);
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         long? input = null, output = null;
+        UsageDetails? usage = null;
         var outcomeRecorded = false;
         try
         {
             string text;
             if (UseResponsesApi && ResponsesClient is not null)
             {
-                text = await ResponsesClient.GetResponseAsync(systemPrompt, userPrompt, maxTokens, effort, cancellationToken);
+                text = await ResponsesClient.GetResponseAsync(systemPrompt, userPrompt, maxTokens, effort, cancellationToken,
+                    reported => (usage, input, output) = (reported, reported.InputTokenCount, reported.OutputTokenCount));
                 _endedNormally.TryRemove(context, out _);
             }
             else
@@ -253,11 +259,12 @@ public abstract class AgentBase
                 text = ExtractResponseText(response);
                 input = response.Usage?.InputTokenCount;
                 output = response.Usage?.OutputTokenCount;
+                usage = response.Usage;
                 DetectTruncation(response, text, maxTokens, effort, context);
                 _endedNormally[context] = response.FinishReason == ChatFinishReason.Stop;
             }
             AiLoopEvents.Call(AgentName, ProviderName, ModelId, context, stopwatch.ElapsedMilliseconds, true,
-                systemPrompt.Length + userPrompt.Length, text.Length, input, output, null, requestId);
+                systemPrompt.Length + userPrompt.Length, text.Length, input, output, null, requestId, usage: usage);
             outcomeRecorded = true;
             reservation?.Commit((int)((input ?? estimated) + (output ?? TokenHelper.EstimateTokens(text))));
             ChatLogger?.LogAIResponse(AgentName, context, text, requestId: requestId);
@@ -270,7 +277,7 @@ public abstract class AgentBase
             if (!outcomeRecorded)
                 AiLoopEvents.Call(AgentName, ProviderName, ModelId, context, stopwatch.ElapsedMilliseconds, false,
                     systemPrompt.Length + userPrompt.Length, 0, input, output, ex.GetType().Name, requestId,
-                    ex is OperationCanceledException);
+                    ex is OperationCanceledException, usage);
             throw;
         }
     }

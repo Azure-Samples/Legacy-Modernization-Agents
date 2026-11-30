@@ -32,6 +32,9 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
     /// </summary>
     public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromMinutes(15);
 
+    // Waited only when no usage event has arrived by idle: catches a late one, and bounds the wait when none comes.
+    internal static readonly TimeSpan UsageGrace = TimeSpan.FromMilliseconds(300);
+
     private readonly TimeSpan _requestTimeout;
 
     /// <summary>
@@ -171,6 +174,7 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
         var done = new TaskCompletionSource();
         string? errorMessage = null;
         var aborted = false;
+        var usage = new CopilotUsageTotals();
 
         // SDK 1.x replaced the single non-generic On(evt => switch) overload with one typed
         // subscription per event, so each case below becomes its own handler.
@@ -178,6 +182,8 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
         {
             responseBuilder.Append(msg.Data.Content);
         });
+
+        using var subUsage = session.On<AssistantUsageEvent>(evt => usage.Add(evt.Data));
 
         using var subError = session.On<SessionErrorEvent>(err =>
         {
@@ -232,10 +238,16 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
 
         var responseText = responseBuilder.ToString();
         _logger?.LogDebug("CopilotChatClient: received {Length} chars from model {Model}", responseText.Length, model);
+        await usage.WaitForFirstAsync(UsageGrace);
 
         var responseMessage = new AIChatMessage(ChatRole.Assistant, responseText);
         // The session going idle without abort is the SDK's only end-of-turn signal; it exposes no stop reason.
-        return new ChatResponse(responseMessage) { FinishReason = aborted ? null : ChatFinishReason.Stop };
+        // Usage stays null when the SDK reported none: unknown is not zero.
+        return new ChatResponse(responseMessage)
+        {
+            FinishReason = aborted ? null : ChatFinishReason.Stop,
+            Usage = usage.ToUsageDetails(),
+        };
     }
 
     /// <inheritdoc />
@@ -277,15 +289,23 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
             });
         });
 
+        var usage = new CopilotUsageTotals();
+        using var subUsage = session.On<AssistantUsageEvent>(evt => usage.Add(evt.Data));
+
         using var subError = session.On<SessionErrorEvent>(err =>
         {
             writer.TryComplete(new InvalidOperationException($"Copilot SDK error: {err.Data.Message}"));
         });
 
-        using var subIdle = session.On<SessionIdleEvent>(_ =>
+        using var subIdle = session.On<SessionIdleEvent>(idle => { _ = FinishAsync(); });
+
+        async Task FinishAsync()
         {
+            await usage.WaitForFirstAsync(UsageGrace);
+            if (usage.ToUsageDetails() is { } details)
+                writer.TryWrite(new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new UsageContent(details)] });
             writer.TryComplete();
-        });
+        }
 
         await session.SendAsync(new MessageOptions { Prompt = userPromptBuilder.ToString() });
 

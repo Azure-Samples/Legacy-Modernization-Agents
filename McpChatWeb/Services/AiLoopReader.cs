@@ -479,10 +479,14 @@ public sealed partial class AiLoopReader
 
     // A killed run never writes run_finished, but the next start marks it ended in the run database.
     // That record wins over the stale-time guess, so a dead run does not show as running beside its successor.
-    private async Task<Dictionary<string, (string Status, DateTime? FinishedAt)>> EndedRunStatusesAsync(CancellationToken ct)
+    private Task<Dictionary<string, (string Status, DateTime? FinishedAt)>> EndedRunStatusesAsync(CancellationToken ct)
+        => EndedRunStatusesAsync(RepoRoot, _logger, ct);
+
+    internal static async Task<Dictionary<string, (string Status, DateTime? FinishedAt)>> EndedRunStatusesAsync(
+        string repoRoot, ILogger logger, CancellationToken ct)
     {
         var result = new Dictionary<string, (string Status, DateTime? FinishedAt)>(StringComparer.Ordinal);
-        var db = Path.Join(RepoRoot, "Data", "migration.db");
+        var db = Path.Join(repoRoot, "Data", "migration.db");
         if (!File.Exists(db)) return result;
         try
         {
@@ -508,7 +512,7 @@ public sealed partial class AiLoopReader
         }
         catch (SqliteException ex)
         {
-            _logger.LogDebug("Run database not readable for AI Loop status: {Message}", ex.Message);
+            logger.LogDebug("Run database not readable for AI Loop status: {Message}", ex.Message);
         }
         return result;
     }

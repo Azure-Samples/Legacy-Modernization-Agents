@@ -22,12 +22,17 @@ public sealed record TeachRunOptions(
     bool CanAsk = true,
     string? JournalRoot = null,
     TeachNotes? Notes = null,
-    string? SensitiveTermsPath = EstateNames.SensitiveTermsPath);
+    string? SensitiveTermsPath = EstateNames.SensitiveTermsPath,
+    Helpers.AiUsageLog? UsageLog = null);
 
 // Teaches Starforge the site's own COBOL words. The AI only classifies a pseudonymised excerpt; the rule itself is
 // built from what Starforge found, checked by reading the whole estate again, and saved only when the person agrees.
 public sealed partial class TeachParser(TextReader input, TextWriter output)
 {
+    // The journal folder name is the id the AI Loop shows for this teach run.
+    private static string? TeachSession(TeachJournal? journal) =>
+        journal is null ? null : Path.GetFileName(Path.GetDirectoryName(Path.GetFullPath(journal.FilePath)));
+
     public const string IssuesUrl = "https://github.com/Azure-Samples/Legacy-Modernization-Agents/issues/new";
 
     private static readonly string[] Categories = ["dialect-rule", "source-error", "not-cobol", "missing-copybook", "parser-gap"];
@@ -174,7 +179,9 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
 
                 journal?.Decision("sent");
 
-                client ??= ai.CreateClient();
+                client ??= options.UsageLog is { } usageLog
+                    ? usageLog.Wrap(Helpers.AiUsageLog.Teach, TeachSession(journal), "ParserTeachAgent", ai.Model, ai.CreateClient())
+                    : ai.CreateClient();
                 agent ??= new ParserTeachAgent(client, NullLogger<ParserTeachAgent>.Instance, ai.Model);
                 TeachAnswer answer;
                 try

@@ -1,6 +1,6 @@
 # Portal
 
-**Last updated**: 2026-11-18
+**Last updated**: 2026-11-30
 
 `./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028. Related deep dives: [Estate Mission Control and the AI Loop](estate-mission-control.md), [Ask the Report](ask-the-report.md), [Dependency Health and Semantic Flow Explorer](dependency-health-and-flow-explorer.md).
 
@@ -12,6 +12,7 @@
 | 🏗️ Architecture | The REKT graph as layers, components, a technology map, dependencies, modules and reachability |
 | 🛰 Estate Mission Control | The whole estate as one graph, and the carve-out plan |
 | 🔁 AI Loop | Model calls, retries, fallbacks and quality gates per run |
+| 📊 Token usage | Tokens the AI provider reported, per run, per agent and per hour, day or week |
 | 🧭 Modernization Intelligence | Measured facts per program from the parse, each with its source |
 | 🌳 AST Explorer | What the parser recovered for one program, next to its source |
 | 🎯 Convert Programs | Choose programs and get the conversion command |
@@ -78,6 +79,28 @@ Shown here with the public IBM Bank-of-Z sample in `source/`.
 **Stage slice:** the programs to convert, what they also need, what is missing from `source/`, and the command to run.
 
 ![Estate Mission Control staged slice with convert-only command](images/estate-mission-control-slice.png)
+
+## Token usage
+
+The **📊 Token usage** tab shows how many tokens the AI provider reported, so you can see what a run, an agent or a day of work used. It only shows counts the provider sent back; nothing is estimated.
+
+- **Cards**: total tokens (input and output), calls and how many of them reported a count, tokens read from the provider's cache, reasoning tokens, and, for GitHub Copilot, premium requests and AI credits when Copilot reports them.
+- **Chart**: input and output tokens per hour (last 48 hours), day (last 30 days) or week (last 12 weeks, starting Monday), in your browser's time zone. Hover a bar for the numbers. An orange mark under a bar means some calls in it had no count.
+- **Runs**: one row per conversion run, teach-parser session, chat or Prompt Studio, with status, language, models, calls and tokens. Click a row to show only that run's agents and chart.
+- **Agents**: calls, input, output and total tokens, and the mean, median (p50), p95 and largest tokens per call, over the calls that reported a count.
+- **Period**: last 24 hours, 7 days, 30 days, 90 days or all time. The page refreshes itself every 15 seconds while a run is in progress.
+
+**Calls without a count.** Calls recorded before this version have no token count: the app did not save the GitHub Copilot usage event then. Those calls are listed apart, never counted as zero, and the banner shows their text size in characters (not tokens).
+
+**Where the numbers come from.** Every model call writes an `llm_call` line to `output/.metrics/<runId>.jsonl` with `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `cost` and `nanoAiu`; a field is `null` when the provider did not report it.
+
+- GitHub Copilot sends one usage event per model call; the app adds up the events of one request. `cost` is the Copilot premium-request multiplier. `nanoAiu` is the billed AI units in nano units, shown as AI credits (`nanoAiu / 1,000,000,000`).
+- Azure OpenAI reports input, output, cached and reasoning tokens. It has no cost or AI credits.
+- Calls made outside a conversion run (teach-parser, portal and MCP chat, Prompt Studio) go to `output/.metrics/usage/<source>.jsonl`. The AI Loop does not list them as runs.
+
+API: `GET /api/token-usage?window=24h|7d|30d|90d|all&runId=<id>&tzOffsetMinutes=<minutes east of UTC>` (default `7d`). The window limits the totals and tables; the chart always covers its own range.
+
+The Docker portal mounts only `Data`, `Logs` and `Config`, so it does not see `output/.metrics`; run the portal with `./doctor.sh portal` to see token usage (the AI Loop has the same limit).
 
 ## AST Explorer
 
@@ -150,6 +173,7 @@ Add `--dry-run` to see what would be converted without calling a model. Running 
 - ✅ **AST Explorer** — the parse tree of one program beside its source ([details](#ast-explorer))
 - ✅ **Convert Programs** — choose programs by parse fidelity and call closure, and get the `convert-only` command ([details](#convert-programs))
 - ✅ **AI Loop** — per-run model calls, retries, fallbacks, stages and quality gates ([details](estate-mission-control.md#ai-loop))
+- ✅ **Token usage** — reported tokens per run, agent, hour, day and week ([details](#token-usage))
 
 ## Three-Panel Portal UI
 
