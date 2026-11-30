@@ -77,6 +77,7 @@ public static class BlockCategories
 public sealed record ConversionAssumption(
     string Kind, string Key, string What, string? Where, string Assumption)
 {
+    public string Title => AssumptionKinds.Title(Kind);
     public string? Boundary { get; init; }
     public string? BoundaryMethod { get; init; }
     public string? Operation { get; init; }

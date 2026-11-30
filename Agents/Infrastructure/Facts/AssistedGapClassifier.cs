@@ -285,6 +285,19 @@ public static class AssistedGapClassifier
         var assumptions = statements.Select(statement =>
         {
             var kind = statement.Kind == "EXEC_SQL" ? "SQL" : "CICS";
+            // LINK/XCTL to a named program is a call edge (judged as a callee); only a data-name target is unknown.
+            if (statement.Kind == "EXEC_CICS" && statement.Operation.ToUpperInvariant() is "LINK" or "XCTL")
+            {
+                var target = Regex.Match(statement.Text, @"PROGRAM\s*\(\s*(['""]?)([\w#@$-]+)\1\s*\)", RegexOptions.IgnoreCase);
+                if (!target.Success || target.Groups[1].Value.Length > 0
+                    || ctx.DirectCallees.Contains(target.Groups[2].Value, StringComparer.OrdinalIgnoreCase))
+                    return null;
+                var name = target.Groups[2].Value.ToUpperInvariant();
+                var linkSites = ctx.Sites.Statement(kind, statement.Text).ToList();
+                return Boundary(ctx, AssumptionKinds.DynamicCall, $"dynamic:{name}",
+                    $"EXEC CICS {statement.Operation.ToUpperInvariant()} PROGRAM({name}) — the program to call is only known at run time.",
+                    linkSites, linkSites.FirstOrDefault()?.Text ?? $"EXEC CICS {statement.Text}", issue);
+            }
             var sites = ctx.Sites.Statement(kind, statement.Text).ToList();
             if (sites.Count == 0 && statement.Line > 0)
                 sites = ctx.Sites.Sites.Where(s => s.Kind == kind && s.Verb == statement.Operation.ToUpperInvariant()).ToList();
@@ -306,8 +319,8 @@ public static class AssistedGapClassifier
             var key = $"cics:{statement.Operation.ToUpperInvariant()}" + (first.Length > 0 && !first.Contains('(') ? ":" + first : "");
             return Boundary(ctx, AssumptionKinds.PlatformOperation, key,
                 $"EXEC CICS {statement.Operation} ({Shorten(text)}) is valid CICS that the parser does not map yet.", sites, text, issue);
-        }).ToArray();
-        return AssistedFinding.Of(assumptions);
+        }).OfType<ConversionAssumption>().ToArray();
+        return assumptions.Length == 0 ? AssistedFinding.Follows : AssistedFinding.Of(assumptions);
     }
 
     private static AssistedFinding ParserDiagnostic(AssistedProgramContext ctx, string diagnostic, string issue)
