@@ -17,6 +17,11 @@ eval "$(sed -n \
     -e '/^restore_unowned_config_keys()/,/^}/p' \
     -e '/^ensure_neo4j_container()/,/^}/p' \
     -e '/^prepare_bind_directories()/,/^}/p' \
+    -e '/^conversion_lock_file()/,/^}/p' \
+    -e '/^conversion_lock_holder()/,/^}/p' \
+    -e '/^release_conversion_lock()/,/^}/p' \
+    -e '/^conversion_process_checkout()/,/^}/p' \
+    -e '/^guard_concurrent_run()/,/^}/p' \
     "$REPO_ROOT/doctor.sh")"
 # shellcheck source=../lib/ports.sh
 source "$REPO_ROOT/tools/lib/ports.sh"
@@ -142,6 +147,68 @@ else
     fail "setup creates runtime bind directories but never replaces repository-provided ones"
 fi
 rm -rf "$mount_dir"
+
+# Concurrent-run guard: only a conversion in the same checkout blocks one; each git
+# worktree has its own output folder.
+guard_dir="$(cd "$(mktemp -d)" && pwd -P)"
+mkdir -p "$guard_dir/this/bin/Debug/net10.0" "$guard_dir/other/bin/Debug/net10.0"
+guard_in() {
+    (
+        REPO_ROOT="$1"
+        RED="" NC=""
+        guard_concurrent_run
+    ) >"$guard_dir/guard.log" 2>&1
+}
+# Stands in for a conversion: a process whose command line carries the CLI assembly and
+# --source, started in a checkout root as doctor.sh and the portal do.
+start_fake_process() {
+    printf 'sleep 60;\n' >"$2"
+    (cd "$1" && exec perl "$2" --source "$1/source") &
+    fake_pid=$!
+    for _ in $(seq 1 25); do
+        [[ "$(ps -o args= -p "$fake_pid" 2>/dev/null)" == *"$2"* ]] && break
+        sleep 0.2
+    done
+}
+
+if command -v perl >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
+    start_fake_process "$guard_dir/other" "$guard_dir/other/bin/Debug/net10.0/CobolToQuarkusMigration.dll"
+    if guard_in "$guard_dir/this"; then
+        pass "run guard ignores a conversion in another checkout"
+    else
+        fail "run guard ignores a conversion in another checkout"
+    fi
+    if ! guard_in "$guard_dir/other" && grep -q "PID $fake_pid" "$guard_dir/guard.log"; then
+        pass "run guard blocks a conversion in the same checkout and names its PID"
+    else
+        fail "run guard blocks a conversion in the same checkout and names its PID"
+    fi
+    kill "$fake_pid" 2>/dev/null || true
+    wait "$fake_pid" 2>/dev/null || true
+
+    start_fake_process "$guard_dir/this" "$guard_dir/this/doctor.sh"
+    mkdir -p "$guard_dir/this/output"
+    echo "$fake_pid" >"$guard_dir/this/output/.migration.lock"
+    if ! guard_in "$guard_dir/this" && grep -q "doctor.sh PID $fake_pid" "$guard_dir/guard.log"; then
+        pass "run guard blocks while a live doctor.sh holds this checkout's lock"
+    else
+        fail "run guard blocks while a live doctor.sh holds this checkout's lock"
+    fi
+    kill "$fake_pid" 2>/dev/null || true
+    wait "$fake_pid" 2>/dev/null || true
+fi
+
+sh -c 'exit 0' &
+dead_pid=$!
+wait "$dead_pid" 2>/dev/null
+mkdir -p "$guard_dir/this/output"
+echo "$dead_pid" >"$guard_dir/this/output/.migration.lock"
+if guard_in "$guard_dir/this" && [[ ! -e "$guard_dir/this/output/.migration.lock" ]]; then
+    pass "run guard ignores a stale lock and releases its own on exit"
+else
+    fail "run guard ignores a stale lock and releases its own on exit"
+fi
+rm -rf "$guard_dir"
 
 echo ""
 if [[ $failures -gt 0 ]]; then

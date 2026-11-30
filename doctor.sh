@@ -5077,19 +5077,109 @@ validate_rekt_parse_jobs() {
 }
 
 # Two runs writing to one output directory interleave their files, and the result
-# looks like a single successful conversion.
+# looks like a single successful conversion. Each checkout (git worktree) has its own
+# output folder, so only a run in this checkout is refused; runs elsewhere are left alone.
+conversion_lock_file() {
+    echo "$REPO_ROOT/output/.migration.lock"
+}
+
+# Prints the PID recorded in the lock when it is a live doctor.sh other than this one.
+# A PID that has exited, or that now belongs to another program, is a stale lock.
+conversion_lock_holder() {
+    local lock="$1" pid command
+    [[ -f "$lock" ]] || return 0
+    pid="$(head -1 "$lock" 2>/dev/null | tr -cd '0-9')"
+    [[ -n "$pid" && "$pid" != "$$" ]] || return 0
+    kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1 || return 0
+    # Git Bash's ps has no -o; an unreadable command line counts as a live holder.
+    command="$(ps -o args= -p "$pid" 2>/dev/null)"
+    [[ -z "$command" || "$command" == *doctor.sh* ]] || return 0
+    echo "$pid"
+}
+
+release_conversion_lock() {
+    local lock
+    lock="$(conversion_lock_file)"
+    if [[ "$(head -1 "$lock" 2>/dev/null)" == "$$" ]]; then
+        rm -f "$lock"
+    fi
+}
+
+# Prints the checkout a running conversion belongs to, or nothing when it cannot be
+# told. doctor.sh and the portal both start the CLI in the checkout root, so the
+# working directory decides; otherwise the checkout of the CobolToQuarkusMigration.dll
+# on its command line (<checkout>/bin/<config>/<tfm>/).
+conversion_process_checkout() {
+    local pid="$1" dir="" args dll
+    if [[ -e "/proc/$pid/cwd" ]]; then
+        dir="$(cd "/proc/$pid/cwd" 2>/dev/null && pwd -P)"
+    fi
+    if [[ -z "$dir" ]] && command -v lsof >/dev/null 2>&1; then
+        dir="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+    fi
+    if [[ -z "$dir" ]]; then
+        args="$(ps -o args= -p "$pid" 2>/dev/null)"
+        dll="${args%%CobolToQuarkusMigration.dll*}"
+        if [[ "$dll" != "$args" && "$dll" == *" /"* ]]; then
+            dll="/${dll#* /}"
+            [[ "$dll" == */bin/* ]] && dir="${dll%/bin/*}"
+        fi
+    fi
+    [[ -n "$dir" ]] || return 0
+    (cd "$dir" 2>/dev/null && pwd -P) || echo "$dir"
+}
+
+# Refuses to start beside a conversion in this checkout, then takes the checkout's lock
+# until doctor.sh exits. The lock covers doctor.sh runs from their first step (the build
+# comes before the CLI starts); the process check covers runs started by the portal.
 guard_concurrent_run() {
+    local lock holder pid checkout blocking="" unknown=""
+    lock="$(conversion_lock_file)"
+
+    holder="$(conversion_lock_holder "$lock")"
+    if [[ -n "$holder" ]]; then
+        echo -e "${RED}❌ A migration is already running in this checkout (doctor.sh PID $holder).${NC}"
+        echo -e "   Checkout: $REPO_ROOT (lock: $lock)"
+        echo -e "   Two runs share one output folder and overwrite each other's files."
+        echo -e "   Wait for it to finish, or stop it, then retry. Runs in other checkouts are not affected."
+        return 1
+    fi
+    [[ -f "$lock" ]] && rm -f "$lock"
+
     # Matches a conversion, which always carries --source. The same assembly also runs
     # persistently as the MCP server and for short-lived subcommands; neither writes to
     # the output folder, and treating them as a run would block every conversion.
-    local running
-    running=$(pgrep -f "CobolToQuarkusMigration.dll .*--source" 2>/dev/null | wc -l | tr -d ' ')
-    if [[ "${running:-0}" -gt 0 ]]; then
-        echo -e "${RED}❌ A migration is already running ($running process(es)).${NC}"
+    for pid in $(pgrep -f "CobolToQuarkusMigration.dll .*--source" 2>/dev/null); do
+        checkout="$(conversion_process_checkout "$pid")"
+        if [[ -z "$checkout" ]]; then
+            unknown="$unknown $pid"
+        elif [[ "$checkout" == "$REPO_ROOT" ]]; then
+            blocking="$blocking $pid"
+        fi
+    done
+    if [[ -n "$blocking$unknown" ]]; then
+        if [[ -n "$blocking" ]]; then
+            echo -e "${RED}❌ A migration is already running in this checkout (PID${blocking}).${NC}"
+            echo -e "   Checkout: $REPO_ROOT"
+        else
+            echo -e "${RED}❌ A migration is already running (PID${unknown}), and its checkout could not be read.${NC}"
+            echo -e "   It may be writing to this checkout's output folder: $REPO_ROOT/output"
+        fi
         echo -e "   Two runs share one output folder and overwrite each other's files."
-        echo -e "   Wait for it to finish, or stop it, then retry."
+        echo -e "   Wait for it to finish, or stop it, then retry. Runs in other checkouts are not affected."
         return 1
     fi
+
+    mkdir -p "$(dirname "$lock")" 2>/dev/null
+    if ! (set -o noclobber; printf '%s\n' "$$" >"$lock") 2>/dev/null; then
+        holder="$(conversion_lock_holder "$lock")"
+        if [[ -n "$holder" ]]; then
+            echo -e "${RED}❌ A migration started in this checkout at the same moment (doctor.sh PID $holder).${NC}"
+            echo -e "   Checkout: $REPO_ROOT (lock: $lock)"
+            return 1
+        fi
+    fi
+    trap release_conversion_lock EXIT
     return 0
 }
 
