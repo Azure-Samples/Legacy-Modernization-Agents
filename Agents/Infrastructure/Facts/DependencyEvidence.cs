@@ -104,10 +104,15 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         IReadOnlyList<CobolFile> files, string sourceRoot, DependencyMap? reusedMap = null) =>
         RequireVerified(files, sourceRoot, reusedMap, ProgramSourceCatalog.FromStagingDirectory(sourceRoot));
 
+    // accept lets assisted mode pass issues the planner recorded as explicit assumptions; accepted issues do
+    // not stop the remaining checks, so a hidden hard block still surfaces. Null keeps strict behaviour.
     internal DependencyMap RequireVerified(
-        IReadOnlyList<CobolFile> files, string sourceRoot, DependencyMap? reusedMap, ProgramSourceCatalog catalog)
+        IReadOnlyList<CobolFile> files, string sourceRoot, DependencyMap? reusedMap, ProgramSourceCatalog catalog,
+        Func<string, bool>? accept = null, ICollection<string>? accepted = null)
     {
+        accept ??= AssistedConversionScope.Accepts;
         var issues = new List<string>();
+        bool Rejected(int from) => issues.Skip(from).Any(issue => accept is null || !accept(issue));
         var map = new DependencyMap();
         var copyContexts = new List<(string Program, DependencyDefinition Definition)>();
         foreach (var file in files.Where(file => SourceTypeRegistry.IsCobolProgram(file.FileName)))
@@ -124,10 +129,16 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
 
                 var startIssues = issues.Count;
                 Validate(evidence, identity, file.FilePath, issues);
-                if (issues.Count != startIssues) continue;
+                if (Rejected(startIssues)) continue;
 
                 using var producer = NativeProducer.Use(NativeProducer.OfEvidence(evidence.Producer)!);
-                var tree = ReadExportTree(evidence.ExportPath, identity, requireIdentity: true);
+                // With an accept hook, export diagnostics become issues (classified like the evidence's own)
+                // instead of stopping every later check for this program.
+                var exportDiagnostics = accept is null ? null : new List<string>();
+                var tree = ReadExportTree(evidence.ExportPath, identity, requireIdentity: true, exportDiagnostics);
+                foreach (var diagnostic in (exportDiagnostics ?? []).Distinct(StringComparer.Ordinal))
+                    if (!evidence.UnresolvedDiagnostics.Contains("native:" + diagnostic, StringComparer.Ordinal))
+                        issues.Add($"{identity}: unresolved dependency: native:{diagnostic}");
                 var export = tree.Direct;
                 FindContradictions(file.FilePath, identity, export,
                     tree.RuntimeRequirements.Where(requirement => requirement.Program == identity).ToArray(), issues);
@@ -158,7 +169,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                             && SameTarget(definition.Name, edge.Name)))
                         issues.Add($"{identity}: resolved {definition.Kind} {definition.Name} is absent from the bound parser export.");
                 }
-                if (issues.Count == startIssues)
+                if (!Rejected(startIssues))
                 {
                     copyContexts.AddRange(evidence.Definitions.Where(definition => definition.Kind == "COPY")
                         .Select(definition => (identity, definition)));
@@ -195,6 +206,13 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 || !CopyUsage(map).SequenceEqual(CopyUsage(reusedMap), StringComparer.OrdinalIgnoreCase)
                 || !RuntimeRequirements(map).SequenceEqual(RuntimeRequirements(reusedMap), StringComparer.Ordinal))
                 issues.Add("Reused dependency map differs from the current hash-verified parser export; regenerate the map.");
+        }
+        if (accept is not null)
+        {
+            var assumed = issues.Where(accept).ToList();
+            foreach (var issue in assumed) accepted?.Add(issue);
+            issues.RemoveAll(issue => accept(issue));
+            map.EvidenceDiagnostics.AddRange(assumed.Select(issue => "Accepted as an explicit assumption: " + issue));
         }
         if (issues.Count > 0)
             throw new InvalidDataException("Required REKT dependency evidence rejected before model conversion:\n- "
@@ -300,10 +318,16 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             || snapshot.OriginalSourcePath != evidence.OriginalSourcePath
             || snapshot.OriginalSourceSha256 != evidence.OriginalSourceSha256
             || snapshot.ExportPath != evidence.ExportPath || snapshot.ExportSha256 != evidence.ExportSha256
-            || snapshot.PlaceholderContaminated != false || snapshot.UnresolvedDiagnostics.Count > 0
-            || RequiredKinds.Any(kind => !snapshot.Coverage.TryGetValue(kind, out var status) || status != "complete")
+            || snapshot.PlaceholderContaminated != false
             || !DefinitionKeys(snapshot).SequenceEqual(DefinitionKeys(evidence), StringComparer.OrdinalIgnoreCase))
             issues.Add($"{identity}: existing program facts are stale or lack matching dependency evidence; regenerate facts from the current verified inputs.");
+        else if (!snapshot.UnresolvedDiagnostics.SequenceEqual(evidence.UnresolvedDiagnostics, StringComparer.Ordinal)
+            || RequiredKinds.Any(kind => snapshot.Coverage.GetValueOrDefault(kind) != evidence.Coverage.GetValueOrDefault(kind)))
+            issues.Add($"{identity}: existing program facts are stale or lack matching dependency evidence; regenerate facts from the current verified inputs.");
+        // Facts that faithfully copy the evidence's own gaps are not stale; the gaps are judged on the evidence.
+        else if (snapshot.UnresolvedDiagnostics.Count > 0
+            || RequiredKinds.Any(kind => !snapshot.Coverage.TryGetValue(kind, out var status) || status != "complete"))
+            issues.Add($"{identity}: existing program facts carry the same unresolved dependency gaps as the evidence.");
         var copies = export.Where(edge => edge.Kind == "COPY").Select(edge => edge.Name);
         var calls = export.Where(edge => edge.Kind == "CALL")
             .Select(edge => ResolveCallTarget(edge.Name, evidence, sourceRoot, catalog));
@@ -596,7 +620,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         IReadOnlyList<RuntimeImplementationRequirement> RuntimeRequirements,
         IReadOnlyList<JsonElement> DerivedInputs);
 
-    private static ExportTree ReadExportTree(string path, string identity, bool requireIdentity)
+    private static ExportTree ReadExportTree(string path, string identity, bool requireIdentity, List<string>? diagnosticSink = null)
     {
         using var document = JsonDocument.Parse(File.ReadAllText(path));
         if (requireIdentity && (!document.RootElement.TryGetProperty("callTarget", out var rootTarget)
@@ -623,7 +647,11 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 throw new InvalidDataException("unrecognized dependency export node.");
             if (node.TryGetProperty("dependencyDiagnostics", out var diagnostics)
                 && (diagnostics.ValueKind != JsonValueKind.Array || diagnostics.GetArrayLength() > 0))
-                throw new InvalidDataException($"unresolved parser dependency diagnostics at depth {depth}: {diagnostics}");
+            {
+                if (diagnosticSink is null || diagnostics.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException($"unresolved parser dependency diagnostics at depth {depth}: {diagnostics}");
+                diagnosticSink.AddRange(diagnostics.EnumerateArray().Select(d => d.ToString()));
+            }
             if (node.TryGetProperty("dependencyDerivedInputs", out var derived))
             {
                 if (derived.ValueKind != JsonValueKind.Array)

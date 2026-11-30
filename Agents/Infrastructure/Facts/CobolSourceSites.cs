@@ -1,0 +1,135 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace CobolToQuarkusMigration.Agents.Infrastructure.Facts;
+
+public sealed record CobolSite(string Kind, string Verb, int StartLine, int EndLine, string Text)
+{
+    public int Lines => EndLine - StartLine + 1;
+}
+
+// A light, read-only scan of one COBOL source used only to point at the lines an assumption
+// touches. It is not a parser: the gate decides labels from parser evidence, never from this.
+public sealed class CobolSourceSites
+{
+    private static readonly Regex ExecStart = new(@"\bEXEC\s+(CICS|SQL)\b", RegexOptions.IgnoreCase);
+    private static readonly Regex ExecEnd = new(@"\bEND-EXEC\b", RegexOptions.IgnoreCase);
+    private static readonly Regex Call = new(@"\bCALL\s+(?:'([^']+)'|""([^""]+)""|([A-Z0-9][A-Z0-9-]*))", RegexOptions.IgnoreCase);
+    private static readonly Regex Procedure = new(@"\bPROCEDURE\s+DIVISION\b", RegexOptions.IgnoreCase);
+    private static readonly Regex DataEntry = new(
+        @"^\s*(?:0?[1-9]|[1-4][0-9]|77)\s+([A-Z0-9][A-Z0-9-]*)\b(.*)$", RegexOptions.IgnoreCase);
+    private static readonly Regex Pic = new(@"\bPIC(?:TURE)?\s+(?:IS\s+)?(\S+)(\s+(?:COMP(?:UTATIONAL)?(?:-\d)?|BINARY|PACKED-DECIMAL))?", RegexOptions.IgnoreCase);
+
+    public string FileName { get; }
+    public IReadOnlyList<CobolSite> Sites { get; }
+    public int ProcedureLines { get; }
+    public IReadOnlyDictionary<string, string?> DataNames { get; }
+
+    private CobolSourceSites(string fileName, IReadOnlyList<CobolSite> sites, int procedureLines,
+        IReadOnlyDictionary<string, string?> dataNames)
+    {
+        FileName = fileName;
+        Sites = sites;
+        ProcedureLines = procedureLines;
+        DataNames = dataNames;
+    }
+
+    public static CobolSourceSites Empty(string fileName) =>
+        new(fileName, [], 0, new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase));
+
+    public static CobolSourceSites Read(string path, IEnumerable<string>? copybooks = null)
+    {
+        if (!File.Exists(path)) return Empty(Path.GetFileName(path));
+        var code = CodeLines(File.ReadAllLines(path, Encoding.Latin1));
+        var sites = new List<CobolSite>();
+        var procedureStart = code.FindIndex(line => Procedure.IsMatch(line));
+        var procedureLines = procedureStart < 0 ? 0
+            : code.Skip(procedureStart + 1).Count(line => !string.IsNullOrWhiteSpace(line));
+
+        for (var i = 0; i < code.Count; i++)
+        {
+            var start = ExecStart.Match(code[i]);
+            if (start.Success)
+            {
+                var text = new StringBuilder(code[i][start.Index..]);
+                var end = i;
+                while (!ExecEnd.IsMatch(code[end]) && end + 1 < code.Count)
+                {
+                    end++;
+                    text.Append(' ').Append(code[end]);
+                }
+                var normalized = Regex.Replace(ExecEnd.Replace(text.ToString(), ""), @"\s+", " ").Trim();
+                var body = Regex.Replace(normalized, @"^EXEC\s+\S+\s*", "", RegexOptions.IgnoreCase);
+                var verb = body.Split(' ', 2)[0].ToUpperInvariant();
+                sites.Add(new(start.Groups[1].Value.ToUpperInvariant(), verb, i + 1, end + 1, normalized));
+                i = end;
+                continue;
+            }
+            if (procedureStart >= 0 && i > procedureStart)
+                foreach (Match call in Call.Matches(code[i]))
+                {
+                    var literal = call.Groups[1].Success ? call.Groups[1].Value
+                        : call.Groups[2].Success ? call.Groups[2].Value : null;
+                    sites.Add(new(literal is null ? "CALL-DYNAMIC" : "CALL",
+                        (literal ?? call.Groups[3].Value).ToUpperInvariant(), i + 1, i + 1, code[i].Trim()));
+                }
+        }
+
+        var data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        void AddData(IEnumerable<string> lines)
+        {
+            foreach (var line in lines)
+            {
+                var entry = DataEntry.Match(line);
+                if (!entry.Success || entry.Groups[1].Value.Equals("FILLER", StringComparison.OrdinalIgnoreCase)) continue;
+                var pic = Pic.Match(entry.Groups[2].Value);
+                data.TryAdd(entry.Groups[1].Value,
+                    pic.Success ? ("PIC " + pic.Groups[1].Value.TrimEnd('.') + pic.Groups[2].Value.TrimEnd('.')).Trim() : null);
+            }
+        }
+        AddData(procedureStart < 0 ? code : code.Take(procedureStart));
+        foreach (var copybook in copybooks ?? [])
+            if (File.Exists(copybook)) AddData(CodeLines(File.ReadAllLines(copybook, Encoding.Latin1)));
+
+        return new(Path.GetFileName(path), sites, procedureLines, data);
+    }
+
+    // Fixed-format reference text: columns 8-72, with comment and debug lines dropped.
+    private static List<string> CodeLines(string[] lines) => lines.Select(line =>
+        line.Length > 6 && line[6] is '*' or '/' ? ""
+        : line.Length > 7 ? line[7..Math.Min(line.Length, 72)]
+        : "").ToList();
+
+    public IEnumerable<CobolSite> Cics(string verb, string? operand = null)
+    {
+        var byVerb = Sites.Where(site => site.Kind == "CICS" && site.Verb == verb.ToUpperInvariant()).ToList();
+        if (operand is null) return byVerb;
+        var withOperand = byVerb.Where(site => Mentions(site.Text, operand)).ToList();
+        return withOperand.Count > 0 ? withOperand : byVerb;
+    }
+
+    public IEnumerable<CobolSite> Sql(string? verb = null, string? table = null) =>
+        Sites.Where(site => site.Kind == "SQL"
+            && (verb is null || site.Verb == verb.ToUpperInvariant())
+            && (table is null || Mentions(site.Text, table)));
+
+    public IEnumerable<CobolSite> CallsTo(string target) =>
+        Sites.Where(site => site.Kind == "CALL" && site.Verb == target.ToUpperInvariant()
+            || site.Kind == "CICS" && site.Verb is "LINK" or "XCTL" or "RUN" or "START" && Mentions(site.Text, target));
+
+    public IEnumerable<CobolSite> DynamicCalls(string identifier) =>
+        Sites.Where(site => site.Kind == "CALL-DYNAMIC" && site.Verb == identifier.ToUpperInvariant());
+
+    // Finds the site that holds a statement the parser recorded, by the start of its text.
+    public IEnumerable<CobolSite> Statement(string kind, string sourceText)
+    {
+        var wanted = Regex.Replace(sourceText, @"\s+", " ").Trim();
+        if (wanted.Length > 40) wanted = wanted[..40];
+        return Sites.Where(site => site.Kind == kind
+            && Regex.Replace(site.Text, @"^EXEC\s+\S+\s*", "", RegexOptions.IgnoreCase)
+                .StartsWith(wanted, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool Mentions(string text, string word) =>
+        Regex.IsMatch(text, $@"(?<![A-Z0-9-]){Regex.Escape(word)}(?![A-Z0-9-])", RegexOptions.IgnoreCase);
+}
