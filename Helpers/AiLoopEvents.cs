@@ -82,7 +82,27 @@ public static class AiLoopEvents
             Mode = mode,
             TargetLanguage = targetLanguage,
             OutputFolder = RelativeToRepo(outputFolder),
+            ParserEvidence = ParserEvidence(),
         });
+    }
+
+    // The parse marker doctor.sh writes into the facts folder: which parser wrote the evidence this run reads, and when.
+    private static object? ParserEvidence()
+    {
+        try
+        {
+            var root = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+            var marker = new FileInfo(Path.Join(ConversionEligibility.FactsDirectory(root), ".work", "parser-engine"));
+            if (!marker.Exists || marker.Length > 64) return null;
+            var engine = File.ReadAllText(marker.FullName).Trim();
+            return engine is "starforge" or "rekt"
+                ? new { Engine = engine, WrittenAt = marker.LastWriteTimeUtc.ToString("o") }
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     public static void Finished(int runId, string status, DateTime startedUtc, string? reason = null,

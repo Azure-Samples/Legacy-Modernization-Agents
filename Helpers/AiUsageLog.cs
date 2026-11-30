@@ -6,7 +6,8 @@ using Microsoft.Extensions.AI;
 namespace CobolToQuarkusMigration.Helpers;
 
 // Model calls made outside a conversion run (teach-parser, portal chat, Prompt Studio). They live in a
-// subfolder because the AI Loop lists every output/.metrics/*.jsonl as a conversion run.
+// subfolder because the AI Loop lists every output/.metrics/*.jsonl as a conversion run. RecordAsync also
+// writes an llm_request_started line first, so the AI Loop can show a call as running. Metadata only.
 public sealed partial class AiUsageLog(string metricsFolder)
 {
     public const string Folder = "usage";
@@ -31,16 +32,19 @@ public sealed partial class AiUsageLog(string metricsFolder)
     private static partial Regex SourcePattern();
 
     public void Record(string source, string? session, string agent, string provider, string model, long durationMs,
-        bool success, int promptChars, int responseChars, UsageDetails? usage, string? error = null, bool cancelled = false)
+        bool success, int promptChars, int responseChars, UsageDetails? usage, string? error = null, bool cancelled = false,
+        string? requestId = null, string? endpoint = null)
     {
         if (!SourcePattern().IsMatch(source)) throw new ArgumentException($"Invalid usage source '{source}'.", nameof(source));
         var reported = LlmUsage.From(usage);
-        var line = JsonSerializer.Serialize(new
+        Append(source, JsonSerializer.Serialize(new
         {
             Ts = DateTime.UtcNow.ToString("o"),
             Event = AiLoopEvents.LlmCall,
             Source = source,
             Session = session,
+            RequestId = requestId,
+            Endpoint = endpoint,
             Outcome = cancelled ? "cancelled" : success ? "succeeded" : "failed",
             Agent = agent,
             Provider = provider,
@@ -57,7 +61,30 @@ public sealed partial class AiUsageLog(string metricsFolder)
             reported.Cost,
             reported.NanoAiu,
             Error = error?.Split(':', 2)[0],
-        }, Json);
+        }, Json));
+    }
+
+    public string RequestStarted(string source, string? session, string agent, string provider, string model, string? endpoint)
+    {
+        if (!SourcePattern().IsMatch(source)) throw new ArgumentException($"Invalid usage source '{source}'.", nameof(source));
+        var requestId = Guid.NewGuid().ToString("N");
+        Append(source, JsonSerializer.Serialize(new
+        {
+            Ts = DateTime.UtcNow.ToString("o"),
+            Event = AiLoopEvents.LlmRequestStarted,
+            Source = source,
+            Session = session,
+            RequestId = requestId,
+            Endpoint = endpoint,
+            Agent = agent,
+            Provider = provider,
+            Model = model,
+        }, Json));
+        return requestId;
+    }
+
+    private void Append(string source, string line)
+    {
         try
         {
             var path = FilePath(source);
@@ -71,22 +98,26 @@ public sealed partial class AiUsageLog(string metricsFolder)
         }
     }
 
+    // endpoint names the portal route (or command) the call was made for; the AI Loop groups and labels by it.
     public async Task<ChatResponse> RecordAsync(string source, string? session, string agent, string model, IChatClient client,
-        IList<Microsoft.Extensions.AI.ChatMessage> messages, ChatOptions? options, CancellationToken cancellationToken = default)
+        IList<Microsoft.Extensions.AI.ChatMessage> messages, ChatOptions? options, CancellationToken cancellationToken = default,
+        string? endpoint = null)
     {
         var promptChars = messages.Sum(m => m.Text?.Length ?? 0);
+        var provider = ProviderOf(client);
+        var requestId = RequestStarted(source, session, agent, provider, model, endpoint);
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             var response = await client.GetResponseAsync(messages, options, cancellationToken);
-            Record(source, session, agent, ProviderOf(client), model, stopwatch.ElapsedMilliseconds, true, promptChars,
-                response.Text?.Length ?? 0, response.Usage);
+            Record(source, session, agent, provider, model, stopwatch.ElapsedMilliseconds, true, promptChars,
+                response.Text?.Length ?? 0, response.Usage, requestId: requestId, endpoint: endpoint);
             return response;
         }
         catch (Exception ex)
         {
-            Record(source, session, agent, ProviderOf(client), model, stopwatch.ElapsedMilliseconds, false, promptChars, 0,
-                null, ex.GetType().Name, ex is OperationCanceledException);
+            Record(source, session, agent, provider, model, stopwatch.ElapsedMilliseconds, false, promptChars, 0,
+                null, ex.GetType().Name, ex is OperationCanceledException, requestId, endpoint);
             throw;
         }
     }

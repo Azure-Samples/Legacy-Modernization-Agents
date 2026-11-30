@@ -5566,7 +5566,8 @@ app.MapPost("/api/prompts/enhance-all", async () =>
 				var aiResponse = await CobolToQuarkusMigration.Helpers.AiUsageLog.ForRepository(RepositoryRoot.Resolve()).RecordAsync(
 					CobolToQuarkusMigration.Helpers.AiUsageLog.PromptStudio, null, "PromptEnhancer", aiModelUsed ?? "unknown", aiClient,
 					new[] { new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.User, aiRequestSb.ToString()) },
-					new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = configMaxOutputTokens });
+					new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = configMaxOutputTokens },
+					endpoint: "POST /api/prompts/enhance-all");
 
 				var content = aiResponse.Text ?? "";
 				Console.WriteLine($"🔍 AI response: {content.Length} chars");
@@ -5823,7 +5824,8 @@ Return ONLY a JSON object (no markdown fences):
 			var aiResponse = await CobolToQuarkusMigration.Helpers.AiUsageLog.ForRepository(RepositoryRoot.Resolve()).RecordAsync(
 				CobolToQuarkusMigration.Helpers.AiUsageLog.PromptStudio, null, "PromptScorer", scoreModelUsed ?? "unknown", scoreClient!,
 				new[] { new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.User, scorePrompt) },
-				new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = 2000 });
+				new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = 2000 },
+				endpoint: "POST /api/prompts/score/{promptId}");
 
 			var aiContent = aiResponse.Text ?? "";
 

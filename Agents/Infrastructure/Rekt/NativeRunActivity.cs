@@ -132,6 +132,47 @@ public static class NativeRunActivity
         Write(path, data);
     });
 
+    // Which parser ran and with which taught rules; the portal's AI Loop shows it with the parse.
+    // Only the rules file name and its rule counts are kept, never the rules or any source.
+    public static void Parser(string path, string engine, IReadOnlyList<string> estates, string? rulesFile)
+    {
+        int? rules = null, notProgramRules = null;
+        if (rulesFile is not null && File.Exists(rulesFile))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(rulesFile));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("rules", out var list) && list.ValueKind == JsonValueKind.Array)
+                {
+                    rules = list.GetArrayLength();
+                    notProgramRules = list.EnumerateArray().Count(rule => rule.ValueKind == JsonValueKind.Object
+                        && rule.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String
+                        && kind.GetString() == "notProgram");
+                }
+            }
+            catch (JsonException)
+            {
+                // Starforge rejects an unreadable rules file itself; the journal just leaves the counts unrecorded.
+            }
+        }
+        Locked(path, () =>
+        {
+            var data = Load(path);
+            data["updatedAt"] = PyCompat.UtcNowIso();
+            data["parser"] = new JsonObject
+            {
+                ["engine"] = engine,
+                ["inProcess"] = engine == "starforge",
+                ["estates"] = new JsonArray(estates.Distinct(StringComparer.Ordinal).Take(256).Select(e => (JsonNode?)JsonValue.Create(e)).ToArray()),
+                ["rulesFile"] = rulesFile is null ? null : Path.GetFileName(rulesFile),
+                ["taughtRules"] = rules,
+                ["notProgramRules"] = notProgramRules,
+            };
+            Write(path, data);
+        });
+    }
+
     public static void Finish(string path, int? exitCode) => Locked(path, () =>
     {
         var data = Load(path);

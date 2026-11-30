@@ -91,7 +91,13 @@ public sealed record AiLoopRunDetail(
     IReadOnlyList<AiLoopLogReference>? Logs = null,
     AiLoopTelemetry? Telemetry = null,
     NativeScanProgress? Native = null,
-    TeachSession? Teach = null);
+    TeachSession? Teach = null,
+    PortalAiSession? Portal = null,
+    AiLoopParserEvidence? ParserEvidence = null);
+
+// What the conversion attempt recorded at start about the parser evidence it reads (doctor.sh's parse marker),
+// joined to the recorded parse that wrote it when one is still catalogued.
+public sealed record AiLoopParserEvidence(string Engine, DateTime? WrittenAt, string? ParseActivityId, string? ParseRunId);
 
 public sealed class AiLoopOptions
 {
@@ -183,7 +189,10 @@ public sealed partial class AiLoopReader
             if (!result.Any(r => r.RunId == historical.RunId)) result.Add(historical);
         result.AddRange(NativeActivities().Select(d => d.Summary));
         result.AddRange(TeachActivities().Select(d => d.Summary));
-        return result.OrderByDescending(r => r.LastEventAt ?? r.FinishedAt ?? r.StartedAt).ThenByDescending(r => r.RunId)
+        result.AddRange((await PortalAiActivitiesAsync(options, ct)).Select(d => d.Summary));
+        // Work in progress (parse, teach, conversion, portal AI call) leads the list, newest first.
+        return result.OrderByDescending(r => r.Status is "running" or "paused")
+            .ThenByDescending(r => r.LastEventAt ?? r.FinishedAt ?? r.StartedAt).ThenByDescending(r => r.RunId)
             .Skip(Math.Max(0, offset)).Take(Math.Clamp(limit ?? options.MaxRuns, 1, 201)).ToList();
     }
 
@@ -230,6 +239,9 @@ public sealed partial class AiLoopReader
         if (runId.StartsWith("teach-", StringComparison.Ordinal))
             return attemptId is null && attemptIndex is null
                 ? TeachActivities().FirstOrDefault(d => d.Summary.RunId == runId) : null;
+        if (runId.StartsWith(PortalRunPrefix, StringComparison.Ordinal))
+            return attemptId is null && attemptIndex is null
+                ? (await PortalAiActivitiesAsync(LoadOptions(out _), ct)).FirstOrDefault(d => d.Summary.RunId == runId) : null;
         var path = Path.Join(RepoRoot, MetricsFolder, runId + ".jsonl");
         if (!File.Exists(path))
         {
@@ -318,7 +330,8 @@ public sealed partial class AiLoopReader
             requests, contexts, attempts.Select(a => Summarise(runId, a, File.GetLastWriteTimeUtc(path), options,
                 ended.GetValueOrDefault(runId), !ReferenceEquals(a, attempts.Last())) with
             { AttemptIndex = attempts.IndexOf(a) }).ToList(), LogReferences(events, runId),
-            new AiLoopTelemetry(events.Count, timelineEvents.Count, contextEvents.Count, read.UnreadableLines, read.InvalidTimestamps));
+            new AiLoopTelemetry(events.Count, timelineEvents.Count, contextEvents.Count, read.UnreadableLines, read.InvalidTimestamps),
+            ParserEvidence: ParserEvidenceOf(started));
     }
 
     private static string? TimelineReason(MetricEvent e)
@@ -585,7 +598,7 @@ public sealed partial class AiLoopReader
         }).ToList();
     }
 
-    private static List<AiLoopAgentStats> AgentStats(List<MetricEvent> events)
+    private static List<AiLoopAgentStats> AgentStats(List<MetricEvent> events, bool requestStartsRecorded = false)
     {
         var byAgent = events
             .Where(e => e.Event is AiLoopEvents.LlmRequestStarted or AiLoopEvents.LlmCall or AiLoopEvents.LlmRetry or AiLoopEvents.LlmFallback)
@@ -610,7 +623,7 @@ public sealed partial class AiLoopReader
                 calls.Sum(c => c.Long("responseChars") ?? 0),
                 withTokens.Count == 0 ? null : withTokens.Sum(c => c.Long("inputTokens") ?? 0),
                 withTokens.Count == 0 ? null : withTokens.Sum(c => c.Long("outputTokens") ?? 0),
-                events.FirstOrDefault(e => e.Event == AiLoopEvents.RunStarted)?.Long("telemetryVersion") >= 2
+                requestStartsRecorded || events.FirstOrDefault(e => e.Event == AiLoopEvents.RunStarted)?.Long("telemetryVersion") >= 2
                     ? g.Count(e => e.Event == AiLoopEvents.LlmRequestStarted) : null,
                 calls.Count(c => Outcome(c) == "succeeded"),
                 calls.Count(c => Outcome(c) == "cancelled"),

@@ -37,7 +37,7 @@ test('old sticky model selection does not override newest real native activity',
   await instance.loadAndRender();
   assert.equal(instance.followLatest, true);
   assert.equal(instance.selected, 'native-abc');
-  assert.match(root.innerHTML, /Native REKT/);
+  assert.match(root.innerHTML, /Starforge parser/);
   assert.match(root.innerHTML, /Model calls: not applicable/);
   assert.match(root.innerHTML, /&lt;A&gt;.cbl/);
   assert.match(root.innerHTML, /logs\/A.log/);

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **AI Loop: portal AI calls and parser details** - Model calls made by portal endpoints (`POST /api/chat`, `POST /api/prompts/enhance-all`, `POST /api/prompts/score/{promptId}`) now appear in the AI Loop as **Portal AI** activities, running while the model works and then completed or failed, with endpoint, agent, model, timing and tokens (metadata only; the usage log gains `llm_request_started` lines with a `requestId` and `endpoint`). Parser runs are labelled **Starforge parser** and show engine, estates, programs parsed, succeeded, failed, cached, at reduced fidelity and taught as not programs, the taught rules file and the parse log; doctor records the engine, estates and rules file with the new `rekt-activity parser` step. A conversion shows which parse wrote the parser evidence it read. Running work is listed first.
+
 ### Removed
 - **Java REKT parser** - Starforge, the .NET parser in `Parser/`, is now the only COBOL parser. The `cobol-rekt` Compose service, its image (`tools/cobol-rekt/`, Java 21 and the patch set) and the REKT/Starforge comparison are removed, so `rekt-parse` needs no Docker and no Java; `rekt-full` starts only Neo4j for the graph load. `PARSER_ENGINE=rekt` or `both` from an older configuration prints a notice and parses with Starforge; any value other than `starforge` stops the command. The contracts moved from `tools/cobol-rekt/contracts/` to `contracts/`. Command names and the `output/rekt/` layout are unchanged, and evidence an older REKT parse wrote is still read. Setup prepares only the `Data`, `Logs` and `Config` bind folders. Dependency evidence now verifies the staged program instead of the Java parser's copy (`.parser-input`), which no longer exists.
 

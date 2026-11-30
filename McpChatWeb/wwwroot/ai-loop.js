@@ -66,14 +66,14 @@ class AiLoopView {
         this.get(`/api/ai-loop/runs?offset=${offset}`, controller.signal)));
       const payload = pages[0];
       if (!current()) return;
-      this.runs = pages.flatMap(p => p.runs || []).sort((a, b) => this.activityTime(b) - this.activityTime(a));
-      this.managedRuns = pages.flatMap(p => p.managedRuns || []).sort((a, b) => this.activityTime(b) - this.activityTime(a));
+      this.runs = pages.flatMap(p => p.runs || []).sort((a, b) => this.liveFirst(a, b));
+      this.managedRuns = pages.flatMap(p => p.managedRuns || []).sort((a, b) => this.liveFirst(a, b));
       this.hasMore = pages.at(-1).hasMore;
       this.nextOffset = pages.at(-1).nextOffset;
       this.pollSeconds = Math.max(1, Math.min(60, Number(payload.pollSeconds) || 5));
       if (this.followLatest) {
         const newest = this.managedRuns[0];
-        const managedIsNewest = newest && (!this.runs.length || this.activityTime(newest) > this.activityTime(this.runs[0]));
+        const managedIsNewest = newest && (!this.runs.length || this.liveFirst(newest, this.runs[0]) < 0);
         const managedId = managedIsNewest ? newest.runId : null;
         const selected = managedIsNewest ? null : this.runs[0] ? this.runKey(this.runs[0]) : null;
         if (this.managedRunId !== managedId || (!managedId && this.selected !== selected)) {
@@ -295,8 +295,13 @@ class AiLoopView {
 
   runKey(run) { return run.runId + (run.attemptId ? '~' + run.attemptId : run.attemptIndex != null ? '~@' + run.attemptIndex : ''); }
   activityTime(run) { return Date.parse(run.lastEventAt || run.finishedAt || run.completedAt || run.startedAt) || 0; }
-  kindLabel(run) { return run.activityKind === 'native-rekt' ? 'Native REKT'
+  // Work in progress (parse, teach, conversion, portal AI call) first, then newest recorded activity.
+  isLive(run) { return ['running', 'paused', 'starting'].includes(run.status); }
+  liveFirst(a, b) { return (this.isLive(b) - this.isLive(a)) || (this.activityTime(b) - this.activityTime(a)); }
+  // 'native-rekt' is the recorded kind of parser journals (kept so older records load); users see the Starforge parser.
+  kindLabel(run) { return run.activityKind === 'native-rekt' ? (run.mode === 'rekt-ingest' ? 'Graph ingest' : 'Starforge parser')
     : run.activityKind === 'teach-parser' ? 'Teach parser'
+    : run.activityKind === 'portal-ai' ? 'Portal AI'
     : run.activityKind === 'migration-history' ? 'Migration history (no telemetry)' : 'Model attempt'; }
 
   saveSelection() {
@@ -318,10 +323,11 @@ class AiLoopView {
 
   renderFreshness() {
     return `<div class="emc-dim" role="status">
-      ${this.followLatest ? 'Following newest recorded activity (native, model or managed launch)' : 'Pinned selection · newer work does not replace this history; use Follow newest to resume'}
+      ${this.followLatest ? 'Following newest recorded activity (work in progress first: parser, teach, model, portal AI or managed launch)' : 'Pinned selection · newer work does not replace this history; use Follow newest to resume'}
       · last successful refresh: ${this.esc(this.lastRefreshedAt ? this.when(this.lastRefreshedAt) : 'not yet recorded')}.
       Times shown in ${this.esc(Intl.DateTimeFormat().resolvedOptions().timeZone || 'browser local timezone')}; refresh time is not work time.
-      Native REKT scans, graph reads and other work outside an instrumented migration attempt are not model calls.</div>`;
+      Starforge parser runs, graph reads and other work outside an instrumented migration attempt are not model calls;
+      portal endpoint model calls (chat, Prompt Studio) are listed as Portal AI.</div>`;
   }
 
   renderProcessLog() {
@@ -356,7 +362,7 @@ class AiLoopView {
         <div class="emc-head">
           <div>
             <h2 class="emc-title">AI Loop</h2>
-            <div class="emc-sub">Native REKT activity, model attempts and managed launches · recorded evidence, not inferred success</div>
+            <div class="emc-sub">Starforge parser runs, teach sessions, model attempts, portal AI calls and managed launches · recorded evidence, not inferred success</div>
             <div class="emc-dim">Start conversions using the configured Mission Control or Estate Mission Control controls.</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
@@ -372,7 +378,7 @@ class AiLoopView {
                 </option>`).join('')}
               ${this.runs.map(r => `
               <option value="${this.esc(this.runKey(r))}" ${this.runKey(r) === this.selected ? 'selected' : ''}>
-                [${this.kindLabel(r)}] ${this.esc(['native-rekt', 'teach-parser'].includes(r.activityKind) ? r.activityId : 'Run ' + r.runId)}${r.attemptId ? ' · attempt ' + this.esc(r.attemptId.slice(0, 8)) : ''} · ${this.esc(r.status)}${r.telemetryAvailable === false ? ' · telemetry not recorded' : ''} · latest ${this.esc(this.when(r.lastEventAt || r.finishedAt || r.startedAt))}
+                [${this.kindLabel(r)}] ${this.esc(['native-rekt', 'teach-parser', 'portal-ai'].includes(r.activityKind) ? r.activityId : 'Run ' + r.runId)}${r.attemptId ? ' · attempt ' + this.esc(r.attemptId.slice(0, 8)) : ''} · ${this.esc(r.status)}${r.telemetryAvailable === false ? ' · telemetry not recorded' : ''} · latest ${this.esc(this.when(r.lastEventAt || r.finishedAt || r.startedAt))}
               </option>`).join('')}
             </select>
             <button class="emc-btn" data-act="refresh">↻</button>
@@ -425,6 +431,7 @@ class AiLoopView {
   renderDetail(d) {
     if (d.summary.activityKind === 'native-rekt') return this.renderNative(d);
     if (d.summary.activityKind === 'teach-parser') return this.renderTeach(d);
+    if (d.summary.activityKind === 'portal-ai') return this.renderPortal(d);
     const s = d.summary;
     const suppliedTimes = [...d.events, ...d.contextHandoffs].map(e => e.ts).filter(t => t && !isNaN(new Date(t)));
     const lastEventAt = s.lastEventAt === undefined
@@ -441,6 +448,7 @@ class AiLoopView {
         Started: ${this.esc(this.when(s.startedAt))} · finished: ${this.esc(this.when(s.finishedAt))}<br>
         Last recorded activity: ${this.esc(this.when(lastEventAt))}
         (${s.lastEventAt === undefined ? 'latest supplied record; complete telemetry metadata requires the updated backend' : 'not the polling time'}).<br>
+        ${this.parserEvidence(d.parserEvidence)}
         Request coverage: ${this.esc(s.requestCoverage || 'legacy-outcomes-only')}.
         Counts cover instrumented agent invocations, not provider-internal HTTP retries or uninstrumented tools.
         ${s.startedRequests == null ? 'Request starts and historical in-flight state were not recorded.' : ''}</div>
@@ -515,8 +523,9 @@ class AiLoopView {
       : this.nativeProgramFilter === 'dependencies' ? p.strictDependencyComplete === false : true);
     const explain = issue => `<p><strong>${this.esc(window.ConversionReadiness?.diagnosticLabel?.(issue.category) || 'Recorded dependency condition')}</strong>
       ${this.esc(issue.item || '')}<br>${this.esc(issue.reason)}<br><strong>Next:</strong> ${this.esc(issue.action)}</p>`;
-    return `<section aria-label="Native REKT activity">
-      <h3><span class="emc-badge">Native REKT</span> ${this.esc(n.recordedName || s.activityId)}</h3>
+    const ingest = s.mode === 'rekt-ingest';
+    return `<section aria-label="${ingest ? 'Graph ingest activity' : 'Starforge parser activity'}">
+      <h3><span class="emc-badge">${ingest ? 'Graph ingest' : 'Starforge parser'}</span> ${this.esc(n.recordedName || s.activityId)}</h3>
       <div class="ail-meta">Status: ${this.esc(s.status)} · started ${this.esc(this.when(s.startedAt))}
         · finished ${this.esc(this.when(s.finishedAt))}<br>
         Operation: ${this.esc(s.mode || 'native-rekt')}<br>
@@ -526,7 +535,8 @@ class AiLoopView {
         Migration database IDs and graph snapshot IDs are separate namespaces.</div>
       ${d.warning ? `<p class="emc-warn">${this.esc(d.warning)}</p>` : ''}
       ${s.failureReason ? `<p role="alert">${this.esc(s.failureReason)}</p>` : ''}
-      <p>Model calls: not applicable (native tools; no model attempt or migration is fabricated).</p>
+      ${this.renderParserInfo(n.parser, s)}
+      <p>Model calls: not applicable (parser and graph tools; no model attempt or migration is fabricated).</p>
       <div class="ail-loop-layout">
       ${this.renderLoop(d.stages, s, [], [], true)}
       <section><h3>Native stages and program progress</h3>${this.renderStages(d.stages, s)}
@@ -566,6 +576,68 @@ class AiLoopView {
       <p class="emc-dim">References only; evidence files are not opened by this viewer.</p>
       ${(d.logs || []).map(log => `<div><code>${this.esc(log.path)}</code> · ${this.esc(log.kind)} · ${log.available ? 'available' : 'not available'}</div>`).join('')}
       </details>
+      </section>`;
+  }
+
+  // Engine, estates, outcomes and taught rules of one parse; "not recorded" when an older journal lacks them.
+  renderParserInfo(p, s) {
+    if (!p) return '';
+    const engine = p.engineRecorded ? `${this.esc(p.engine)}${p.inProcess ? ' · in-process (.NET)' : ''}` : 'not recorded (journal predates parser recording)';
+    const rules = p.rulesFile ? `<code>${this.esc(p.rulesFile)}</code> · ${this.esc(p.taughtRules ?? 'unknown')} taught rule(s)
+      · ${this.esc(p.notProgramRules ?? 'unknown')} not-program rule(s)` : 'none recorded';
+    return `<div class="ail-parser" aria-label="Parser">
+      <div class="ail-meta">Parser engine: ${engine}<br>
+        Estates parsed: ${(p.estates || []).map(e => `<code>${this.esc(e)}</code>`).join(', ') || 'none recorded'}${p.estatesRecorded ? '' : ' (from program paths)'}<br>
+        Taught rules: ${rules}<br>
+        Duration: ${this.esc(s.durationMs != null ? this.dur(s.durationMs) : s.status === 'running' ? 'in progress' : 'not recorded')}
+        · <a href="/api/ai-loop/${encodeURIComponent(s.runId)}/native-log" target="_blank" rel="noopener">parse log tail</a></div>
+      <div class="emc-kpis">
+        ${this.kpi(p.parsed, 'programs parsed')}
+        ${this.kpi(p.succeeded, 'parsed with output')}
+        ${this.kpi(p.failed, 'failed', p.failed > 0)}
+        ${this.kpi(p.cached, 'cached (unchanged)')}
+        ${this.kpi(p.reducedFidelity, 'reduced fidelity', p.reducedFidelity > 0)}
+        ${this.kpi(p.notPrograms, 'not programs (taught)')}
+        ${p.running ? this.kpi(p.running, 'parsing now') : ''}
+      </div></div>`;
+  }
+
+  parserEvidence(e) {
+    if (!e) return '';
+    const engine = e.engine === 'starforge' ? 'Starforge parser' : e.engine === 'rekt' ? 'legacy REKT parser' : e.engine;
+    return `Parser evidence: ${this.esc(engine)} · parsed ${this.esc(this.when(e.writtenAt))}${e.parseActivityId
+      ? ` · parse run <code>${this.esc(e.parseActivityId)}</code>` : ' · parse run not catalogued'}.<br>`;
+  }
+
+  // Model calls made by portal endpoints (chat, Prompt Studio): metadata only, never prompts or answers.
+  renderPortal(d) {
+    const s = d.summary, p = d.portal || {}, calls = p.calls || [];
+    const tokens = p.callsWithTokens ? `${p.inputTokens} in / ${p.outputTokens} out` : 'not reported';
+    return `<section aria-label="Portal AI activity">
+      <h3><span class="emc-badge">Portal AI</span> ${this.esc(p.label || s.activityId)}</h3>
+      <div class="ail-meta">Status: ${this.esc(this.statusLabel(s.status))} · started ${this.esc(this.when(s.startedAt))}
+        · latest ${this.esc(this.when(s.lastEventAt))}<br>
+        Endpoint(s): ${(p.endpoints || []).map(e => `<code>${this.esc(e)}</code>`).join(', ') || 'not recorded (older records)'}
+        · ${p.group && /^\d{4}-\d{2}-\d{2}$/.test(p.group) ? 'calls without a session on ' + this.esc(p.group) + ' (UTC)' : 'session ' + this.esc(p.group || '')}<br>
+        Recorded in <code>${this.esc(p.recordPath || '')}</code> · metadata only: prompts, answers and source are never recorded.</div>
+      ${d.warning ? `<p class="emc-warn">${this.esc(d.warning)}</p>` : ''}
+      ${s.status === 'running' ? `<p class="ail-native-progress" role="status"><strong>${this.esc(s.currentStage || 'Waiting for the model')}</strong></p>` : ''}
+      <div class="emc-kpis">
+        ${this.kpi(this.statusLabel(s.status), 'status', ['failed', 'interrupted'].includes(s.status))}
+        ${this.kpi(s.calls, 'finished calls')}
+        ${this.kpi(s.outstandingRequests ?? 'not recorded', 'in flight / unresolved', s.outstandingRequests > 0)}
+        ${this.kpi(s.failedCalls, 'failed calls', s.failedCalls > 0)}
+        ${this.kpi(s.durationMs != null ? this.dur(s.durationMs) : 'in progress', 'model time')}
+        ${this.kpi(tokens, 'tokens')}
+      </div>
+      ${p.totalCalls > calls.length ? `<p class="emc-dim">Showing the latest ${calls.length} of ${this.esc(p.totalCalls)} calls.</p>` : ''}
+      <div data-ail-scroll="portal-calls" style="max-height:480px;overflow:auto"><table><thead><tr><th>Endpoint</th><th>Agent</th><th>Model</th><th>Status</th><th>Started / finished</th><th>Duration</th><th>Tokens in / out</th><th>Error</th></tr></thead><tbody>
+      ${calls.slice().reverse().map(c => `<tr><td><code>${this.esc(c.endpoint || 'not recorded')}</code></td><td>${this.esc(c.agent || 'unknown')}</td>
+        <td>${this.esc(c.model || 'not recorded')}</td><td>${this.esc(this.statusLabel(c.status))}</td>
+        <td>${this.esc(this.when(c.startedAt))} / ${this.esc(c.finishedAt ? this.when(c.finishedAt) : c.status === 'running' ? 'in flight' : 'not recorded')}</td>
+        <td>${this.esc(c.durationMs != null ? this.dur(c.durationMs) : '—')}</td>
+        <td>${c.inputTokens != null && c.outputTokens != null ? `${this.esc(c.inputTokens)} / ${this.esc(c.outputTokens)}` : 'not reported'}</td>
+        <td>${this.esc(c.error || '')}</td></tr>`).join('')}</tbody></table></div>
       </section>`;
   }
 
@@ -707,7 +779,7 @@ class AiLoopView {
     return `<section class="ail-loop"><svg viewBox="0 0 340 320" role="img" aria-label="${this.esc((native ? 'Recorded native stages. ' : 'Recorded conversion phases. ') + descriptions.join('. '))}">
       <circle class="ail-ring" cx="170" cy="160" r="115"></circle>${nodes}
       <text class="ail-loop-status ${['failed', 'terminated'].includes(summary.status) ? 'ail-status-failed' : ''}" x="170" y="155" text-anchor="middle">${this.esc(this.statusLabel(summary.status))}</text>
-      <text x="170" y="177" text-anchor="middle">${native ? 'Native REKT' : 'AI Loop'}</text></svg>
+      <text x="170" y="177" text-anchor="middle">${native ? 'Starforge parser' : 'AI Loop'}</text></svg>
       <div class="ail-activity" role="status" aria-live="polite"><span class="ail-activity-dot" aria-hidden="true"></span>
         ${this.esc(activity)}</div>
       ${this.renderProgress(summary.progress)}

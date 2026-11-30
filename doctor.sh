@@ -3592,6 +3592,20 @@ native_activity_stage() {
     lma_cli rekt-activity stage "$_REKT_ACTIVITY_PATH" --stage "$1"
 }
 
+# Records the parser engine, estates and taught rules file of this parse for the portal's AI Loop.
+native_activity_parser() {
+    [[ -n "${_REKT_ACTIVITY_PATH:-}" ]] || return 0
+    ensure_lma_cli || return 1
+    starforge_rules_args
+    local -a parser_args=(--engine starforge)
+    local estate
+    for estate in "$@"; do
+        parser_args+=(--estate "$estate")
+    done
+    lma_cli rekt-activity parser "$_REKT_ACTIVITY_PATH" "${parser_args[@]}" \
+        ${_STARFORGE_RULES_ARGS[@]+"${_STARFORGE_RULES_ARGS[@]}"} || echo "Warning: native parser journal update failed" >&2
+}
+
 run_native_activity() (
     # Subshell confines signal/exit traps and journal identity to this invocation.
     local operation="$1" stage="$2" implementation="$3"
@@ -3771,6 +3785,7 @@ run_rekt_parse_impl() {
         [[ -n "$_estate_key" ]] && rekt_estates+=("$_estate_key")
     done <<< "$rekt_estates_list"
     echo -e "  ${BLUE}Estates (parsed independently): ${rekt_estates[*]}${NC}"
+    native_activity_parser ${rekt_estates[@]+"${rekt_estates[@]}"}
 
     # The scan cache is keyed by basename, so duplicates are checked across all estates.
     local program_duplicates_output

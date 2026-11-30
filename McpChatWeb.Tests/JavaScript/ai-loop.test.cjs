@@ -593,3 +593,71 @@ test('teach-parser sessions show the exact text sent, the AI answer, the check a
   assert.match(html, /teach-parser share gap-expected-statement/);
   assert.equal(f.view.kindLabel(d.summary), 'Teach parser');
 });
+
+test('work in progress leads the list and is what Follow newest selects', async () => {
+  const f = fixture(url => Promise.resolve(response(isRunList(url) ? {
+    runs: [
+      { runId: '80', status: 'completed', lastEventAt: '2026-10-22T13:10:00Z' },
+      { runId: 'portal-a', activityKind: 'portal-ai', activityId: 'portal:chat:s1', status: 'running', lastEventAt: '2026-10-22T13:00:00Z' },
+      { runId: 'native-b', activityKind: 'native-rekt', mode: 'rekt-parse', activityId: 'native:all', status: 'completed', lastEventAt: '2026-10-22T13:05:00Z' }
+    ], managedRuns: [{ runId: 'm1', status: 'completed', startedAt: '2026-10-22T13:20:00Z' }], pollSeconds: 5, hasMore: false
+  } : detail('portal-a'))));
+  await f.view.loadAndRender();
+  assert.deepEqual([...f.view.runs].map(r => r.runId), ['portal-a', '80', 'native-b']);
+  assert.equal(f.view.selected, 'portal-a');
+  assert.equal(f.view.managedRunId, null);
+  assert.match(f.root.innerHTML, /\[Portal AI\] portal:chat:s1/);
+  assert.match(f.root.innerHTML, /\[Starforge parser\] native:all/);
+});
+
+test('portal AI calls show endpoint, model, status and tokens, newest first, with no prompt or answer', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const html = f.view.renderPortal({ ...detail('portal-a'),
+    summary: { runId: 'portal-a', activityKind: 'portal-ai', activityId: 'portal:chat:s1', status: 'running',
+      calls: 1, failedCalls: 0, outstandingRequests: 1, currentStage: 'Waiting for the model: PortalChat (POST /api/chat)' },
+    portal: { label: 'Portal chat', group: 's1', endpoints: ['POST /api/chat'], recordPath: 'output/.metrics/usage/chat.jsonl',
+      totalCalls: 2, callsWithTokens: 1, inputTokens: 12, outputTokens: 34, calls: [
+        { agent: 'PortalChat', endpoint: 'POST /api/chat', model: 'm<1>', status: 'completed', durationMs: 1500,
+          inputTokens: 12, outputTokens: 34, startedAt: '2026-10-22T13:00:00Z', finishedAt: '2026-10-22T13:00:01Z' },
+        { agent: 'ReportChat', endpoint: 'POST /api/chat', model: 'm2', status: 'running', startedAt: '2026-10-22T13:01:00Z' }
+      ] } });
+  assert.match(html, /Waiting for the model: PortalChat/);
+  assert.match(html, /m&lt;1&gt;/);
+  assert.match(html, /12 \/ 34/);
+  assert.match(html, /12 in \/ 34 out/);
+  assert.match(html, /in flight/);
+  assert.ok(html.indexOf('ReportChat') < html.indexOf('m&lt;1&gt;'), 'newest call first');
+  assert.match(html, /session s1/);
+});
+
+test('parser runs show the Starforge engine, estates, outcome counts and taught rules; older journals say not recorded', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const summary = { runId: 'native-p', activityKind: 'native-rekt', mode: 'rekt-parse', status: 'completed', durationMs: 65000 };
+  const recorded = f.view.renderNative({ ...detail('native-p'), summary, native: { programs: [], parser: {
+    engine: 'Starforge', engineRecorded: true, inProcess: true, estates: ['est-a', 'est-b'], estatesRecorded: true,
+    parsed: 5, succeeded: 4, failed: 1, cached: 2, reducedFidelity: 1, notPrograms: 3, running: 0,
+    rulesFile: 'starforge-dialect.local.json', taughtRules: 4, notProgramRules: 3 } } });
+  assert.match(recorded, /Starforge parser/);
+  assert.match(recorded, /Starforge · in-process/);
+  assert.match(recorded, /est-a<\/code>, <code>est-b/);
+  assert.match(recorded, /starforge-dialect.local.json<\/code> · 4 taught rule\(s\)/);
+  assert.match(recorded, /\/api\/ai-loop\/native-p\/native-log/);
+  assert.doesNotMatch(recorded, /Native REKT/);
+  const legacy = f.view.renderNative({ ...detail('native-p'), summary, native: { programs: [], parser: {
+    engine: 'not recorded', engineRecorded: false, estates: ['est-a'], estatesRecorded: false,
+    parsed: 1, succeeded: 1, failed: 0, cached: 0, reducedFidelity: 0, notPrograms: 0, running: 0 } } });
+  assert.match(legacy, /not recorded \(journal predates parser recording\)/);
+  assert.match(legacy, /\(from program paths\)/);
+  assert.match(legacy, /Taught rules: none recorded/);
+});
+
+test('conversion detail names the parser evidence it read and links the parse run when catalogued', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const html = f.view.renderDetail({ ...detail('81'), summary: { ...detail('81').summary, status: 'completed' },
+    parserEvidence: { engine: 'starforge', writtenAt: '2026-10-22T12:00:00Z', parseActivityId: 'native:all' } });
+  assert.match(html, /Parser evidence: Starforge parser/);
+  assert.match(html, /parse run <code>native:all<\/code>/);
+  const uncatalogued = f.view.renderDetail({ ...detail('82'), parserEvidence: { engine: 'rekt', writtenAt: null } });
+  assert.match(uncatalogued, /legacy REKT parser/);
+  assert.match(uncatalogued, /parse run not catalogued/);
+});

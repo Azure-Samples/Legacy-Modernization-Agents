@@ -237,7 +237,7 @@ public sealed class TeachParserTests : IDisposable
 
         var session = Path.GetFileName(Path.GetDirectoryName(
             Directory.GetFiles(journalRoot, TeachJournal.FileName, SearchOption.AllDirectories).Single()));
-        var line = JsonNode.Parse(File.ReadAllLines(usageLog.FilePath("teach")).Should().ContainSingle().Subject)!;
+        var line = JsonNode.Parse(File.ReadAllLines(usageLog.FilePath("teach")).Where(l => l.Contains("\"llm_call\"")).Should().ContainSingle().Subject)!;
         line["session"]!.GetValue<string>().Should().Be(session);
         line["agent"]!.GetValue<string>().Should().Be("ParserTeachAgent");
         line["model"]!.GetValue<string>().Should().Be("test-model");

@@ -96,7 +96,7 @@ The **📊 Token usage** tab shows how many tokens the AI provider reported, so 
 
 - GitHub Copilot sends one usage event per model call; the app adds up the events of one request. `cost` is the Copilot premium-request multiplier. `nanoAiu` is the billed AI units in nano units, shown as AI credits (`nanoAiu / 1,000,000,000`).
 - Azure OpenAI reports input, output, cached and reasoning tokens. It has no cost or AI credits.
-- Calls made outside a conversion run (teach-parser, portal and MCP chat, Prompt Studio) go to `output/.metrics/usage/<source>.jsonl`. The AI Loop does not list them as runs.
+- Calls made outside a conversion run (teach-parser, portal and MCP chat, Prompt Studio) go to `output/.metrics/usage/<source>.jsonl`. Each call writes an `llm_request_started` line before it is sent and its `llm_call` line when it ends, both with a `requestId` and the portal `endpoint`. The AI Loop shows chat and Prompt Studio calls as **Portal AI** activities; teach-parser calls appear with their teach session.
 
 API: `GET /api/token-usage?window=24h|7d|30d|90d|all&runId=<id>&tzOffsetMinutes=<minutes east of UTC>` (default `7d`). The window limits the totals and tables; the chart always covers its own range.
 
@@ -220,7 +220,9 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 >
 > - **Pick a run** from the dropdown. Model runs show the loop: Discover, Analyze, Convert, Test, Compile, Parity and Report, with a gate result on each stage.
 > - **Context handoffs** list which source files and copybooks each agent received, and whether earlier context was reused.
-> - **Native REKT scans** (parse only) appear too, with real stage timings and no model calls.
+> - **Starforge parser** runs appear too, with real stage timings, no model calls and the parser details: engine (Starforge, in-process), estates parsed, programs parsed, succeeded, failed, cached, at reduced fidelity and taught as not programs, the taught rules file and a link to the parse log. A conversion shows which parse wrote the parser evidence it read.
+> - **Portal AI** lists the model calls the portal makes for its own endpoints (`POST /api/chat`, `POST /api/prompts/enhance-all`, `POST /api/prompts/score/{promptId}`), per chat session or per day: endpoint, agent, model, status, timing and tokens. Prompts and answers are never recorded.
+> - Work in progress (a parse, teach session, conversion or portal AI call) is listed first and shown as running while it lasts.
 > - **Follow newest** switches to the live run so you can watch a conversion as it happens.
 
 ### AST Explorer: Structure and Raw AST

@@ -141,7 +141,14 @@ public sealed class TokenUsageCaptureTests : IDisposable
         await failing.Should().ThrowAsync<InvalidOperationException>();
 
         log.FilePath(AiUsageLog.Chat).Should().Be(Path.Combine(_root, "output", ".metrics", "usage", "chat.jsonl"));
-        var lines = Lines(log, AiUsageLog.Chat);
+        var all = Lines(log, AiUsageLog.Chat);
+        // Each call writes a start line before its outcome so the AI Loop can show it while the model is working.
+        all.Select(l => l.GetProperty("event").GetString()).Should().Equal(
+            AiLoopEvents.LlmRequestStarted, AiLoopEvents.LlmCall, AiLoopEvents.LlmRequestStarted, AiLoopEvents.LlmCall,
+            AiLoopEvents.LlmRequestStarted, AiLoopEvents.LlmCall);
+        all[0].GetProperty("requestId").GetString().Should().NotBeNullOrEmpty()
+            .And.Be(all[1].GetProperty("requestId").GetString());
+        var lines = all.Where(l => l.GetProperty("event").GetString() == AiLoopEvents.LlmCall).ToList();
         lines.Should().HaveCount(3);
         lines[0].GetProperty("event").GetString().Should().Be(AiLoopEvents.LlmCall);
         lines[0].GetProperty("source").GetString().Should().Be("chat");

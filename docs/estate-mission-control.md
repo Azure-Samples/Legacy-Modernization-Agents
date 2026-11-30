@@ -5,7 +5,7 @@
 Two portal tabs help you decide what to convert and then check how a conversion went:
 
 - **Estate Mission Control** splits the estate into slices that can be converted on their own and orders them into waves. You can convert a slice directly from the tab. No model is involved: the graph is built from the source alone.
-- **AI Loop** shows recorded native REKT scans, teach-parser sessions, model attempts and managed launches. Model attempts include calls, retries, fallbacks, stages and quality gates; native scans have their own program results and original log references.
+- **AI Loop** shows recorded Starforge parser runs, teach-parser sessions, model attempts, portal AI calls and managed launches. Model attempts include calls, retries, fallbacks, stages and quality gates; native scans have their own program results and original log references.
 
 ## Estate graph
 
@@ -102,9 +102,27 @@ Each program gets a business function from `DomainRules`: the first rule whose `
 
 ### Unified activity catalogue
 
-AI Loop follows **latest recorded activity** by default, across **Native REKT** scans,
-**Teach parser** sessions (see `docs/teach-the-parser.md`), **Model attempts**, persisted **Migration history (no telemetry)** and **Managed launches**.
+AI Loop follows **latest recorded activity** by default, across **Starforge parser** runs
+(recorded as `activityKind: native-rekt`, so older journals still load), **Teach parser** sessions
+(see `docs/teach-the-parser.md`), **Model attempts**, **Portal AI** calls, persisted
+**Migration history (no telemetry)** and **Managed launches**. Running work is listed first.
 Latest means a recorded event/finish/start, never the file modification time or polling time.
+
+**Portal AI** activities come from `output/.metrics/usage/chat.jsonl` and `prompt-studio.jsonl`
+(`activityKind: portal-ai`, `activityId: portal:<source>:<session or UTC day>`). A call is
+running from its `llm_request_started` line until its `llm_call` line; a start with no outcome
+after `StaleRunMinutes` is shown as interrupted. The detail lists each call's endpoint, agent,
+model, status, start and finish, duration, reported tokens and error type. Only metadata is
+recorded: never prompts, answers or source.
+
+**Starforge parser** detail adds the parser block doctor records in `scan.json`
+(`rekt-activity parser`: engine, in-process, estates, taught rules file name and its rule
+counts) and counts from the recorded program statuses: parsed, succeeded (`Full`, `NoDialect`,
+`Partial`, `DepsOnly`, `RawAst`), failed, cached, reduced fidelity (`Partial`, `DepsOnly`,
+`RawAst`), not programs and still parsing. Journals written before this show the engine as not
+recorded and estates from the program paths. A conversion's `run_started` records the
+`output/rekt/.work/parser-engine` marker (engine and time); its detail names that parser and
+the catalogued parse whose interval holds the marker time.
 An explicit selection pins history, visibly labelled **Pinned selection**; **Follow newest**
 resumes discovery. Old, unversioned browser selections no longer silently pin an old run.
 Load older runs to inspect all retained history, including failed attempts and launches without
@@ -203,7 +221,7 @@ After activation:
 # Read-only: exits 1 with FAIL: <reason> when a scan's catalogue entry disagrees with its manifest.
 ./doctor.sh verify-ai-loop --scan <scan-name> --model-run <run-id>
 curl --fail --silent 'http://localhost:5028/api/ai-loop/runs?offset=0'
-# In AI Loop: Follow newest; select each Native REKT entry, inspect failure filters and paths;
+# In AI Loop: Follow newest; select each Starforge parser entry, inspect failure filters and paths;
 # then explicitly pin the model run and verify its recorded model times/counts remain unchanged.
 ```
 
@@ -282,7 +300,7 @@ wins over the silence heuristic; recorded terminal events and superseded attempt
 are never revived. Without that process evidence, stale interruption remains a
 heuristic, not an observed exit. Process liveness does not prove model progress.
 
-Native REKT operations with validated manifests appear as separate native activity,
+Starforge parser and graph operations with validated manifests appear as separate native activity,
 including the existing scan evidence and future `doctor.sh rekt-parse`, `rekt-full`
 and `rekt-ingest` journals.
 They do **not** create model-run events or extend an unrelated migration's duration.

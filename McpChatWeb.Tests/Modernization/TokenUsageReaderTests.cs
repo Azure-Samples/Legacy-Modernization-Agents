@@ -172,9 +172,12 @@ public sealed class TokenUsageReaderTests : IDisposable
         Assert.Equal(55, chatOnly.Totals.TotalTokens);
         Assert.Equal(new[] { "PortalChat" }, chatOnly.ByAgent.Select(a => a.Agent));
 
-        // The AI Loop lists top-level metrics files as conversion runs; the usage subfolder must stay out of it.
+        // The AI Loop lists top-level metrics files as conversion runs; portal calls from the usage subfolder are
+        // separate portal-ai activities, and teach calls belong to their teach session.
         var loopRuns = await new AiLoopReader(NullLogger<AiLoopReader>.Instance, _root).ListRunsAsync();
-        Assert.Equal(new[] { "11" }, loopRuns.Select(r => r.RunId));
+        Assert.Equal(new[] { "11" }, loopRuns.Where(r => r.ActivityKind != "portal-ai").Select(r => r.RunId));
+        Assert.Equal(new[] { "chat", "prompt-studio" }, loopRuns.Where(r => r.ActivityKind == "portal-ai")
+            .Select(r => r.ActivityId!.Split(':')[1]).Order(StringComparer.Ordinal));
     }
 
     [Fact]

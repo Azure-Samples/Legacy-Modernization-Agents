@@ -51,7 +51,7 @@ public static class AiLoopEndpoints
                 });
             })
             .WithName("ListAiLoopRuns")
-            .WithSummary("Recorded native REKT activity, AI Loop attempts and managed launches, including launches without telemetry.");
+            .WithSummary("Recorded Starforge parser runs, teach sessions, portal model calls, AI Loop attempts and managed launches, including launches without telemetry; work in progress first.");
 
         group.MapGet("/managed/{managedRunId}", async (string managedRunId, AiLoopReader reader, HttpContext context, CancellationToken ct) =>
             {
