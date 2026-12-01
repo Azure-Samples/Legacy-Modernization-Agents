@@ -272,4 +272,29 @@ public sealed class DialectRulesTests : IDisposable
         again.Statement("XTRACE")!.End.Should().Be(DialectRule.PeriodEnd);
         again.Without("tx").Rules.Should().ContainSingle();
     }
+
+    [Fact]
+    public void LooseRootProgramBesideEstateSubfolderIsScannedOnceAndIsolated()
+    {
+        _estate.Write("LOOSE.cbl",
+            A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. LOOSE."),
+            A("DATA DIVISION."), A("WORKING-STORAGE SECTION."), A("COPY SUBCPY."),
+            A("PROCEDURE DIVISION."), B("GOBACK."));
+        _estate.Write("sub/SUBCPY.cpy", A("01  SUB-REC PIC X(4)."));
+        _estate.Write("sub/PROG.cbl",
+            A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. PROG."),
+            A("DATA DIVISION."), A("WORKING-STORAGE SECTION."), A("COPY SUBCPY."),
+            A("PROCEDURE DIVISION."), B("XTRACE 'A'."), B("GOBACK."));
+
+        var scan = TeachScan.Run([_estate.Root, Path.Combine(_estate.Root, "sub")], DialectRules.Empty);
+
+        scan.Programs.Should().HaveCount(2);
+        var loose = scan.Programs.Single(p => p.Program.EndsWith("/LOOSE.cbl", StringComparison.Ordinal));
+        loose.MissingCopybooks.Should().Equal("SUBCPY");
+        var nested = scan.Programs.Single(p => p.Program == "sub/PROG.cbl");
+        nested.MissingCopybooks.Should().BeEmpty();
+        var site = nested.Sites.Should().ContainSingle().Subject;
+        site.Word.Should().Be("XTRACE");
+        scan.Excerpt(site).Should().Contain("XTRACE");
+    }
 }

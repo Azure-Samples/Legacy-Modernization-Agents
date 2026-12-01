@@ -3551,9 +3551,13 @@ starforge_rules_checksum() {
 # After a Starforge parse: list the code it could not read and teach it (STARFORGE_TEACH). <rerun> is
 # the command to repeat when new rules are saved; "hint" prints the command instead of teaching.
 starforge_offer_teach() {
-    local rerun="$1" mode="${2:-teach}" report before choice teach
+    local rerun="$1" mode="${2:-teach}" next_cmd="${3:-${1//_/-}}" report before choice teach rc=0
     [[ "$PARSER_ENGINE" == starforge ]] || return 0
-    report="$(run_teach_parser report 2>/dev/null)" || return 0
+    if [[ -f "$REPO_ROOT/output/rekt/.work/teach-report.txt" ]]; then
+        report="$(cat "$REPO_ROOT/output/rekt/.work/teach-report.txt")"
+    else
+        report="$(run_teach_parser report 2>/dev/null)" || return 0
+    fi
     grep -q '^Places it could not read' <<< "$report" || return 0
     echo ""
     echo -e "${CYAN}Starforge could not read some code. Programs with these places are Partial:${NC}"
@@ -3564,28 +3568,40 @@ starforge_offer_teach() {
         echo -e "  ${BLUE}To teach Starforge with your own AI endpoint: ./doctor.sh teach-parser${NC}"
         return 0
     fi
+    if ! (load_configuration >/dev/null && load_ai_config >/dev/null 2>&1); then
+        echo -e "  ${BLUE}No AI endpoint configured yet. Run ./doctor.sh setup, then: ./doctor.sh teach-parser${NC}"
+        return 0
+    fi
     before="$(starforge_rules_checksum)"
     if [[ "$teach" == auto ]]; then
         echo ""
-        run_teach_parser run || return 0
+        run_teach_parser run || rc=$?
     else
-        if [[ ! -t 0 || ! -t 1 ]]; then
+        if [[ ! -t 0 ]]; then
             echo -e "  ${BLUE}To teach Starforge with your own AI endpoint: ./doctor.sh teach-parser${NC}"
             return 0
         fi
         echo ""
         echo -e "  ${GREEN}1)${NC} Teach Starforge with my AI endpoint (shows what would be sent and asks first)"
         echo -e "  ${GREEN}2)${NC} Skip (default)"
-        read -r -p "  Choice [2]: " choice
-        [[ "$choice" == 1 ]] || return 0
-        run_teach_parser run || return 0
+        printf '  Choice [2]: '
+        read -r choice || choice=""
+        if [[ "$choice" != 1 ]]; then
+            echo -e "  ${BLUE}Whenever you are ready: ./doctor.sh teach-parser${NC}"
+            return 0
+        fi
+        run_teach_parser run || rc=$?
     fi
-    [[ "$(starforge_rules_checksum)" != "$before" ]] || return 0
+    if [[ "$(starforge_rules_checksum)" == "$before" ]]; then
+        (( rc != 0 )) || echo -e "  ${BLUE}Whenever you are ready: ./doctor.sh teach-parser${NC}"
+        return 0
+    fi
     echo ""
     if [[ "$teach" == review ]]; then
-        read -r -p "  Parse again with the new rules now? [Y/n]: " choice
+        printf '  Parse again with the new rules now? [Y/n]: '
+        read -r choice || choice=""
         if [[ "$choice" =~ ^[Nn] ]]; then
-            echo -e "  ${BLUE}The next parse uses them: ./doctor.sh ${rerun//_/-}${NC}"
+            echo -e "  ${BLUE}The next parse uses them: ./doctor.sh ${next_cmd}${NC}"
             return 0
         fi
     else
@@ -3797,6 +3813,7 @@ run_rekt_parse_impl() {
         lma_cli rekt-activity stage "$_REKT_ACTIVITY_PATH" \
             --stage "Native parsing" --expected-programs "$cobol_count" || return 1
     fi
+    rm -f "$REPO_ROOT/output/rekt/.work/teach-report.txt" "$REPO_ROOT/output/rekt/.work/degraded-count.txt"
 
     if [[ "$cobol_count" -eq 0 ]]; then
         local jcl_dir
@@ -4603,21 +4620,43 @@ run_rekt_parse_impl() {
     if [[ "$rekt_filter_active" == "true" && "$filtered_out" -gt 0 ]]; then
         echo -e "  ${BLUE}Filter active: $filtered_out program(s) outside _REKT_PROGRAM_FILTER were skipped.${NC}"
     fi
+    local miss_count=0
+    if [[ -s "$missing_report" ]]; then
+        miss_count=$(grep -v '^#' "$missing_report" | grep -c . || true)
+    fi
+    local teach_report=""
+    mkdir -p "$REPO_ROOT/output/rekt/.work"
+    printf '%s\n' "$degraded" > "$REPO_ROOT/output/rekt/.work/degraded-count.txt"
+    if [[ "$PARSER_ENGINE" == starforge ]]; then
+        if (( degraded > 0 || failed > 0 || filtered_out > 0 )); then
+            teach_report="$(run_teach_parser report 2>/dev/null || true)"
+        else
+            teach_report="It read every place in every program."
+        fi
+        [[ -z "$teach_report" ]] || printf '%s\n' "$teach_report" > "$REPO_ROOT/output/rekt/.work/teach-report.txt"
+    fi
     # Every program writes a parse log, so count this run's outcomes rather than log files.
     if [[ "$degraded" -gt 0 ]]; then
         echo -e "${YELLOW}  ⚠️  ${degraded} program(s) parsed with reduced fidelity (partial / dependencies-only / raw AST):${NC}"
         echo -e "${YELLOW}     ${degraded_files}${NC}"
-        echo -e "${YELLOW}      These usually mean missing copybooks or code Starforge could not read (./doctor.sh teach-parser).${NC}"
+        if grep -q '^Places it could not read' <<< "$teach_report"; then
+            echo -e "${YELLOW}      Starforge could not read some COBOL syntax — teach it with: ./doctor.sh teach-parser${NC}"
+        elif grep -q '^It read every place in every program\.' <<< "$teach_report"; then
+            echo -e "${YELLOW}      Starforge read all COBOL syntax (./doctor.sh teach-parser has nothing to teach).${NC}"
+            if (( miss_count > 0 )); then
+                echo -e "${YELLOW}      Add missing copybooks in output/rekt/missing-copybooks.txt to source/ and rerun ./doctor.sh rekt-full,${NC}"
+                echo -e "${YELLOW}      or inspect dependency follow-ups in ./doctor.sh portal (./doctor.sh convert-only --dry-run).${NC}"
+            else
+                echo -e "${YELLOW}      Reduced fidelity comes from unmapped runtime/platform dependencies — inspect in ./doctor.sh portal${NC}"
+                echo -e "${YELLOW}      or ./doctor.sh convert-only --dry-run (assisted mode wraps known platform gaps as explicit assumptions).${NC}"
+            fi
+        else
+            echo -e "${YELLOW}      These usually mean missing copybooks, unmapped runtime dependencies, or unread syntax (./doctor.sh teach-parser).${NC}"
+        fi
         echo -e "${YELLOW}      Inspect: output/rekt/<program>.parse.log${NC}"
     fi
-    if [[ -s "$missing_report" ]]; then
-        local miss_count
-        miss_count=$(grep -cv '^#' "$missing_report" 2>/dev/null | tr -d ' ')
-        # grep -cv may count blank lines; recompute strictly
-        miss_count=$(grep -v '^#' "$missing_report" | grep -c .)
-        if [[ "$miss_count" -gt 0 ]]; then
-            echo -e "${YELLOW}  ⚠️  ${miss_count} missing copybook(s) — see output/rekt/missing-copybooks.txt${NC}"
-        fi
+    if (( miss_count > 0 )); then
+        echo -e "${YELLOW}  ⚠️  ${miss_count} missing copybook(s) — see output/rekt/missing-copybooks.txt${NC}"
     fi
     if [[ -n "$failed_files" ]]; then
         echo -e "${YELLOW}  Failed files:${failed_files}${NC}"
@@ -4738,6 +4777,9 @@ run_rekt_ingest_impl() {
             2>/dev/null | tail -1 | tr -d '[:space:]')
         if [[ -z "$ast_files" || "$ast_files" == "0" ]]; then
             echo -e "\n${RED}❌ ${report_dirs} report director(ies) on disk but no AST reached the graph.${NC}"
+            if grep -q '^Places it could not read' "$REPO_ROOT/output/rekt/.work/teach-report.txt" 2>/dev/null; then
+                echo -e "${YELLOW}  Starforge could not read some files — teach it first:${NC}  ./doctor.sh teach-parser && ./doctor.sh rekt-full"
+            fi
             echo -e "${YELLOW}  Clear stale staging and re-parse:${NC}  rm -rf source/.rekt-staging && ./doctor.sh rekt-full"
             return 1
         fi
@@ -4751,6 +4793,33 @@ run_rekt_ingest_impl() {
     echo -e "${GREEN}  Scan Run ID: ${run_id}${NC}"
 }
 
+rekt_full_next_steps() {
+    local teach_file="$REPO_ROOT/output/rekt/.work/teach-report.txt"
+    local degraded_file="$REPO_ROOT/output/rekt/.work/degraded-count.txt"
+    local missing_report="$REPO_ROOT/output/rekt/missing-copybooks.txt"
+    local unread_line="" degraded_count=0 miss_count=0
+    [[ ! -f "$teach_file" ]] || unread_line="$(grep '^Places it could not read:' "$teach_file" 2>/dev/null || true)"
+    [[ ! -f "$degraded_file" ]] || degraded_count="$(tr -d '[:space:]' < "$degraded_file")"
+    degraded_count="${degraded_count:-0}"
+    [[ ! -s "$missing_report" ]] || miss_count="$(grep -v '^#' "$missing_report" | grep -c . || true)"
+    if [[ -n "$unread_line" ]]; then
+        echo -e "${YELLOW}  Next: Starforge still has unread code (${unread_line%.}).${NC}"
+        echo -e "${YELLOW}    1) Teach your site dialect and refresh the graph: ./doctor.sh teach-parser && ./doctor.sh rekt-full${NC}"
+        echo -e "${YELLOW}    2) Then run ./doctor.sh reverse-eng (business logic only) or ./doctor.sh run (full migration)${NC}"
+    elif (( miss_count > 0 )); then
+        echo -e "${YELLOW}  Next: ${miss_count} missing copybook(s) in output/rekt/missing-copybooks.txt (all COBOL syntax was read).${NC}"
+        echo -e "${YELLOW}    1) Add them under source/ and rerun ./doctor.sh rekt-full, or preview assisted conversion: ./doctor.sh convert-only --dry-run${NC}"
+        echo -e "${YELLOW}    2) Create a run with ./doctor.sh reverse-eng (business logic only) or ./doctor.sh run (full migration)${NC}"
+    elif (( degraded_count > 0 )) && grep -q '^It read every place in every program\.' "$teach_file" 2>/dev/null; then
+        echo -e "${YELLOW}  Next: ${degraded_count} program(s) have unmapped runtime/platform dependencies (all COBOL syntax was read).${NC}"
+        echo -e "${YELLOW}    Preview assisted conversion with ./doctor.sh convert-only --dry-run, or create a run with${NC}"
+        echo -e "${YELLOW}      ./doctor.sh reverse-eng   (business logic only)  or  ./doctor.sh run   (full migration)${NC}"
+    else
+        echo -e "${YELLOW}  Next: the portal needs a migration run. Create one with${NC}"
+        echo -e "${YELLOW}    ./doctor.sh reverse-eng   (business logic only)  or  ./doctor.sh run   (full migration)${NC}"
+    fi
+}
+
 run_rekt_full() {
     run_native_activity rekt-full "Native parsing" run_rekt_full_impl
 }
@@ -4761,14 +4830,13 @@ run_rekt_full_impl() {
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
 
     run_rekt_parse || return 1
+    starforge_offer_teach rekt_parse teach rekt-full || return $?
     run_rekt_ingest || return 1
 
     echo -e "\n${GREEN}✅ rekt pipeline complete.${NC}"
     echo -e "${BLUE}  Neo4j Browser: http://localhost:$NEO4J_HTTP_PORT${NC}"
     echo -e "${BLUE}  Connection URL: neo4j://localhost:$NEO4J_BOLT_PORT${NC}"
-    echo -e "${YELLOW}  Next: the portal needs a migration run. Create one with${NC}"
-    echo -e "${YELLOW}    ./doctor.sh reverse-eng   (business logic only)  or  ./doctor.sh run   (full migration)${NC}"
-
+    rekt_full_next_steps
 }
 
 run_rekt_status() {
@@ -5586,7 +5654,6 @@ main() {
             validate_rekt_parse_jobs || exit 1
             validate_parser_engine || exit 1
             run_rekt_full || exit $?
-            starforge_offer_teach rekt_full
             ;;
         "rekt-status")
             run_rekt_status

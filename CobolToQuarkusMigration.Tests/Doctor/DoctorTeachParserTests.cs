@@ -56,4 +56,90 @@ public sealed class DoctorTeachParserTests : IDisposable
         var call = TeachCall();
         call.Should().ContainInOrder("teach-parser", "share", "--source").And.ContainInOrder("copy-include", "--github", "--rules");
     }
+
+    [Fact]
+    public void RektFull_OffersTeachBeforeIngest_AndSuggestsTeachParserWhenAiIsUnconfigured()
+    {
+        File.Delete(Path.Join(_doctor.Root, "Config", "ai-config.local.env"));
+        _doctor.AddCheckoutFile("tools/preprocess-for-rekt.sh");
+        _doctor.Env["_PROGRAM_FACTS"] = "false";
+        WriteProgram("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n       PROCEDURE DIVISION.\n           SITEVERB ARG1 END-SITEVERB.\n           STOP RUN.\n");
+
+        var result = _doctor.Run("rekt-full");
+
+        result.ShouldSucceed();
+        var calls = _doctor.Calls("dotnet");
+        var reportIdx = calls.ToList().FindIndex(c => c.Contains("teach-parser") && c.Contains("report"));
+        var ingestIdx = calls.ToList().FindIndex(c => c.Contains("graph-ingest"));
+        reportIdx.Should().BeGreaterThanOrEqualTo(0);
+        ingestIdx.Should().BeGreaterThan(reportIdx);
+        calls.Should().NotContain(c => c.Contains("teach-parser") && c.Contains("run"));
+        result.StdOut.Should().Contain("Starforge could not read some COBOL syntax — teach it with: ./doctor.sh teach-parser")
+            .And.Contain("No AI endpoint configured yet. Run ./doctor.sh setup, then: ./doctor.sh teach-parser")
+            .And.Contain("Next: Starforge still has unread code")
+            .And.Contain("./doctor.sh teach-parser && ./doctor.sh rekt-full");
+    }
+
+    [Fact]
+    public void RektFull_TeachesAndReparsesBeforeSingleGraphIngest_WhenRulesAreSaved()
+    {
+        _doctor.AddCheckoutFile("tools/preprocess-for-rekt.sh");
+        _doctor.Env["_PROGRAM_FACTS"] = "false";
+        _doctor.Env["STARFORGE_TEST_TEACH_RULES_JSON"] = """
+            {"version":1,"rules":[{"id":"stmt-siteverb","kind":"statement","word":"SITEVERB","end":"END-SITEVERB","effects":"none"}]}
+            """;
+        WriteProgram("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n       PROCEDURE DIVISION.\n           SITEVERB ARG1 END-SITEVERB.\n           STOP RUN.\n");
+
+        var result = _doctor.Run("rekt-full");
+
+        result.ShouldSucceed();
+        var calls = _doctor.Calls("dotnet").ToList();
+        var emits = calls.Select((call, idx) => (call, idx))
+            .Where(x => x.call.Count > 1 && x.call[0] == DoctorFixture.StarforgeAssembly && x.call[1] == "emit")
+            .Select(x => x.idx).ToList();
+        var teachIdx = calls.FindIndex(c => c.Contains("teach-parser") && c.Contains("run"));
+        var ingests = calls.Select((call, idx) => (call, idx)).Where(x => x.call.Contains("graph-ingest")).Select(x => x.idx).ToList();
+
+        emits.Should().HaveCount(2);
+        teachIdx.Should().BeGreaterThan(emits[0]).And.BeLessThan(emits[1]);
+        ingests.Should().ContainSingle().Which.Should().BeGreaterThan(emits[1]);
+        result.StdOut.Should().Contain("New rules saved; parsing again with them.")
+            .And.NotContain("Next: Starforge still has unread code");
+    }
+
+    [Fact]
+    public void RektFull_DoesNotSuggestTeachParser_WhenAllSyntaxWasReadAndOnlyCopybookIsMissing()
+    {
+        _doctor.AddCheckoutFile("tools/preprocess-for-rekt.sh");
+        _doctor.Env["_PROGRAM_FACTS"] = "false";
+        WriteProgram("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n           COPY MISSCOPY.\n       PROCEDURE DIVISION.\n           STOP RUN.\n");
+
+        var result = _doctor.Run("rekt-full");
+
+        result.ShouldSucceed();
+        _doctor.Calls("dotnet").Should().NotContain(c => c.Contains("teach-parser") && c.Contains("run"));
+        result.StdOut.Should().Contain("Starforge read all COBOL syntax (./doctor.sh teach-parser has nothing to teach).")
+            .And.Contain("missing-copybooks.txt")
+            .And.NotContain("Starforge could not read some code");
+    }
+
+    [Fact]
+    public void RektFull_PointsToAssistedPreview_WhenAllSyntaxWasReadAndPlatformDependencyIsUnmapped()
+    {
+        _doctor.AddCheckoutFile("tools/preprocess-for-rekt.sh");
+        _doctor.Env["_PROGRAM_FACTS"] = "false";
+        WriteProgram("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-REC PIC X(8).\n       01 WS-KEY PIC X(8).\n       PROCEDURE DIVISION.\n           EXEC CICS READ FILE('ACCTFILE')\n               INTO(WS-REC) RIDFLD(WS-KEY) END-EXEC.\n           STOP RUN.\n");
+
+        var result = _doctor.Run("rekt-full");
+
+        result.ShouldSucceed();
+        _doctor.Calls("dotnet").Should().NotContain(c => c.Contains("teach-parser") && c.Contains("run"));
+        result.StdOut.Should().Contain("Starforge read all COBOL syntax (./doctor.sh teach-parser has nothing to teach).")
+            .And.Contain("unmapped runtime/platform dependencies")
+            .And.Contain("./doctor.sh convert-only --dry-run")
+            .And.NotContain("Starforge could not read some code");
+    }
+
+    private void WriteProgram(string source) =>
+        File.WriteAllText(Path.Join(_doctor.Root, "source", "estate", "PROG.cbl"), source);
 }

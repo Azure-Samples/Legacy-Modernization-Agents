@@ -331,6 +331,12 @@ public sealed class DoctorFixture : IDisposable
                 printf '%s\n' "$LMA_TEST_DLL"
             elif offline="$(first_of rekt-diagnostics doctor-report rekt-evidence rekt-activity rekt-source-identity rekt-bms-map rekt-platform-contracts rekt-preprocess)"; then
                 forward_from "$offline" "$LMA_REAL_DOTNET" "$LMA_TEST_DLL"
+            elif has teach-parser && has report; then
+                forward_from teach-parser "$LMA_REAL_DOTNET" "$LMA_TEST_DLL"
+            elif has teach-parser && has run && [[ -n "${STARFORGE_TEST_TEACH_RULES_JSON:-}" ]]; then
+                rules="$(after --rules)"
+                mkdir -p "$(dirname "$rules")"
+                printf '%s\n' "$STARFORGE_TEST_TEACH_RULES_JSON" > "$rules"
             elif has jcl-facts; then
                 [[ -n "${JCL_TEST_FAIL:-}" ]] && exit 7
                 [[ -n "${JCL_REAL_DLL:-}" ]] && forward_from jcl-facts "${JCL_REAL_DOTNET:-}" "$JCL_REAL_DLL"

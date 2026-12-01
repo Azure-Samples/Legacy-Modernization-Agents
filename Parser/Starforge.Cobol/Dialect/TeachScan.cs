@@ -46,14 +46,15 @@ public sealed class TeachScan
 {
     private readonly IReadOnlyList<string> _roots;
     private readonly PathDisplay _display;
-    private readonly Dictionary<string, string> _programPaths;
+    private readonly Dictionary<string, (string Path, IReadOnlyList<string> FrontEndRoots, bool TopLevelOnly)> _programs;
 
     private TeachScan(IReadOnlyList<string> roots, DialectRules rules, PathDisplay display,
-        IReadOnlyList<TeachProgram> programs, IReadOnlyList<string> excluded, Dictionary<string, string> programPaths)
+        IReadOnlyList<TeachProgram> programs, IReadOnlyList<string> excluded,
+        Dictionary<string, (string Path, IReadOnlyList<string> FrontEndRoots, bool TopLevelOnly)> programEntries)
     {
         _roots = roots;
         _display = display;
-        _programPaths = programPaths;
+        _programs = programEntries;
         Rules = rules;
         Programs = programs;
         Excluded = excluded;
@@ -79,15 +80,40 @@ public sealed class TeachScan
 
     public static TeachScan Run(IReadOnlyList<string> roots, DialectRules rules)
     {
-        var full = roots.Select(Path.GetFullPath).ToList();
+        var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var cmp = StringComparer.FromComparison(pathCmp);
+        var full = roots.Select(Path.GetFullPath).Distinct(cmp).ToList();
+        // When source/ holds both loose root programs and estate folders, doctor passes both source/ and source/<estate>;
+        // source/ must then be scanned top-level only so nested programs are neither duplicated nor cross-linked.
+        bool IsTopLevelOnly(string root)
+        {
+            var prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            return full.Any(other => !cmp.Equals(other, root) && other.StartsWith(prefix, pathCmp));
+        }
+
+        var discoveredByRoot = full.ToDictionary(r => r, r => EstateFiles.DiscoverPrograms(r, IsTopLevelOnly(r)).ToList(), cmp);
+        var copyOnlyRoots = full.Where(r => discoveredByRoot[r].Count == 0).ToList();
+        IReadOnlyList<string> FrontEndRootsFor(string root) =>
+            IsTopLevelOnly(root) || copyOnlyRoots.Count == 0 ? [root] : [root, .. copyOnlyRoots];
+
         var display = new PathDisplay(full.Select(r => (r, Path.GetFileName(r.TrimEnd(Path.DirectorySeparatorChar)))));
-        var all = full.SelectMany(EstateFiles.DiscoverPrograms).ToDictionary(display.Show, p => p, StringComparer.Ordinal);
+        var all = full
+            .SelectMany(r =>
+            {
+                var topLevel = IsTopLevelOnly(r);
+                var feRoots = FrontEndRootsFor(r);
+                return discoveredByRoot[r].Select(p => (Path: p, FrontEndRoots: feRoots, TopLevelOnly: topLevel));
+            })
+            .ToDictionary(x => display.Show(x.Path), x => x, StringComparer.Ordinal);
         var excluded = all.Keys.Where(k => rules.NotProgram(k) is not null).OrderBy(k => k, StringComparer.Ordinal).ToList();
         var included = all.Where(kv => rules.NotProgram(kv.Key) is null).ToList();
 
-        var frontEnd = new CobolFrontEnd(new FrontEndOptions(full, Rules: rules));
+        var frontEnds = full.Where(r => discoveredByRoot[r].Count > 0).ToDictionary(
+            r => r,
+            r => new CobolFrontEnd(new FrontEndOptions(FrontEndRootsFor(r), Rules: rules, TopLevelOnly: IsTopLevelOnly(r))),
+            cmp);
         var results = new ConcurrentBag<TeachProgram>();
-        Parallel.ForEach(included, kv => results.Add(Summarise(kv.Key, frontEnd.Process(kv.Value), display)));
+        Parallel.ForEach(included, kv => results.Add(Summarise(kv.Key, frontEnds[kv.Value.FrontEndRoots[0]].Process(kv.Value.Path), display)));
         var programs = results.OrderBy(p => p.Program, StringComparer.Ordinal).ToList();
         return new TeachScan(full, rules, display, programs, excluded, all);
     }
@@ -120,7 +146,8 @@ public sealed class TeachScan
     // names receives each replaced name and its placeholder, so an answer naming W2 can be traced back locally.
     public string Excerpt(TeachSite site, Dictionary<string, string> names, int context = 3)
     {
-        var result = new CobolFrontEnd(new FrontEndOptions(_roots, Rules: Rules)).Process(_programPaths[site.Program]);
+        var entry = _programs[site.Program];
+        var result = new CobolFrontEnd(new FrontEndOptions(entry.FrontEndRoots, Rules: Rules, TopLevelOnly: entry.TopLevelOnly)).Process(entry.Path);
         var unit = result.Units.FirstOrDefault(u => _display.Show(u.Source.Path) == site.File);
         if (unit is null)
         {

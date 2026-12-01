@@ -32,7 +32,11 @@ leaves your machine and where each step is recorded.
 ```
 
 After `rekt-parse` or `rekt-full` with Starforge, doctor lists the places it could not
-read and then teaches as `STARFORGE_TEACH` says (shell or `Config/ai-config.local.env`):
+read and then teaches as `STARFORGE_TEACH` says (shell or `Config/ai-config.local.env`). In
+`rekt-full`, teaching and any re-parse happen before Neo4j ingestion so the graph receives
+the taught ASTs in one pass, and a final `Next:` summary at the end of `rekt-full` distinguishes
+unread dialect syntax (`./doctor.sh teach-parser`) from missing copybooks or unmapped runtime
+dependencies (`./doctor.sh convert-only --dry-run`):
 
 | `STARFORGE_TEACH` | After a Starforge parse |
 |---|---|
