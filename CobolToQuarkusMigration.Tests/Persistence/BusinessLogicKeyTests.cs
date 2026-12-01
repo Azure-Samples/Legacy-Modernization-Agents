@@ -10,6 +10,7 @@ namespace CobolToQuarkusMigration.Tests.Persistence;
 // Bank-of-Z keeps COMMAREA.cpy, INQACCSZ.cpy and generated request/response copybooks in several
 // folders. UNIQUE(run_id, file_name) failed the whole reverse-engineering save after every
 // file had already been analysed.
+[Collection("EnvironmentSensitive")]
 public class BusinessLogicKeyTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "bl-key-" + Guid.NewGuid().ToString("N"));

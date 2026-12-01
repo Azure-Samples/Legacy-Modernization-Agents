@@ -11,16 +11,17 @@ public static class RektGraphEndpoints
     {
         var group = app.MapGroup("/api/graph/rekt").WithTags("REKT Graph");
         var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("RektGraph");
+        var rektNeo4j = app.Services.GetRequiredService<RektNeo4j>();
 
         group.MapGet("/runs", async (
             CancellationToken cancellationToken) =>
         {
-            if (!RektNeo4j.IsConfigured)
+            if (!rektNeo4j.IsConfigured)
                 return Results.Ok(new { runs = Array.Empty<object>(), note = RektNeo4j.NotConfiguredNote });
 
             try
             {
-                await using var session = RektNeo4j.Shared.AsyncSession();
+                await using var session = rektNeo4j.Driver.AsyncSession();
                 // A named scan may hold only JCL jobs, so the catalogue is the union of AST runs,
                 // scan records and JCL runs; fileCount still counts COBOL files with AST only.
                 var cursor = await session.RunAsync(@"
@@ -82,12 +83,12 @@ public static class RektGraphEndpoints
         // Programs the graph holds AST for, which is the inventory the explorer offers.
         group.MapGet("/files", async (long? scanRunId, CancellationToken cancellationToken) =>
         {
-            if (!RektNeo4j.IsConfigured)
+            if (!rektNeo4j.IsConfigured)
                 return Results.Ok(Array.Empty<object>());
             try
             {
 
-                var driver = McpChatWeb.Services.RektNeo4j.Shared;
+                var driver = rektNeo4j.Driver;
                 await using var session = driver.AsyncSession();
 
                 // Use file/root links instead of scanning every statement in every snapshot.
@@ -173,12 +174,12 @@ public static class RektGraphEndpoints
         // Structural nodes only; statement counts are unavailable, not zero.
         group.MapGet("/structure", async (string file, long? scanRunId, CancellationToken cancellationToken) =>
         {
-            if (!RektNeo4j.IsConfigured)
+            if (!rektNeo4j.IsConfigured)
                 return Results.Ok(new { nodes = Array.Empty<object>(), edges = Array.Empty<object>(), note = RektNeo4j.NotConfiguredNote });
             try
             {
 
-                var driver = McpChatWeb.Services.RektNeo4j.Shared;
+                var driver = rektNeo4j.Driver;
                 await using var session = driver.AsyncSession();
 
                 // Server-side ceiling on every Cypher call — without this, a large
@@ -317,12 +318,12 @@ public static class RektGraphEndpoints
         // The raw AST as stored, for reading what the parser actually produced rather than a projection of it.
         group.MapGet("/ast", async (string file, long? scanRunId, CancellationToken cancellationToken) =>
         {
-            if (!RektNeo4j.IsConfigured)
+            if (!rektNeo4j.IsConfigured)
                 return Results.Ok(new { nodes = Array.Empty<object>(), edges = Array.Empty<object>(), note = RektNeo4j.NotConfiguredNote });
             try
             {
 
-                var driver = McpChatWeb.Services.RektNeo4j.Shared;
+                var driver = rektNeo4j.Driver;
                 await using var session = driver.AsyncSession();
 
                 // Try exact match first, then with flow-ast- prefix (rekt naming convention)

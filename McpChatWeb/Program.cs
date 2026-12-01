@@ -85,7 +85,8 @@ builder.Services.AddSingleton<PortalModelConfig>(sp =>
 		sp.GetRequiredService<PortalState>(),
 		builder.Environment.ContentRootPath));
 
-// Singletons: stateless readers over the filesystem and the scan cache.
+// Singletons: stateless readers over the filesystem and the scan cache, plus host-owned graph pool.
+builder.Services.AddSingleton<McpChatWeb.Services.RektNeo4j>();
 builder.Services.AddSingleton<McpChatWeb.Services.RektEstateReader>();
 builder.Services.AddSingleton<McpChatWeb.Services.ConversionParityReader>();
 builder.Services.AddSingleton<McpChatWeb.Services.ModernizationIntelligenceService>();
@@ -4743,7 +4744,7 @@ app.MapPost("/api/models/save-config", async (McpChatWeb.Models.SaveModelConfigR
 // Serves the COBOL behind a selected AST node so the explorer can show the
 // statements a paragraph actually contains, falling back to SourceBlock nodes in
 // the graph when the file is not on disk.
-app.MapGet("/api/source/content", async (string file, int? startLine, int? endLine, long? scanRunId) =>
+app.MapGet("/api/source/content", async (string file, int? startLine, int? endLine, long? scanRunId, McpChatWeb.Services.RektNeo4j rektNeo4j) =>
 {
 	try
 	{
@@ -4812,10 +4813,11 @@ app.MapGet("/api/source/content", async (string file, int? startLine, int? endLi
 		}
 
 		// Fallback: load from Neo4j SourceBlock nodes (persisted during ingest)
+		if (rektNeo4j.IsConfigured)
 		try
 		{
 
-			var driver = McpChatWeb.Services.RektNeo4j.Shared;
+			var driver = rektNeo4j.Driver;
 			await using var session = driver.AsyncSession();
 
 			// Try multiple name patterns
@@ -6549,8 +6551,5 @@ app.Lifetime.ApplicationStarted.Register(() =>
 	_ = Task.Run(() => Warm("Estate graph", () => services.GetRequiredService<McpChatWeb.Services.EstateGraphService>()
 		.GetMissionAsync()));
 });
-
-app.Lifetime.ApplicationStopping.Register(() =>
-	McpChatWeb.Services.RektNeo4j.DisposeAsync().AsTask().GetAwaiter().GetResult());
 
 app.Run();

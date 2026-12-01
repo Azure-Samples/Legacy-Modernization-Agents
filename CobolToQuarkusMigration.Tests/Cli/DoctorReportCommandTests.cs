@@ -6,6 +6,7 @@ using Xunit;
 
 namespace CobolToQuarkusMigration.Tests.Cli;
 
+[Collection("EnvironmentSensitive")]
 public sealed class DoctorReportCommandTests : IDisposable
 {
     private readonly string _root = Directory.CreateTempSubdirectory("doctor-report-").FullName;

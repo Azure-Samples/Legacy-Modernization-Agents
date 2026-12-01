@@ -8,6 +8,7 @@ using Microsoft.Data.Sqlite;
 
 namespace CobolToQuarkusMigration.Tests.Chunking;
 
+[Collection("EnvironmentSensitive")]
 public class SignatureRegistryTests : IDisposable
 {
     private readonly string _databasePath;

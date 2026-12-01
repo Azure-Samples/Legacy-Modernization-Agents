@@ -19,7 +19,8 @@ public static class EstateEndpoints
     public static void MapEstateEndpoints(this WebApplication app)
     {
         var group = app.MapGroup("/api/estate").WithTags("Estate Mission Control");
-        group.MapGet("/draft-plan", AssessDraftPlanAsync)
+        group.MapGet("/draft-plan", (RektEstateReader reader, RektNeo4j graph, ILoggerFactory loggerFactory, CancellationToken ct, string? scanRunId) =>
+                AssessDraftPlanAsync(reader, ct, scanRunId, loggerFactory, graph))
             .WithSummary("Read-only draft eligibility from current local hash-bound evidence; no model calls or graph writes.");
 
         group.MapGet("/summary", async (EstateGraphService service, CancellationToken ct) =>
@@ -68,9 +69,10 @@ public static class EstateEndpoints
     }
 
     internal static async Task<IResult> AssessDraftPlanAsync(
-        RektEstateReader reader, CancellationToken ct, string? scanRunId = null, ILoggerFactory? loggerFactory = null)
+        RektEstateReader reader, CancellationToken ct, string? scanRunId = null, ILoggerFactory? loggerFactory = null, RektNeo4j? graph = null)
     {
         ct.ThrowIfCancellationRequested();
+        graph ??= RektNeo4j.Disabled;
         SnapshotEvidenceBinding? binding = null;
         if (!string.IsNullOrEmpty(scanRunId))
         {
@@ -84,11 +86,11 @@ public static class EstateEndpoints
             });
             if (!long.TryParse(scanRunId, out var id) || id < 1)
                 return Unavailable("A positive numeric named graph snapshot ID is required; latest/all cannot identify exact evidence.");
-            if (!RektNeo4j.IsConfigured)
+            if (!graph.IsConfigured)
                 return Unavailable("The REKT graph connection is not configured, so its recorded ingestion binding cannot be read.");
             try
             {
-                await using var session = RektNeo4j.Shared.AsyncSession();
+                await using var session = graph.Driver.AsyncSession();
                 var cursor = await session.RunAsync(
                     "MATCH (s:RektScan {id:$id}) RETURN s.manifestPath AS manifest, " +
                     "s.sourceDirectory AS source, s.outputDirectory AS output, s.ingestionStatus AS status",
@@ -106,7 +108,7 @@ public static class EstateEndpoints
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
-                                       or InvalidDataException or ArgumentException or Neo4jException)
+                                       or InvalidDataException or ArgumentException or Neo4jException or ObjectDisposedException)
             {
                 (loggerFactory?.CreateLogger("SnapshotDraftAssessment")
                     ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance)

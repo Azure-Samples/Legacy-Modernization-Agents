@@ -19,6 +19,7 @@ using Xunit;
 
 namespace CobolToQuarkusMigration.Tests.Helpers;
 
+[Collection("EnvironmentSensitive")]
 public class ParserFactsReportTests : IDisposable
 {
     private readonly string _root = Path.GetFullPath(Path.Combine(".test-artifacts", $"parser-facts-{Guid.NewGuid():N}"));

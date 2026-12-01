@@ -3,17 +3,23 @@ using Neo4j.Driver;
 namespace McpChatWeb.Services;
 
 // The single Neo4j instance, which holds the REKT graph next to the migration graph. It is
-// reached on the same settings as the migration repository. The driver owns a pool and must
-// outlive a request; one per request exhausts the connection limit.
-public static class RektNeo4j
+// reached on the same settings as the migration repository. Each web host owns its own driver
+// instance so stopping a test host never disposes a driver another host is still using.
+public sealed class RektNeo4j : IAsyncDisposable
 {
     public const string DefaultUser = "neo4j";
+
+    public static RektNeo4j Disabled { get; } = new(isConfigured: false);
 
     public static string DefaultUri =>
         $"bolt://localhost:{FirstSet("NEO4J_BOLT_PORT") ?? "7687"}";
 
-    private static readonly object _gate = new();
-    private static IDriver? _driver;
+    private readonly object _gate = new();
+    private IDriver? _driver;
+
+    public RektNeo4j() : this(isConfigured: true) { }
+
+    private RektNeo4j(bool isConfigured) => IsConfigured = isConfigured;
 
     public static string Uri =>
         FirstSet("ApplicationSettings__Neo4j__Uri", "NEO4J_URI") ?? DefaultUri;
@@ -28,19 +34,20 @@ public static class RektNeo4j
         names.Select(Environment.GetEnvironmentVariable).FirstOrDefault(v => !string.IsNullOrEmpty(v));
 
     // A password is not required: a local graph may run with auth disabled, which is a normal
-    // development setup. Connecting unauthenticated is attempted rather than reported as
-    // "not configured", so the banner never blames credentials for a reachable graph.
-    public static bool IsConfigured => true;
+    // development setup. Isolated test hosts inject Disabled so unit tests never dial localhost.
+    public bool IsConfigured { get; }
 
     public const string NotConfiguredNote =
         "REKT graph is not reachable. Start it with ./doctor.sh rekt-full, and set " +
         "NEO4J_PASSWORD if the instance requires authentication.";
 
-    // Process-wide shared driver. Never dispose per request.
-    public static IDriver Shared
+    // Host-wide driver. Never dispose per request.
+    public IDriver Driver
     {
         get
         {
+            if (!IsConfigured)
+                throw new InvalidOperationException("REKT graph driver is disabled for this host.");
             if (_driver is not null) return _driver;
             lock (_gate)
             {
@@ -66,7 +73,7 @@ public static class RektNeo4j
         }
     }
 
-    public static async ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         IDriver? driver;
         lock (_gate) { driver = _driver; _driver = null; }

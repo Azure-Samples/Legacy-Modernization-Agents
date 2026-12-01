@@ -12,6 +12,7 @@ namespace CobolToQuarkusMigration.Tests.Helpers;
 // by bare file name. Reverse-engineering one estate and then converting another fed the first
 // estate's rules into the second one's prompts, and an edited program kept receiving the rules
 // of its previous version.
+[Collection("EnvironmentSensitive")]
 public sealed class BusinessLogicReuseTests : IDisposable
 {
     private readonly string _root = Path.Join(

@@ -7,6 +7,7 @@ using Xunit;
 
 namespace CobolToQuarkusMigration.Tests.Cli;
 
+[Collection("EnvironmentSensitive")]
 public sealed class AiLoopCheckCommandTests : IDisposable
 {
     private readonly string _root = Path.Join(Path.GetTempPath(), $"ai-loop-check-{Guid.NewGuid():N}");

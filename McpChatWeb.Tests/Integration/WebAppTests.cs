@@ -121,6 +121,8 @@ public sealed class WebAppFactory : WebApplicationFactory<Program>
             services.AddSingleton<IMcpClient, FakeMcpClient>();
             services.RemoveAll<ProcessManager>();
             services.AddSingleton(_ => new ProcessManager(ManagedRunRoot));
+            services.RemoveAll<RektNeo4j>();
+            services.AddSingleton(RektNeo4j.Disabled);
         });
     }
 

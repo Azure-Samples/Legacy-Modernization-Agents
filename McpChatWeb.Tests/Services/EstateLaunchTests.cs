@@ -36,6 +36,19 @@ public sealed class EstateLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task DisposingOneHostGraphDriverDoesNotThrowOnSnapshotAssessment()
+    {
+        var first = new RektNeo4j();
+        await first.DisposeAsync();
+        await using var second = new RektNeo4j();
+        Assert.True(second.IsConfigured);
+
+        var reader = new RektEstateReader(NullLogger<RektEstateReader>.Instance, _root);
+        var response = await EstateEndpoints.AssessDraftPlanAsync(reader, CancellationToken.None, "1792699201");
+        Assert.Equal(409, Assert.IsAssignableFrom<IStatusCodeHttpResult>(response).StatusCode);
+    }
+
+    [Fact]
     public async Task DraftPlanEndpointReportsExactMissingEvidenceWithoutStartingConversion()
     {
         Prepare();

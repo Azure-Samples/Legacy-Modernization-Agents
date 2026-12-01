@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using McpChatWeb.Services;
+using McpChatWeb.Tests.Fixtures;
 using Xunit;
 
 namespace McpChatWeb.Tests.Modernization;
@@ -9,6 +10,7 @@ namespace McpChatWeb.Tests.Modernization;
 // repository that holds source/ and output/. Several endpoints resolved their files relative to
 // the portal's own directory instead, so a reverse-engineering report that had just been
 // generated was reported as not existing.
+[Collection(ProcessEnvironmentCollection.Name)]
 public sealed class RepositoryRootTests : IDisposable
 {
     private readonly string? _original = Environment.GetEnvironmentVariable(RepositoryRoot.Variable);
