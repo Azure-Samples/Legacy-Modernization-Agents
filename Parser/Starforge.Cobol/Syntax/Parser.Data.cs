@@ -211,7 +211,21 @@ internal sealed partial class Parser
                 _marks[_pos++] = Opaque;
                 AcceptPeriod();
                 var eSpan = SpanFrom(eFirst);
-                execs.Add(new ExecStatement(eSpan, RangeOf(eSpan), execKind));
+                var eRange = RangeOf(eSpan);
+                if (execKind == ExecKind.Other && ParsedExec(eFirst) is Exec.UnknownExec unknown && unknown.Name.Length > 0)
+                {
+                    if (_rules?.Exec(unknown.Name) is { } execRule)
+                    {
+                        _marks[eFirst] = Taught;
+                        _taughtUses.Add((eFirst, new Dialect.TaughtUse(execRule.Id, Dialect.DialectRuleKind.Exec, execRule.Word!, eRange)));
+                    }
+                    else
+                    {
+                        Diagnostics.AddRange(unknown.Diagnostics);
+                    }
+                }
+
+                execs.Add(new ExecStatement(eSpan, eRange, execKind));
                 continue;
             }
 

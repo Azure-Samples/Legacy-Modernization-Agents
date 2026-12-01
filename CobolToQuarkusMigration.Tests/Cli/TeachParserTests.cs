@@ -45,7 +45,8 @@ public sealed class TeachParserTests : IDisposable
             A("++INCLUDE CUSTREC"), A("PROCEDURE DIVISION."), B("MOVE 0 TO CUST-BALANCE."), B("GOBACK."));
     }
 
-    private sealed class FakeClient(string answer, int failures = 0, System.Net.HttpStatusCode failure = System.Net.HttpStatusCode.ServiceUnavailable) : IChatClient
+    private sealed class FakeClient(string answer, int failures = 0, System.Net.HttpStatusCode failure = System.Net.HttpStatusCode.ServiceUnavailable,
+        Func<string, string>? responder = null) : IChatClient
     {
         public List<string> Prompts { get; } = [];
 
@@ -53,14 +54,15 @@ public sealed class TeachParserTests : IDisposable
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
-            Prompts.Add(messages.Last().Text);
+            var prompt = messages.Last().Text;
+            Prompts.Add(prompt);
             Token = cancellationToken;
             if (Prompts.Count <= failures)
             {
                 throw new HttpRequestException(failure == System.Net.HttpStatusCode.ServiceUnavailable ? "service unavailable" : "unauthorized", null, failure);
             }
 
-            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, answer)));
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, responder is null ? answer : responder(prompt))));
         }
 
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
@@ -584,4 +586,55 @@ public sealed class TeachParserTests : IDisposable
     [Fact]
     public void AnUnknownCategoryIsRejected()
         => FluentActions.Invoking(() => TeachParser.ParseAnswer("""{"category":"rewrite-it"}""")).Should().Throw<InvalidDataException>();
+
+    [Fact]
+    public async Task AutomaticRunLearnsNextStatementCommentAndCustomExecRulesWhileRejectingBrokenNeighbours()
+    {
+        Write("cobol/OLD.cbl",
+            A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. OLD."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
+            A("01  WS-TXT PIC X(10)."), A("PROCEDURE DIVISION."),
+            B("NOTE THIS NOTE MENTIONS ENTRY BEFORE PERIOD."),
+            B("EXAMINE WS-TXT TALLYING ALL ';'"),
+            B("IF TALLY > 0"),
+            B("    EXHIBIT NAMED WS-TXT"),
+            B("END-IF"),
+            B("TRANSFORM WS-TXT FROM 'a' TO 'A'"),
+            B("EXEC SITELOG EVENT('CLEAN') KEY(WS-TXT) END-EXEC"),
+            B("GOBACK."));
+        new TeachConsent(ConsentPath).Give([_estate], new TeachAiEndpoint("AzureOpenAI", "https://example.invalid", "other-model", () => null!));
+
+        var answers = new[]
+        {
+            """{"category":"dialect-rule","explanation":"OS/VS EXAMINE verb.","rule":{"kind":"statement","end":"nextStatement"}}""",
+            """{"category":"dialect-rule","explanation":"Site logging EXEC.","rule":{"kind":"exec"}}""",
+            """{"category":"dialect-rule","explanation":"OS/VS NOTE comment.","rule":{"kind":"statement","end":"comment"}}""",
+            """{"category":"dialect-rule","explanation":"OS/VS EXHIBIT verb.","rule":{"kind":"statement","end":"nextStatement"}}""",
+            """{"category":"dialect-rule","explanation":"OS/VS TRANSFORM verb.","rule":{"kind":"statement","end":"nextStatement"}}""",
+        };
+        var client = new FakeClient(string.Empty, responder: prompt =>
+        {
+            if (prompt.Contains("exec-unknown-kind", StringComparison.Ordinal)) return answers[1];
+            if (prompt.Contains("MENTIONS", StringComparison.Ordinal) || prompt.Contains("NOTE ", StringComparison.Ordinal)) return answers[2];
+            if (prompt.Contains("NAMED", StringComparison.Ordinal)) return answers[3];
+            if (prompt.Contains("FROM '...' TO '...'", StringComparison.Ordinal)) return answers[4];
+            return answers[0];
+        });
+        var output = new StringWriter();
+        var exit = await new TeachParser(new StringReader(string.Empty), output).RunAsync(
+            [_estate],
+            _rulesPath,
+            DialectRules.Empty,
+            () => new TeachAiEndpoint("AzureOpenAI", "https://example.invalid", "gpt-test", () => client),
+            Automatic(canAsk: false));
+
+        exit.Should().Be(0);
+        output.ToString().Should().Contain("It read every place in every program.");
+        var rules = TeachParserCommand.LoadRules(_rulesPath);
+        rules.Exec("SITELOG")!.Effects.Should().Be(StatementEffects.Unknown);
+        rules.Statement("NOTE")!.Effects.Should().Be(StatementEffects.None);
+        rules.Statement("EXAMINE")!.End.Should().Be(DialectRule.NextStatementEnd);
+        rules.Statement("EXAMINE")!.Effects.Should().Be(StatementEffects.Unknown);
+        rules.Statement("EXHIBIT")!.End.Should().Be(DialectRule.NextStatementEnd);
+        rules.Statement("TRANSFORM")!.End.Should().Be(DialectRule.NextStatementEnd);
+    }
 }

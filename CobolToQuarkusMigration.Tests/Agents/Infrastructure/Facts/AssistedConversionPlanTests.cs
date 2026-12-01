@@ -44,6 +44,7 @@ public sealed class AssistedConversionPlanTests : IDisposable
     [InlineData("unresolved dependency: native:starforge-unsupported:sql:parse", BlockCategories.UnreadableCode)]
     [InlineData("unresolved dependency: native:starforge-unsupported:cics:FROBNICATE", BlockCategories.InvalidCics)]
     [InlineData("unresolved dependency: native:starforge-unsupported:cics:SEND:option:BOGUS", BlockCategories.InvalidCics)]
+    [InlineData("unresolved dependency: native:starforge-unsupported:other:SITELOG", BlockCategories.UnreadableCode)]
     [InlineData("missing dependency-evidence.json at output/rekt/P.cbl.report", BlockCategories.StaleEvidence)]
     [InlineData("original source missing or SHA256 mismatch: P.cbl", BlockCategories.StaleEvidence)]
     [InlineData("export claims a dependency kind nobody knows", BlockCategories.InconsistentEvidence)]
@@ -473,6 +474,62 @@ public sealed class AssistedConversionPlanTests : IDisposable
         merged.Lines.Should().Be(3);
         merged.Where.Should().Be("P.cbl:9,12");
         merged.Raw.Should().Equal("one", "two");
+    }
+
+    [Fact]
+    public void TaughtExecAndTaughtStatementProduceExplicitBoundaryAssumptions()
+    {
+        const string dialectProgram = """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. P.
+                   DATA DIVISION.
+                   WORKING-STORAGE SECTION.
+                   01 WS-ID PIC X(8).
+                   01 WS-NAME PIC X(20).
+                   PROCEDURE DIVISION.
+                       EXAMINE WS-NAME TALLYING ALL ';'.
+                       EXEC SITELOG
+                           EVENT('UPD') KEY(WS-ID)
+                       END-EXEC.
+                       GOBACK.
+            """;
+        var ctx = Context(dialectProgram);
+
+        var execNative = AssistedGapClassifier.Classify(ctx, "P.cbl: unresolved dependency: native:starforge-unsupported:taught-exec:SITELOG")
+            .Assumptions.Should().ContainSingle().Subject;
+        var execDiag = AssistedGapClassifier.Classify(ctx, "P.cbl: unresolved dependency: parser-diagnostic:taught exec:EXEC SITELOG (rule exec-sitelog, effects unknown) at P.cbl line 9")
+            .Assumptions.Should().ContainSingle().Subject;
+        var mergedExec = AssistedConversionPlanner.Merge(execNative, execDiag);
+        mergedExec.Key.Should().Be("exec:SITELOG");
+        mergedExec.Where.Should().Be("P.cbl:9");
+        mergedExec.SiteLines.Should().Equal(9, 10, 11);
+        mergedExec.BoundaryMethod.Should().Be("execSitelog");
+
+        var stmtNative = AssistedGapClassifier.Classify(ctx, "P.cbl: unresolved dependency: native:starforge-unsupported:taught-statement:EXAMINE")
+            .Assumptions.Should().ContainSingle().Subject;
+        var stmtDiag = AssistedGapClassifier.Classify(ctx, "P.cbl: unresolved dependency: parser-diagnostic:taught statement:EXAMINE (rule stmt-examine, effects unknown) at P.cbl line 8")
+            .Assumptions.Should().ContainSingle().Subject;
+        var mergedStmt = AssistedConversionPlanner.Merge(stmtNative, stmtDiag);
+        mergedStmt.Key.Should().Be("statement:EXAMINE");
+        mergedStmt.Where.Should().Be("P.cbl:8");
+        mergedStmt.BoundaryMethod.Should().Be("statementExamine");
+
+        var plan = new AssistedConversionPlan([Plan("P.cbl", 12, mergedExec, mergedStmt)], AssistedThresholds.Default);
+        plan.Programs.Single().Label.Should().Be(AssistedLabels.Assumptions);
+        AssistedConversionScope.Set(plan);
+        try
+        {
+            var boundary = AssistedConversionScope.Boundaries().Should().ContainSingle().Subject;
+            var java = boundary.RenderJava("com.example.shared");
+            java.Should().Contain("// ASSUMPTION: behaviour unknown: EXEC SITELOG EVENT('UPD') KEY(WS-ID) (P.cbl:9)")
+                .And.Contain("int execSitelog(Object... operands);")
+                .And.Contain("// ASSUMPTION: behaviour unknown: EXAMINE WS-NAME TALLYING ALL ';' (P.cbl:8)")
+                .And.Contain("int statementExamine(Object... operands);");
+        }
+        finally
+        {
+            AssistedConversionScope.Clear();
+        }
     }
 
     private AssistedProgramContext Context(string source = Program)

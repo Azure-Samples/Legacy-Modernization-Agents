@@ -57,7 +57,12 @@ public static class RektEmitter
         var missing = deps.MissingCopybooks.Select(c => c.Member).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var unreadable = result.UnreadableSource();
         var unknownEffects = result.TaughtUses
-            .Where(u => u.Kind == DialectRuleKind.Statement && result.Rules.Statement(u.Word) is not { Effects: StatementEffects.None })
+            .Where(u => u.Kind switch
+            {
+                DialectRuleKind.Statement => result.Rules.Statement(u.Word) is not { Effects: StatementEffects.None },
+                DialectRuleKind.Exec => result.Rules.Exec(u.Word) is not { Effects: StatementEffects.None },
+                _ => false,
+            })
             .ToList();
         if (missing.Count > 0 || unreadable.Count > 0 || unknownEffects.Count > 0)
         {
@@ -85,9 +90,10 @@ public static class RektEmitter
                 foreach (var u in unknownEffects)
                 {
                     w.WriteStartObject();
-                    w.WriteString("code", "taught statement");
+                    var isExec = u.Kind == DialectRuleKind.Exec;
+                    w.WriteString("code", isExec ? "taught exec" : "taught statement");
                     w.WriteString("severity", "WARNING");
-                    w.WriteString("message", $"{u.Word} (rule {u.RuleId}, effects unknown) at {Path.GetFileName(u.Range.File)} line {u.Range.StartLine}");
+                    w.WriteString("message", $"{(isExec ? "EXEC " + u.Word : u.Word)} (rule {u.RuleId}, effects unknown) at {Path.GetFileName(u.Range.File)} line {u.Range.StartLine}");
                     w.WriteEndObject();
                 }
 

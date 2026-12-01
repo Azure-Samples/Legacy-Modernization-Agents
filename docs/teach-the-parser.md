@@ -1,10 +1,12 @@
 # Teach the parser
 
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-01
 
-Sites add their own words to COBOL: a preprocessor include such as `++INCLUDE`, or a
-site statement that a precompiler expands. Starforge does not guess what those words
-mean. A program that holds one is marked **Partial**, and the place is listed.
+Sites add their own words to COBOL: a preprocessor include such as `++INCLUDE` or column-1
+`-INC`, a legacy statement without a closing keyword (`EXAMINE`, `EXHIBIT`, `TRANSFORM`,
+`NOTE`), or a site `EXEC <kind> … END-EXEC` interface. Starforge reads CA Librarian `-INC`
+(including columns 1–6) and `READY TRACE` / `RESET TRACE` directly, and does not guess what
+unknown site words mean. A program that holds one is marked **Partial**, and the place is listed.
 `./doctor.sh teach-parser` lets you teach Starforge such a word with your own AI
 endpoint. It runs automatically once you have agreed for an estate, and saves a rule only
 when the rule passes its check. `--review` lets you decide every step yourself. Rules stay
@@ -195,7 +197,7 @@ Every call is logged with its tokens, model and AI service in
 | Ask your AI again for everything | Delete `output/teach-parser/answers.json` |
 | Start from no rules | Delete `Config/starforge-dialect.local.json` |
 
-Rule ids are `copy-<word>`, `stmt-<word>` and `not-programs`.
+Rule ids are `copy-<word>`, `stmt-<word>`, `exec-<word>` and `not-programs`.
 
 ## See a run in the portal
 
@@ -215,9 +217,12 @@ every other scan result. A record that cannot be written never stops the run.
 
 | Kind | Example | What Starforge does |
 |---|---|---|
-| `copyAlias` | `++INCLUDE MEMBER` | Includes the member the way `COPY` does |
-| `statement` | `XYZCALL … END-XYZCALL` or ending at the period | Reads it as one site statement, with effects `none` or `unknown` |
-| `notProgram` | Data or definition files in the program folders | Skips those files; they are not counted as programs |
+| `copyAlias` | `++INCLUDE MEMBER` (columns 1–6 or Area A/B) | Includes the member the way `COPY` does (CA Librarian `-INC` is built in) |
+| `statement` | `XYZCALL … END-XYZCALL`, `end: "nextStatement"` (`EXAMINE`, `EXHIBIT`, `TRANSFORM`), `end: "period"`, or `end: "comment"` (`NOTE`) | Reads it as one site statement (`comment` always has effects `none`; others have effects `none` or `unknown`) |
+| `exec` | `EXEC SITELOG … END-EXEC` | Reads a site `EXEC <word> … END-EXEC` block in DATA or PROCEDURE DIVISION, with effects `none` or `unknown` |
+| `notProgram` | Data or definition files in the program folders | Skips those files; they are not counted as programs (and assisted planning labels them `Not a program`) |
+
+Statements and `exec` rules kept with `effects: "unknown"` stay Partial in strict evidence and convert in `assisted` mode as explicit `I<Program>PlatformBoundary` methods marked with `// ASSUMPTION: behaviour unknown: …`.
 
 ## Where rules are kept
 

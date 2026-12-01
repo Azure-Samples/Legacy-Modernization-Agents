@@ -329,6 +329,10 @@ public static class ParserFactsReport
         {
             if (warning.StartsWith("missing-copybook:", StringComparison.OrdinalIgnoreCase))
                 program.Gaps.Add($"Missing copybook {warning["missing-copybook:".Length..]}.");
+            else if (warning.StartsWith("taught-statement:", StringComparison.Ordinal))
+                program.Gaps.Add($"Taught statement (effects unknown): {warning["taught-statement:".Length..]}.");
+            else if (warning.StartsWith("taught-exec:", StringComparison.Ordinal))
+                program.Gaps.Add($"Taught EXEC (effects unknown): {warning["taught-exec:".Length..]}.");
             else if (warning.StartsWith("parser-warning:", StringComparison.Ordinal))
                 program.Gaps.Add($"Parser warning: {warning["parser-warning:".Length..]}.");
         }

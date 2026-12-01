@@ -123,10 +123,20 @@ public sealed class ProgramFactsExtractor
                 await File.ReadAllTextAsync(diagnosticPath, cancellationToken));
             foreach (var diagnostic in diagnostics.RootElement.EnumerateArray())
             {
-                if (diagnostic.TryGetProperty("code", out var code)
-                    && code.GetString() == "missing copybook")
+                if (diagnostic.TryGetProperty("code", out var code))
                 {
-                    warnings.Add($"missing-copybook:{diagnostic.GetProperty("message").GetString()}");
+                    switch (code.GetString())
+                    {
+                        case "missing copybook":
+                            warnings.Add($"missing-copybook:{diagnostic.GetProperty("message").GetString()}");
+                            break;
+                        case "taught statement":
+                            warnings.Add($"taught-statement:{diagnostic.GetProperty("message").GetString()}");
+                            break;
+                        case "taught exec":
+                            warnings.Add($"taught-exec:{diagnostic.GetProperty("message").GetString()}");
+                            break;
+                    }
                 }
             }
         }

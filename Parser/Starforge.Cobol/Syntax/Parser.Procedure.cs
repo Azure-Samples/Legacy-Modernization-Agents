@@ -34,6 +34,7 @@ internal sealed partial class Parser
     private string?[]? _upper;
     private string? _curSection;
     private string? _curParagraph;
+    private int _paragraphBodyStart = -1;
     private bool _inDeclaratives;
 
     // EXEC blocks parsed while building the procedure tree, by token index; ExecPass reuses them.
@@ -105,8 +106,8 @@ internal sealed partial class Parser
 
     // Where error recovery inside the procedure body resumes.
     private bool ProcStop(int i)
-        => i >= _ts.Count || IsPeriod(i) || IsStatementStart(i) || IsScopeTerminator(i) || IsWord(i, "ELSE") || IsWord(i, "WHEN")
-            || BodyStop(i) || IsSectionStart(i);
+        => i >= _ts.Count || IsPeriod(i) || IsStatementStart(i) || _ts[i].Kind == TokenKind.CompilerDirective
+            || IsScopeTerminator(i) || IsWord(i, "ELSE") || IsWord(i, "WHEN") || BodyStop(i) || IsSectionStart(i);
 
     private void Sep()
     {
@@ -235,6 +236,7 @@ internal sealed partial class Parser
         Next();
         Next();
         _curParagraph = name;
+        _paragraphBodyStart = _pos;
         var sentences = ParseSentences();
         var span = SpanFrom(first);
         return new Paragraph(span, RangeOf(span), name, sentences, ProgramLine(first, false), ProgramLine(Math.Max(first, _pos - 1), true));
@@ -268,6 +270,12 @@ internal sealed partial class Parser
                 break;
             }
 
+            if (Cur.Kind == TokenKind.CompilerDirective)
+            {
+                _marks[_pos++] = Opaque;
+                continue;
+            }
+
             if (_pos > first && (BodyStop(_pos) || IsSectionStart(_pos) || (IsParagraphHeader(_pos) && InAreaA(_pos))))
             {
                 AddDiagnostic("missing-period", DiagnosticSeverity.Warning, "Sentence is not ended by a separator period", _pos - 1, _pos, ShapeOf(_pos - 1, _pos));
@@ -282,7 +290,7 @@ internal sealed partial class Parser
 
             var code = IsScopeTerminator(_pos) || IsWord(_pos, "ELSE") || IsWord(_pos, "WHEN") ? "unmatched-scope-word" : "expected-statement";
             var message = code == "unmatched-scope-word" ? $"{Up(_pos)} has no open statement to belong to" : "Expected a statement";
-            var err = SkipError(code, message, i => i < _ts.Count && (IsPeriod(i) || IsStatementStart(i) || BodyStop(i) || IsSectionStart(i)));
+            var err = SkipError(code, message, i => i < _ts.Count && (IsPeriod(i) || IsStatementStart(i) || _ts[i].Kind == TokenKind.CompilerDirective || BodyStop(i) || IsSectionStart(i)));
             statements.Add(new ErrorStatement(err.Span, err.Range, err));
         }
 
@@ -301,6 +309,12 @@ internal sealed partial class Parser
         while (true)
         {
             Sep();
+            while (!AtEnd && Cur.Kind == TokenKind.CompilerDirective)
+            {
+                _marks[_pos++] = Opaque;
+                Sep();
+            }
+
             if (AtEnd || !IsStatementStart(_pos))
             {
                 return list;
@@ -425,8 +439,8 @@ internal sealed partial class Parser
         return new ErrorStatement(span, range, node);
     }
 
-    // A taught site statement: the verb and everything up to its END- word, or up to (not including) the sentence's
-    // period when no other statement starts in between. Anything else stays an error, so a rule never swallows code.
+    // A taught site statement: ends at its END- word, before the next statement/scope boundary, or at the sentence's
+    // period (comment rules ignore COBOL keywords inside the note text until that period).
     private Statement ParseTaught(Dialect.DialectRule rule)
     {
         var first = _pos;
@@ -434,8 +448,7 @@ internal sealed partial class Parser
         int stop;
         if (rule.End == Dialect.DialectRule.PeriodEnd)
         {
-            while (k < _ts.Count && !IsPeriod(k) && !IsStatementStart(k) && !IsScopeTerminator(k) && !IsWord(k, "ELSE") && !IsWord(k, "WHEN")
-                && !BodyStop(k) && !IsSectionStart(k) && !(IsParagraphHeader(k) && InAreaA(k)))
+            while (k < _ts.Count && !IsTaughtStatementBoundary(k))
             {
                 k++;
             }
@@ -443,6 +456,53 @@ internal sealed partial class Parser
             if (k >= _ts.Count || !IsPeriod(k))
             {
                 throw new ParseFailure("taught-statement-boundary", $"{rule.Word} (rule {rule.Id}) must end at the sentence's period before any other statement");
+            }
+
+            stop = k;
+        }
+        else if (rule.End == Dialect.DialectRule.NextStatementEnd)
+        {
+            while (k < _ts.Count && !IsTaughtStatementBoundary(k) && !IsHandlerBoundary(k))
+            {
+                k++;
+            }
+
+            if (k >= _ts.Count)
+            {
+                throw new ParseFailure("taught-statement-boundary", $"{rule.Word} (rule {rule.Id}) reached the end of the source without a terminator or period");
+            }
+
+            stop = k;
+        }
+        else if (rule.End == Dialect.DialectRule.CommentEnd)
+        {
+            var firstInParagraph = _curParagraph is not null && first == _paragraphBodyStart;
+            while (true)
+            {
+                while (k < _ts.Count && !IsPeriod(k) && !BodyStop(k) && !IsSectionStart(k) && !(IsParagraphHeader(k) && InAreaA(k)))
+                {
+                    k++;
+                }
+
+                if (k >= _ts.Count || !IsPeriod(k))
+                {
+                    throw new ParseFailure("taught-statement-boundary", $"{rule.Word} (rule {rule.Id}) must end at a period");
+                }
+
+                var next = k + 1;
+                while (next < _ts.Count && _ts[next].Kind is TokenKind.Comma or TokenKind.Semicolon)
+                {
+                    next++;
+                }
+
+                // OS/VS paragraph-initial NOTE may span multiple prose sentences until the next paragraph or statement.
+                if (!firstInParagraph || BodyStop(next) || IsSectionStart(next) || IsParagraphHeader(next)
+                    || IsStatementStart(next) || _ts[next].Kind == TokenKind.CompilerDirective)
+                {
+                    break;
+                }
+
+                k = next;
             }
 
             stop = k;
@@ -475,6 +535,28 @@ internal sealed partial class Parser
         var range = RangeOf(span);
         _taughtUses.Add((first, new Dialect.TaughtUse(rule.Id, Dialect.DialectRuleKind.Statement, rule.Word!, range)));
         return new TaughtStatement(span, range, rule.Word!, rule.Id, rule.Effects == Dialect.StatementEffects.None);
+    }
+
+    private bool IsTaughtStatementBoundary(int k)
+        => IsPeriod(k) || IsStatementStart(k) || _ts[k].Kind == TokenKind.CompilerDirective || IsScopeTerminator(k)
+            || IsWord(k, "ELSE") || IsWord(k, "WHEN") || BodyStop(k) || IsSectionStart(k)
+            || (IsParagraphHeader(k) && InAreaA(k));
+
+    private bool IsHandlerBoundary(int k)
+    {
+        var at = IsWord(k, "NOT") ? k + 1 : k;
+        if (IsWord(at, "AT") && (IsWord(at + 1, "END") || IsWord(at + 1, "END-OF-PAGE") || IsWord(at + 1, "EOP")))
+        {
+            return true;
+        }
+
+        if (IsWord(at, "INVALID") && IsWord(at + 1, "KEY"))
+        {
+            return true;
+        }
+
+        var on = IsWord(at, "ON") ? at + 1 : at;
+        return (IsWord(on, "SIZE") && IsWord(on + 1, "ERROR")) || IsWord(on, "OVERFLOW") || IsWord(on, "EXCEPTION");
     }
 
     // For a failed statement with a scope terminator (IF ... END-IF), the index after its matching terminator when one
@@ -528,7 +610,21 @@ internal sealed partial class Parser
         var parsed = ParsedExec(first);
         Next();
         var span = SpanFrom(first);
-        return new ExecStatementSyntax(span, RangeOf(span), _ts[first].Exec, parsed);
+        var range = RangeOf(span);
+        if (_ts[first].Exec == ExecKind.Other && parsed is Exec.UnknownExec unknown && unknown.Name.Length > 0)
+        {
+            if (_rules?.Exec(unknown.Name) is { } rule)
+            {
+                _marks[first] = Taught;
+                _taughtUses.Add((first, new Dialect.TaughtUse(rule.Id, Dialect.DialectRuleKind.Exec, rule.Word!, range)));
+            }
+            else
+            {
+                Diagnostics.AddRange(parsed.Diagnostics);
+            }
+        }
+
+        return new ExecStatementSyntax(span, range, _ts[first].Exec, parsed);
     }
 
     private Exec.ExecStatement ParsedExec(int tokenIndex)

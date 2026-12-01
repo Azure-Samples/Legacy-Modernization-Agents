@@ -2,6 +2,7 @@ using System.Text;
 using Starforge.Cobol.Coverage;
 using Starforge.Cobol.Dialect;
 using Starforge.Cobol.Emit;
+using Starforge.Cobol.Native;
 using Starforge.Cobol.Syntax;
 using static Starforge.Cobol.Tests.Fixed;
 
@@ -106,9 +107,154 @@ public sealed class DialectRulesTests : IDisposable
     [InlineData("""{"version":1,"rules":[{"id":"m","kind":"statement","word":"MOVE","end":"period"}]}""", "MOVE is a word Starforge already reads")]
     [InlineData("""{"version":1,"rules":[{"id":"n","kind":"notProgram","paths":["est/*.cbl"]}]}""", "must be an exact path")]
     [InlineData("""{"version":1,"rules":[{"id":"c","kind":"copyAlias","word":"COPY"}]}""", "COPY is a word Starforge already reads")]
+    [InlineData("""{"version":1,"rules":[{"id":"i","kind":"copyAlias","word":"-INC"}]}""", "-INC is a word Starforge already reads")]
+    [InlineData("""{"version":1,"rules":[{"id":"e","kind":"exec","word":"CICS"}]}""", "EXEC CICS is an interface Starforge already reads")]
     [InlineData("""{"version":2,"rules":[]}""", "\"version\" must be 1")]
     public void InvalidRulesAreRejected(string json, string message)
         => FluentActions.Invoking(() => DialectRules.Parse(json)).Should().Throw<InvalidDataException>().WithMessage($"*{message}*");
+
+    [Fact]
+    public void NextStatementAndCommentRulesHandleLegacyOsVsVerbsAndTraceDirectives()
+    {
+        var lines = new[]
+        {
+            A("IDENTIFICATION DIVISION."),
+            A("PROGRAM-ID. MAIN."),
+            A("DATA DIVISION."),
+            A("WORKING-STORAGE SECTION."),
+            A("01  WS-A PIC X(8)."),
+            A("PROCEDURE DIVISION."),
+            A("0000-MAIN."),
+            B("NOTE THIS NOTE FIELD MENTIONS ENTRY AND MOVE."),
+            B("     BOTH SENTENCES ARE COMMENTARY BEFORE CODE."),
+            B("IF WS-A = SPACES"),
+            B("    READY TRACE"),
+            B("    EXAMINE WS-A TALLYING ALL ';'"),
+            B("    IF TALLY > 0"),
+            B("        EXAMINE WS-A REPLACING ALL ';' BY ','"),
+            B("    END-IF"),
+            B("    EXHIBIT NAMED WS-A"),
+            B("END-IF"),
+            B("TRANSFORM WS-A FROM 'abc' TO 'ABC'"),
+            B("MOVE 'DONE' TO WS-A"),
+            B("RESET TRACE."),
+            B("GOBACK."),
+        };
+
+        Process(null, lines).UnreadableSource().Should().NotBeEmpty();
+
+        var rules = DialectRules.Create([
+            new DialectRule("stmt-note", DialectRuleKind.Statement, "NOTE", DialectRule.CommentEnd),
+            new DialectRule("stmt-examine", DialectRuleKind.Statement, "EXAMINE", DialectRule.NextStatementEnd),
+            new DialectRule("stmt-exhibit", DialectRuleKind.Statement, "EXHIBIT", DialectRule.NextStatementEnd),
+            new DialectRule("stmt-transform", DialectRuleKind.Statement, "TRANSFORM", DialectRule.NextStatementEnd),
+        ]);
+
+        var result = Process(rules, lines);
+        result.UnreadableSource().Should().BeEmpty();
+        var taught = result.Syntax.Programs[0].Procedure!.AllStatements().OfType<TaughtStatement>().ToList();
+        taught.Select(t => (t.Verb, t.EffectsKnown)).Should().Equal(
+            ("NOTE", true),
+            ("EXAMINE", false),
+            ("EXAMINE", false),
+            ("EXHIBIT", false),
+            ("TRANSFORM", false));
+        var diagnostics = ParseDiagnostics(result)!;
+        diagnostics.Should().Contain("EXAMINE (rule stmt-examine, effects unknown)")
+            .And.Contain("EXHIBIT (rule stmt-exhibit, effects unknown)")
+            .And.Contain("TRANSFORM (rule stmt-transform, effects unknown)")
+            .And.NotContain("NOTE (rule stmt-note");
+        var native = NativeExporter.Export(new NativeExportOptions(Path.Combine(_estate.Root, "src/MAIN.cbl"), _estate.Root, Rules: rules)).ToJsonString();
+        native.Should().Contain("starforge-unsupported:taught-statement:EXAMINE")
+            .And.Contain("starforge-unsupported:taught-statement:EXHIBIT")
+            .And.Contain("starforge-unsupported:taught-statement:TRANSFORM")
+            .And.NotContain("taught-statement:NOTE");
+    }
+
+    [Fact]
+    public void BadNextStatementRuleBreakingNeighbouringStatementsIsRejectedByVerify()
+    {
+        _estate.Write("src/A.cbl",
+            A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. A."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
+            A("01  BADWORD PIC X(4)."), A("PROCEDURE DIVISION."),
+            B("BADWORD 'X'"), B("GOBACK."));
+        _estate.Write("src/B.cbl",
+            A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. B."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
+            A("01  BADWORD PIC X(4)."), A("PROCEDURE DIVISION."),
+            B("MOVE 'OK' TO BADWORD."), B("GOBACK."));
+
+        var scan = TeachScan.Run(new[] { _estate.Root }, DialectRules.Empty);
+        var group = scan.Groups.Should().ContainSingle(g => g.Word == "BADWORD").Subject;
+        var badCandidate = DialectRules.Create([new DialectRule("stmt-badword", DialectRuleKind.Statement, "BADWORD", DialectRule.NextStatementEnd)]);
+
+        var check = scan.Verify(group, badCandidate);
+        check.Passed.Should().BeFalse();
+        check.NewSites.Should().ContainSingle(s => s.Program.EndsWith("B.cbl", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ColumnOneLibrarianIncAndPanvaletIncludeWorkWithoutBreakingContinuationsOrSequenceNumbers()
+    {
+        _estate.Write("copy/INCREC.cpy", A("01  INC-REC."), B("05  INC-A PIC X(12)."));
+        _estate.Write("copy/COL8REC.cpy", A("01  COL8-REC."), B("05  COL8-B PIC X(4)."));
+        _estate.Write("copy/PAN1REC.cpy", A("01  PAN1-REC."), B("05  PAN1-C PIC X(4)."));
+        var lines = new[]
+        {
+            "000100 IDENTIFICATION DIVISION.",
+            "000200 PROGRAM-ID. MAIN.",
+            "000300* -INC NOT-AN-INCLUDE",
+            "000400 DATA DIVISION.",
+            "000500 WORKING-STORAGE SECTION.",
+            "-INC INCREC",
+            A("-INC COL8REC"),
+            "++INCLUDE PAN1REC",
+            "000600 01  WS-CONT PIC X(12) VALUE 'HELLO-",
+            "000700-    'WORLD'.",
+            "000800 PROCEDURE DIVISION.",
+            "000900     MOVE WS-CONT TO INC-A.",
+            "001000     MOVE 'X' TO COL8-B PAN1-C.",
+            "001100     GOBACK.",
+        };
+
+        // Without ++INCLUDE taught, only ++INCLUDE fails; both -INC forms and col-7 '-' continuation succeed.
+        var before = Process(null, lines);
+        before.UnreadableSource().Select(d => d.Range!.Value.StartLine).Should().Equal(8);
+
+        var rules = DialectRules.Create([new DialectRule("copy-pan", DialectRuleKind.CopyAlias, "++INCLUDE")]);
+        var after = Process(rules, lines);
+        after.UnreadableSource().Should().BeEmpty();
+        after.Programs[0].Items.Select(i => i.Name).Should().Contain(["INC-A", "COL8-B", "PAN1-C", "WS-CONT"]);
+        ParseDiagnostics(after).Should().BeNull();
+    }
+
+    [Fact]
+    public void CustomExecBlockIsUnreadableUntilTaughtAndExportsHonestUnknownEffects()
+    {
+        var lines = Procedure(
+            B("EXEC SITELOG"),
+            B("    EVENT('UPD') KEY(WS-A)"),
+            B("END-EXEC"),
+            B("MOVE 'OK' TO WS-A."));
+
+        var untaught = Process(null, lines);
+        var err = untaught.UnreadableSource().Should().ContainSingle().Subject;
+        err.Code.Should().Be("exec-unknown-kind");
+        err.Range!.Value.StartLine.Should().Be(7);
+        err.Range!.Value.StartColumn.Should().Be(17);
+
+        var rules = DialectRules.Create([new DialectRule("exec-sitelog", DialectRuleKind.Exec, "SITELOG")]);
+        var taught = Process(rules, lines);
+        taught.UnreadableSource().Should().BeEmpty();
+        taught.TaughtUses.Should().ContainSingle()
+            .Which.Should().Match<TaughtUse>(u => u.RuleId == "exec-sitelog" && u.Kind == DialectRuleKind.Exec && u.Word == "SITELOG");
+        ParseDiagnostics(taught).Should().Contain("\"taught exec\"")
+            .And.Contain("EXEC SITELOG (rule exec-sitelog, effects unknown) at MAIN.cbl line 7");
+        var native = NativeExporter.Export(new NativeExportOptions(Path.Combine(_estate.Root, "src/MAIN.cbl"), _estate.Root, Rules: rules)).ToJsonString();
+        native.Should().Contain("starforge-unsupported:taught-exec:SITELOG");
+
+        var noEffects = DialectRules.Create([new DialectRule("exec-sitelog", DialectRuleKind.Exec, "SITELOG", Effects: StatementEffects.None)]);
+        ParseDiagnostics(Process(noEffects, lines)).Should().BeNull();
+    }
 
     [Fact]
     public void RulesRoundTripWithAStableHash()

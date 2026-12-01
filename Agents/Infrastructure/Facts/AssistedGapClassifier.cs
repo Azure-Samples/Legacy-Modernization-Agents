@@ -192,6 +192,13 @@ public static class AssistedGapClassifier
         if (parts.Length >= 2 && parts[1] == "platform-copy")
             return AssistedFinding.Of(Boundary(ctx, AssumptionKinds.PlatformOperation, $"platform-copy:{parts[^1]}",
                 $"Platform copybook {parts[^1]} has no contract yet.", [], $"COPY {parts[^1]}", issue));
+        if (parts.Length >= 3 && parts[1] == "taught-exec")
+            return TaughtExec(ctx, parts[2], issue);
+        if (parts.Length >= 3 && parts[1] == "taught-statement")
+            return TaughtStatement(ctx, parts[2], issue);
+        if (parts.Length >= 3 && parts[1] == "other")
+            return Unreadable(ctx, $"EXEC {parts[2].ToUpperInvariant()} is not a known EXEC interface.",
+                Where(ctx, ctx.Sites.Exec(parts[2]).ToList()), issue);
         if (parts.Length >= 2 && parts[1] is "recursive-call" or "recursive-link")
             return Callee(ctx, ctx.Program, issue, "The program calls itself; the recursive call goes through its own interface.");
         return Inconsistent(ctx, inner, issue);
@@ -328,6 +335,12 @@ public static class AssistedGapClassifier
         var message = diagnostic["parser-diagnostic:".Length..];
         if (message.StartsWith("missing copybook", StringComparison.OrdinalIgnoreCase))
             return MissingCopybook(ctx, message.Split(':').Last().Trim(), issue);
+        var taughtStmt = Regex.Match(message, @"^taught statement:\s*([A-Z0-9][A-Z0-9-]*)\b", RegexOptions.IgnoreCase);
+        if (taughtStmt.Success)
+            return TaughtStatement(ctx, taughtStmt.Groups[1].Value, issue);
+        var taughtExec = Regex.Match(message, @"^taught exec:\s*(?:EXEC\s+)?([A-Z0-9][A-Z0-9-]*)\b", RegexOptions.IgnoreCase);
+        if (taughtExec.Success)
+            return TaughtExec(ctx, taughtExec.Groups[1].Value, issue);
         var at = Regex.Match(message, @" at (\S+) line (\d+)");
         // A PROGRAM-ID without its closing period makes the parser fail on the following lines;
         // point at the real cause instead of where the parser noticed it.
@@ -372,6 +385,24 @@ public static class AssistedGapClassifier
         var described = DependencyBlockerDescriptions.Describe(ctx.Program, issue);
         return AssistedFinding.Blocks(new(BlockCategories.InconsistentEvidence, value, ctx.Program,
             described.Reason, described.Action, issue));
+    }
+
+    private static AssistedFinding TaughtExec(AssistedProgramContext ctx, string kind, string issue)
+    {
+        kind = kind.ToUpperInvariant();
+        var sites = ctx.Sites.Exec(kind).ToList();
+        var operation = sites.FirstOrDefault()?.Text ?? $"EXEC {kind}";
+        return AssistedFinding.Of(Boundary(ctx, AssumptionKinds.PlatformOperation, $"exec:{kind}",
+            $"Taught EXEC {kind} interface has unknown runtime effects.", sites, operation, issue));
+    }
+
+    private static AssistedFinding TaughtStatement(AssistedProgramContext ctx, string verb, string issue)
+    {
+        verb = verb.ToUpperInvariant();
+        var sites = ctx.Sites.TaughtVerb(verb).ToList();
+        var operation = sites.FirstOrDefault()?.Text ?? verb;
+        return AssistedFinding.Of(Boundary(ctx, AssumptionKinds.PlatformOperation, $"statement:{verb}",
+            $"Taught statement {verb} has unknown runtime effects.", sites, operation, issue));
     }
 
     internal static AssistedFinding Callee(AssistedProgramContext ctx, string callee, string issue, string why)

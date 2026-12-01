@@ -31,7 +31,8 @@ public static class ExecParser
         }
 
         var ctx = new ExecBlockContext(blockText, kind, blockRange, expandedStart, locate, innerStart, innerEnd);
-        var kindWord = blockText[SkipBlanks(blockText, SkipWord(blockText, 0))..innerStart].Trim().ToUpperInvariant();
+        var kindStart = SkipBlanks(blockText, SkipWord(blockText, 0));
+        var kindWord = blockText[kindStart..innerStart].Trim().ToUpperInvariant();
         if (unterminated)
         {
             // The lexer already reported exec-without-end-exec; the block stays Unsupported under that code.
@@ -54,7 +55,8 @@ public static class ExecParser
             case ExecKind.Dli:
                 return DliParser.Parse(ctx);
             default:
-                ctx.Report("exec-unknown-kind", DiagnosticSeverity.Error, $"EXEC {kindWord} is not a supported interface", 0, Math.Max(1, innerStart), kindWord);
+                ctx.Report("exec-unknown-kind", DiagnosticSeverity.Error, $"EXEC {kindWord} is not a supported interface",
+                    kindStart, Math.Max(kindStart + 1, innerStart), kindWord);
                 return Unknown(ctx, kindWord, "exec-unknown-kind");
         }
     }

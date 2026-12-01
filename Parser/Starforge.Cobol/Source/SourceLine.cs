@@ -15,7 +15,9 @@ public sealed record SourceLine(int Number, string Text, SourceFormat Format, So
 
     public string IdentificationArea => Format == SourceFormat.Fixed ? Columns(73, int.MaxValue) : string.Empty;
 
-    public string ProgramArea => Format == SourceFormat.Fixed ? Columns(ProgramAreaStart, ProgramAreaEnd) : Text;
+    public string ProgramArea => Format == SourceFormat.Fixed
+        ? Columns(Reason == "column-1-include" ? 1 : ProgramAreaStart, ProgramAreaEnd)
+        : Text;
 
     public string Columns(int from, int to)
     {

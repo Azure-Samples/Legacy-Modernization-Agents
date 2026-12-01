@@ -15,16 +15,21 @@ public sealed record ProgramIdLine(int Line, string Name, bool Closed);
 // touches. It is not a parser: the gate decides labels from parser evidence, never from this.
 public sealed class CobolSourceSites
 {
-    private static readonly Regex ExecStart = new(@"\bEXEC\s+(CICS|SQL)\b", RegexOptions.IgnoreCase);
-    private static readonly Regex ExecEnd = new(@"\bEND-EXEC\b", RegexOptions.IgnoreCase);
+    private static readonly Regex ExecStart = new(@"\bEXEC(?:UTE)?\s+([A-Z0-9][A-Z0-9-]*)\b", RegexOptions.IgnoreCase);
+    private static readonly Regex ExecEnd = new(@"\bEND-EXEC\b\.?", RegexOptions.IgnoreCase);
     private static readonly Regex Call = new(@"\bCALL\s+(?:'([^']+)'|""([^""]+)""|([A-Z0-9][A-Z0-9-]*))", RegexOptions.IgnoreCase);
     private static readonly Regex Procedure = new(@"\bPROCEDURE\s+DIVISION\b", RegexOptions.IgnoreCase);
+    private static readonly Regex StatementBoundaryWord = new(
+        @"^\s*(?:[A-Z0-9][A-Z0-9-]*\s*\.\s*$|END-[A-Z0-9-]+\b|ELSE\b|WHEN\b|EXEC(?:UTE)?\b|MOVE\b|COMPUTE\b|ADD\b|SUBTRACT\b|MULTIPLY\b|DIVIDE\b|IF\b|EVALUATE\b|PERFORM\b|GO\b|CALL\b|CANCEL\b|EXIT\b|GOBACK\b|STOP\b|CONTINUE\b|NEXT\b|INITIALIZE\b|INSPECT\b|STRING\b|UNSTRING\b|SET\b|SEARCH\b|OPEN\b|CLOSE\b|READ\b|WRITE\b|REWRITE\b|DELETE\b|START\b|RETURN\b|RELEASE\b|ACCEPT\b|DISPLAY\b|SORT\b|MERGE\b|ENTRY\b|ALTER\b|READY\b|RESET\b)",
+        RegexOptions.IgnoreCase);
     private static readonly Regex DataEntry = new(
         @"^\s*(?:0?[1-9]|[1-4][0-9]|77)\s+([A-Z0-9][A-Z0-9-]*)\b(.*)$", RegexOptions.IgnoreCase);
     private static readonly Regex ProgramIdRegex = new(
         @"\bPROGRAM-ID\s*\.?\s*(?:'([^']+)'|""([^""]+)""|([A-Z0-9][A-Z0-9-]*))(.*)$", RegexOptions.IgnoreCase);
     private static readonly Regex ProgramIdContinuation = new(@"^\s*(\.|IS\b|INITIAL\b|COMMON\b|RECURSIVE\b)", RegexOptions.IgnoreCase);
     private static readonly Regex Pic = new(@"\bPIC(?:TURE)?\s+(?:IS\s+)?(\S+)(\s+(?:COMP(?:UTATIONAL)?(?:-\d)?|BINARY|PACKED-DECIMAL))?", RegexOptions.IgnoreCase);
+
+    private readonly IReadOnlyList<(int Line, string Text)> _procedureLines;
 
     public string FileName { get; }
     public IReadOnlyList<CobolSite> Sites { get; }
@@ -33,12 +38,13 @@ public sealed class CobolSourceSites
     public ProgramIdLine? ProgramId { get; private init; }
 
     private CobolSourceSites(string fileName, IReadOnlyList<CobolSite> sites, int procedureLines,
-        IReadOnlyDictionary<string, string?> dataNames)
+        IReadOnlyDictionary<string, string?> dataNames, IReadOnlyList<(int Line, string Text)>? procLines = null)
     {
         FileName = fileName;
         Sites = sites;
         ProcedureLines = procedureLines;
         DataNames = dataNames;
+        _procedureLines = procLines ?? [];
     }
 
     public static CobolSourceSites Empty(string fileName) =>
@@ -98,7 +104,13 @@ public sealed class CobolSourceSites
         foreach (var copybook in copybooks ?? [])
             if (File.Exists(copybook)) AddData(CodeLines(File.ReadAllLines(copybook, Encoding.Latin1)));
 
-        return new(Path.GetFileName(path), sites, procedureLines, data) { ProgramId = ReadProgramId(code) };
+        var procLines = procedureStart < 0 ? []
+            : code.Select((line, index) => (Line: index + 1, Text: line))
+                .Skip(procedureStart + 1)
+                .Where(item => !string.IsNullOrWhiteSpace(item.Text))
+                .ToList();
+
+        return new(Path.GetFileName(path), sites, procedureLines, data, procLines) { ProgramId = ReadProgramId(code) };
     }
 
     private static ProgramIdLine? ReadProgramId(List<string> code)
@@ -136,6 +148,37 @@ public sealed class CobolSourceSites
         Sites.Where(site => site.Kind == "SQL"
             && (verb is null || site.Verb == verb.ToUpperInvariant())
             && (table is null || Mentions(site.Text, table)));
+
+    public IEnumerable<CobolSite> Exec(string kind) =>
+        Sites.Where(site => site.Kind == kind.ToUpperInvariant());
+
+    public IEnumerable<CobolSite> TaughtVerb(string verb)
+    {
+        var upper = verb.ToUpperInvariant();
+        var pattern = new Regex($@"(?<![\w-])({Regex.Escape(upper)})(?![\w-])", RegexOptions.IgnoreCase);
+        for (var i = 0; i < _procedureLines.Count; i++)
+        {
+            var match = pattern.Match(StripLiterals(_procedureLines[i].Text));
+            if (!match.Success) continue;
+            var startLine = _procedureLines[i].Line;
+            var endLine = startLine;
+            var text = new StringBuilder(_procedureLines[i].Text[match.Index..].Trim());
+            var closed = _procedureLines[i].Text.TrimEnd().EndsWith('.');
+            while (!closed && i + 1 < _procedureLines.Count
+                && !StatementBoundaryWord.IsMatch(_procedureLines[i + 1].Text)
+                && !pattern.IsMatch(StripLiterals(_procedureLines[i + 1].Text)))
+            {
+                i++;
+                endLine = _procedureLines[i].Line;
+                text.Append(' ').Append(_procedureLines[i].Text.Trim());
+                closed = _procedureLines[i].Text.TrimEnd().EndsWith('.');
+            }
+            yield return new("TAUGHT", upper, startLine, endLine, Regex.Replace(text.ToString().TrimEnd('.'), @"\s+", " ").Trim());
+        }
+    }
+
+    private static string StripLiterals(string line) =>
+        Regex.Replace(line, @"'[^']*'|""[^""]*""", m => new string(' ', m.Length));
 
     public IEnumerable<CobolSite> CallsTo(string target) =>
         Sites.Where(site => site.Kind == "CALL" && site.Verb == target.ToUpperInvariant()

@@ -106,6 +106,14 @@ internal sealed class CopyExpander
                 continue;
             }
 
+            if (ReplacingParser.Is(text, w, "-INC") && i + 1 < words.Count
+                && words[i + 1].Kind is TextWordKind.Word or TextWordKind.Literal
+                && unit.Source.RangeOf(words[i + 1].Start, words[i + 1].End).StartLine == unit.Source.RangeOf(w.Start, w.End).StartLine)
+            {
+                i = ExpandLibrarianInc(unit, source, words, i, output, ref cursor);
+                continue;
+            }
+
             if (ReplacingParser.Is(text, w, "-COPY") && i + 1 < words.Count && words[i + 1].Kind == TextWordKind.Word)
             {
                 i = ExpandDashCopy(unit, source, words, i, output, ref cursor);
@@ -167,6 +175,26 @@ internal sealed class CopyExpander
         output.Append(source, cursor, start);
         cursor = end;
         TaughtUses.Add(new Dialect.TaughtUse(alias.Id, Dialect.DialectRuleKind.CopyAlias, alias.Word!, unit.Source.RangeOf(start, end)));
+        Include(unit, output, CopyStatementKind.Copy, start, end, text.Substring(words[i + 1].Start, words[i + 1].Length), null, false, Array.Empty<ReplacingPair>());
+        return last;
+    }
+
+    // CA Librarian `-INC member [.]` (col 1 or Area A/B) includes a copybook member like a plain COPY statement.
+    private int ExpandLibrarianInc(SourceUnit unit, OriginText source, List<TextWord> words, int i, OriginTextBuilder output, ref int cursor)
+    {
+        var text = source.Text;
+        var start = words[i].Start;
+        var line = unit.Source.RangeOf(start, words[i].End).StartLine;
+        var last = i + 1;
+        if (last + 1 < words.Count && words[last + 1].Kind == TextWordKind.Period
+            && unit.Source.RangeOf(words[last + 1].Start, words[last + 1].End).StartLine == line)
+        {
+            last++;
+        }
+
+        var end = words[last].End;
+        output.Append(source, cursor, start);
+        cursor = end;
         Include(unit, output, CopyStatementKind.Copy, start, end, text.Substring(words[i + 1].Start, words[i + 1].Length), null, false, Array.Empty<ReplacingPair>());
         return last;
     }

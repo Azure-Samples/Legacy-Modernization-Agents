@@ -6,17 +6,19 @@ using Starforge.Cobol.Source;
 
 namespace Starforge.Cobol.Dialect;
 
-// statement: a site verb Starforge reads past as one opaque statement (it does not know what it does);
+// statement: a site verb Starforge reads past as one opaque statement (or comment sentence when end is "comment");
 // copyAlias: a site include word that works like COPY (e.g. ++INCLUDE);
+// exec: a site EXEC <word> ... END-EXEC interface;
 // notProgram: exact estate paths that are not COBOL programs.
 public enum DialectRuleKind
 {
     Statement,
     CopyAlias,
+    Exec,
     NotProgram,
 }
 
-// None only when a person confirmed the statement changes no data and no control flow.
+// None only when the construct is a comment (e.g. OS/VS NOTE) or a person confirmed it changes no data and no control flow.
 public enum StatementEffects
 {
     Unknown,
@@ -33,6 +35,8 @@ public sealed record DialectRule(
     string? Reason = null)
 {
     public const string PeriodEnd = "period";
+    public const string NextStatementEnd = "nextStatement";
+    public const string CommentEnd = "comment";
 
     public IReadOnlyList<string> PathList => Paths ?? Array.Empty<string>();
 }
@@ -52,8 +56,14 @@ public sealed partial class DialectRules
         "SECTION", "DIVISION", "COPY", "REPLACE", "EXEC", "EXECUTE", "END-EXEC",
     };
 
+    private static readonly HashSet<string> ReservedExecWords = new(StringComparer.Ordinal)
+    {
+        "CICS", "SQL", "SQLIMS", "DLI",
+    };
+
     private readonly Dictionary<string, DialectRule> _statements;
     private readonly Dictionary<string, DialectRule> _aliases;
+    private readonly Dictionary<string, DialectRule> _execs;
     private readonly Dictionary<string, DialectRule> _notPrograms;
 
     private DialectRules(IReadOnlyList<DialectRule> rules, string sha256)
@@ -62,6 +72,7 @@ public sealed partial class DialectRules
         Sha256 = sha256;
         _statements = rules.Where(r => r.Kind == DialectRuleKind.Statement).ToDictionary(r => r.Word!, StringComparer.OrdinalIgnoreCase);
         _aliases = rules.Where(r => r.Kind == DialectRuleKind.CopyAlias).ToDictionary(r => r.Word!, StringComparer.OrdinalIgnoreCase);
+        _execs = rules.Where(r => r.Kind == DialectRuleKind.Exec).ToDictionary(r => r.Word!, StringComparer.OrdinalIgnoreCase);
         _notPrograms = rules.Where(r => r.Kind == DialectRuleKind.NotProgram)
             .SelectMany(r => r.PathList.Select(p => (p, r)))
             .ToDictionary(x => x.p, x => x.r, StringComparer.Ordinal);
@@ -79,6 +90,8 @@ public sealed partial class DialectRules
     public DialectRule? Statement(string word) => _statements.GetValueOrDefault(word);
 
     public DialectRule? CopyAlias(string word) => _aliases.GetValueOrDefault(word);
+
+    public DialectRule? Exec(string word) => _execs.GetValueOrDefault(word);
 
     // relativePath as Starforge shows it: <estate-folder>/<path inside the estate>, forward slashes.
     public DialectRule? NotProgram(string relativePath) => _notPrograms.GetValueOrDefault(relativePath.Replace('\\', '/'));
@@ -146,9 +159,11 @@ public sealed partial class DialectRules
             errors.Add($"rule id '{dup.Key}' is used more than once");
         }
 
-        foreach (var dup in list.Where(r => r.Word is not null).GroupBy(r => r.Word!, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
+        foreach (var dup in list.Where(r => r.Word is not null)
+            .GroupBy(r => (r.Kind == DialectRuleKind.Exec ? "exec:" : "word:") + r.Word!.ToUpperInvariant(), StringComparer.Ordinal)
+            .Where(g => g.Count() > 1))
         {
-            errors.Add($"word '{dup.Key}' has more than one rule ({string.Join(", ", dup.Select(r => r.Id))})");
+            errors.Add($"word '{dup.First().Word}' has more than one rule ({string.Join(", ", dup.Select(r => r.Id))})");
         }
 
         foreach (var dup in list.SelectMany(r => r.PathList.Select(p => (p, r.Id))).GroupBy(x => x.p, StringComparer.Ordinal).Where(g => g.Count() > 1))
@@ -202,6 +217,11 @@ public sealed partial class DialectRules
                     w.WriteString("effects", r.Effects == StatementEffects.None ? "none" : "unknown");
                 }
 
+                if (r.Kind == DialectRuleKind.Exec)
+                {
+                    w.WriteString("effects", r.Effects == StatementEffects.None ? "none" : "unknown");
+                }
+
                 if (r.Kind == DialectRuleKind.NotProgram)
                 {
                     w.WriteStartArray("paths");
@@ -232,6 +252,7 @@ public sealed partial class DialectRules
     {
         DialectRuleKind.Statement => "statement",
         DialectRuleKind.CopyAlias => "copyAlias",
+        DialectRuleKind.Exec => "exec",
         _ => "notProgram",
     };
 
@@ -257,11 +278,15 @@ public sealed partial class DialectRules
         {
             "statement" => DialectRuleKind.Statement,
             "copyAlias" => DialectRuleKind.CopyAlias,
+            "exec" => DialectRuleKind.Exec,
             "notProgram" => DialectRuleKind.NotProgram,
-            var k => throw new InvalidDataException($"{sourceName}: rule '{id}' has unknown kind '{k}' (use statement, copyAlias or notProgram)"),
+            var k => throw new InvalidDataException($"{sourceName}: rule '{id}' has unknown kind '{k}' (use statement, copyAlias, exec or notProgram)"),
         };
-        var effects = Str("effects") switch
+        var end = Str("end");
+        var rawEffects = Str("effects");
+        var effects = rawEffects switch
         {
+            null when kind == DialectRuleKind.Statement && IsCommentEnd(end) => StatementEffects.None,
             null or "unknown" => StatementEffects.Unknown,
             "none" => StatementEffects.None,
             var e => throw new InvalidDataException($"{sourceName}: rule '{id}' has effects '{e}' (use none or unknown)"),
@@ -277,8 +302,19 @@ public sealed partial class DialectRules
             paths = ps.EnumerateArray().Select(p => p.GetString()!).ToList();
         }
 
-        return new DialectRule(id, kind, Str("word"), Str("end"), effects, paths, Str("reason"));
+        return new DialectRule(id, kind, Str("word"), end, effects, paths, Str("reason"));
     }
+
+    private static bool IsCommentEnd(string? end)
+        => end?.Trim() is { } e
+            && (e.Equals(DialectRule.CommentEnd, StringComparison.OrdinalIgnoreCase)
+                || e.Equals("comment-period", StringComparison.OrdinalIgnoreCase)
+                || e.Equals("commentPeriod", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsNextStatementEnd(string? end)
+        => end?.Trim() is { } e
+            && (e.Equals(DialectRule.NextStatementEnd, StringComparison.OrdinalIgnoreCase)
+                || e.Equals("next-statement", StringComparison.OrdinalIgnoreCase));
 
     private static DialectRule Normalize(DialectRule r, string sourceName)
     {
@@ -304,11 +340,15 @@ public sealed partial class DialectRules
                     Fail($"{word} is a word Starforge already reads; rules may only add new statements");
                 }
 
-                var end = r.End?.Trim() ?? Fail("a statement rule needs \"end\": \"period\" or an END- word");
-                end = end.Equals(DialectRule.PeriodEnd, StringComparison.OrdinalIgnoreCase) ? DialectRule.PeriodEnd : end.ToUpperInvariant();
-                if (end != DialectRule.PeriodEnd && !(end.StartsWith("END-", StringComparison.Ordinal) && CobolWord().IsMatch(end)))
+                var rawEnd = r.End?.Trim() ?? Fail("a statement rule needs \"end\": \"period\", \"nextStatement\", \"comment\" or an END- word");
+                var end = rawEnd.Equals(DialectRule.PeriodEnd, StringComparison.OrdinalIgnoreCase) ? DialectRule.PeriodEnd
+                    : IsNextStatementEnd(rawEnd) ? DialectRule.NextStatementEnd
+                    : IsCommentEnd(rawEnd) ? DialectRule.CommentEnd
+                    : rawEnd.ToUpperInvariant();
+                if (end is not (DialectRule.PeriodEnd or DialectRule.NextStatementEnd or DialectRule.CommentEnd)
+                    && !(end.StartsWith("END-", StringComparison.Ordinal) && CobolWord().IsMatch(end)))
                 {
-                    Fail("\"end\" must be \"period\" or an END- word such as END-" + word);
+                    Fail("\"end\" must be \"period\", \"nextStatement\", \"comment\" or an END- word such as END-" + word);
                 }
 
                 if (r.PathList.Count > 0)
@@ -316,7 +356,8 @@ public sealed partial class DialectRules
                     Fail("\"paths\" belongs to notProgram rules");
                 }
 
-                return r with { Word = word, End = end, Paths = null, Reason = r.Reason?.Trim() };
+                var effects = end == DialectRule.CommentEnd ? StatementEffects.None : r.Effects;
+                return r with { Word = word, End = end, Effects = effects, Paths = null, Reason = r.Reason?.Trim() };
             }
 
             case DialectRuleKind.CopyAlias:
@@ -327,7 +368,7 @@ public sealed partial class DialectRules
                     Fail($"'{word}' is not a single include word");
                 }
 
-                if (word is "COPY" or "-COPY" or "INCLUDE" or "REPLACE" || Syntax.Parser.IsKnownVerb(word))
+                if (word is "COPY" or "-COPY" or "-INC" or "INCLUDE" or "REPLACE" || Syntax.Parser.IsKnownVerb(word))
                 {
                     Fail($"{word} is a word Starforge already reads");
                 }
@@ -338,6 +379,27 @@ public sealed partial class DialectRules
                 }
 
                 return r with { Word = word, Effects = StatementEffects.Unknown, Reason = r.Reason?.Trim() };
+            }
+
+            case DialectRuleKind.Exec:
+            {
+                var word = r.Word?.Trim().ToUpperInvariant() ?? Fail("an exec rule needs \"word\"");
+                if (!CobolWord().IsMatch(word))
+                {
+                    Fail($"'{word}' is not a COBOL word");
+                }
+
+                if (ReservedExecWords.Contains(word))
+                {
+                    Fail($"EXEC {word} is an interface Starforge already reads");
+                }
+
+                if (r.End is not null || r.PathList.Count > 0)
+                {
+                    Fail("an exec rule has only \"word\" and optional \"effects\"");
+                }
+
+                return r with { Word = word, End = null, Paths = null, Reason = r.Reason?.Trim() };
             }
 
             default:

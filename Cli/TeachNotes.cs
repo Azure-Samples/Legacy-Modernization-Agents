@@ -198,7 +198,12 @@ public sealed partial class TeachNotes(string folder)
 
     public static string RuleNote(DialectRule generic, IEnumerable<string> example)
     {
-        var kind = generic.Kind == DialectRuleKind.CopyAlias ? "include word" : "site statement";
+        var kind = generic.Kind switch
+        {
+            DialectRuleKind.CopyAlias => "include word",
+            DialectRuleKind.Exec => "EXEC interface",
+            _ => "site statement",
+        };
         var sb = new StringBuilder();
         sb.AppendLine($"# Starforge dialect: {kind} {generic.Word}");
         sb.AppendLine();

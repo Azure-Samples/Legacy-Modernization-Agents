@@ -62,6 +62,9 @@ public sealed class TeachScan
             .GroupBy(s => (s.Code, s.Word))
             .Select(g => new TeachGroup(g.Key.Code, g.Key.Word, g.OrderBy(s => s.Program, StringComparer.Ordinal).ThenBy(s => s.File, StringComparer.Ordinal).ThenBy(s => s.Line).ToList()))
             .OrderByDescending(g => g.Places)
+            .ThenBy(g => g.Sites[0].File, StringComparer.Ordinal)
+            .ThenBy(g => g.Sites[0].Line)
+            .ThenBy(g => g.Sites[0].Column)
             .ThenBy(g => g.Key, StringComparer.Ordinal)
             .ToList();
     }

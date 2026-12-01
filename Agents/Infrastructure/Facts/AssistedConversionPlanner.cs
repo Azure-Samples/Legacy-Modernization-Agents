@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
+using Starforge.Cobol.Dialect;
 
 namespace CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 
@@ -20,9 +21,10 @@ public static class AssistedConversionPlanner
     {
         thresholds ??= AssistedThresholds.Default;
         var catalog = ProgramSourceCatalog.FromStagingDirectory(sourceRoot);
+        var rules = LoadRules(sourceRoot);
         var plans = new List<AssistedProgramPlan>();
         foreach (var file in files.Where(f => !SourceTypeRegistry.IsCopybook(f.FileName)))
-            plans.Add(AssessProgram(gate, factsDirectory, file, sourceRoot, catalog, thresholds));
+            plans.Add(AssessProgram(gate, factsDirectory, file, sourceRoot, catalog, thresholds, rules));
 
         plans = PropagateCallees(plans, thresholds);
         plans = Ordered(plans);
@@ -41,7 +43,7 @@ public static class AssistedConversionPlanner
 
     internal static AssistedProgramPlan AssessProgram(
         DependencyEvidenceGate gate, string factsDirectory, CobolFile file, string sourceRoot,
-        ProgramSourceCatalog catalog, AssistedThresholds thresholds)
+        ProgramSourceCatalog catalog, AssistedThresholds thresholds, DialectRules? rules = null)
     {
         var identity = DependencyEvidenceGate.Identity(file, sourceRoot);
         if (!SourceTypeRegistry.IsCobolProgram(file.FileName))
@@ -50,6 +52,19 @@ public static class AssistedConversionPlanner
                 Blocks = [new(BlockCategories.NotAProgram, file.FileName, identity,
                     "This file is not a COBOL program, so it cannot be converted on its own.",
                     "Convert the program that uses it; copybooks convert as part of their programs.", "not-a-program")],
+            };
+
+        var rootLabel = Path.GetFileName(Path.GetFullPath(sourceRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        var notProgram = rules?.NotProgram(identity) ?? (string.IsNullOrEmpty(rootLabel) ? null : rules?.NotProgram($"{rootLabel}/{identity}"));
+        if (notProgram is not null)
+            return new(identity, AssistedLabels.Blocked)
+            {
+                Blocks = [new(BlockCategories.NotAProgram, file.FileName, identity,
+                    string.IsNullOrWhiteSpace(notProgram.Reason)
+                        ? $"Taught rule {notProgram.Id} marks this file as not a COBOL program."
+                        : $"Taught rule {notProgram.Id} marks this file as not a COBOL program: {notProgram.Reason}",
+                    $"Leave excluded, or run ./doctor.sh teach-parser remove {notProgram.Id} if it is a program.",
+                    $"taught-not-program:{notProgram.Id}")],
             };
 
         DependencyEvidence? evidence = null;
@@ -368,4 +383,17 @@ public static class AssistedConversionPlanner
 
     private static IEnumerable<string> Strings(JsonNode? node) =>
         (node as JsonArray ?? []).Select(item => item?.GetValue<string>()).Where(s => !string.IsNullOrEmpty(s))!;
+
+    private static DialectRules? LoadRules(string sourceRoot)
+    {
+        var explicitPath = Environment.GetEnvironmentVariable("STARFORGE_RULES");
+        var candidate = !string.IsNullOrWhiteSpace(explicitPath)
+            ? explicitPath
+            : Directory.GetParent(Path.GetFullPath(sourceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))) is { } parent
+                ? Path.Combine(parent.FullName, "Config", "starforge-dialect.local.json")
+                : null;
+        if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate)) return null;
+        try { return DialectRules.Load(candidate); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { return null; }
+    }
 }

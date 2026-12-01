@@ -198,14 +198,24 @@ public static partial class SourceReader
                 return;
             }
 
-            MarkOutside(number, raw, 1, 6, ReaderArea.Sequence, "sequence-area");
-            MarkOutside(number, raw, 73, int.MaxValue, ReaderArea.Identification, "identification-area");
-
             // Tabs are not valid in IBM fixed-form source; text they push into columns 73+ is a likely editing accident.
             if (hadTabs && raw.Length > ProgramAreaEnd && !IsBlank(raw, ProgramAreaEnd + 1, raw.Length) && _tabOverflowLines++ == 0)
             {
                 _firstTabOverflowLine = number;
             }
+
+            // CA Librarian -INC and Panvalet ++INCLUDE can start in columns 1-6; column 7 '-' remains string continuation.
+            if (IsColumnOneInclude(raw))
+            {
+                _inPrologue = false;
+                MarkOutside(number, raw, 73, int.MaxValue, ReaderArea.Identification, "identification-area");
+                AddLine(number, raw, SourceLineKind.Code, hadTabs, "column-1-include");
+                AppendCode(number, raw[..Math.Min(raw.Length, ProgramAreaEnd)], 1, false);
+                return;
+            }
+
+            MarkOutside(number, raw, 1, 6, ReaderArea.Sequence, "sequence-area");
+            MarkOutside(number, raw, 73, int.MaxValue, ReaderArea.Identification, "identification-area");
 
             if (raw.Length < 7 || IsBlank(raw, 7, ProgramAreaEnd))
             {
@@ -286,6 +296,30 @@ public static partial class SourceReader
             }
 
             AppendCode(number, content, 8, indicator == '-');
+        }
+
+        private static bool IsColumnOneInclude(string raw)
+        {
+            var area = raw.Length > ProgramAreaEnd ? raw[..ProgramAreaEnd] : raw;
+            var first = FirstNonBlank(area);
+            if (first is < 0 or >= 6)
+            {
+                return false;
+            }
+
+            var rest = area[first..];
+            foreach (var prefix in (ReadOnlySpan<string>)["-INC", "++INCLUDE", "-COPY"])
+            {
+                if (rest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    && rest.Length > prefix.Length
+                    && char.IsWhiteSpace(rest[prefix.Length])
+                    && FirstNonBlank(rest[(prefix.Length + 1)..]) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private void ProcessFree(int number, string raw, bool hadTabs)

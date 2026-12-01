@@ -49,6 +49,8 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         ["exec-without-end-exec"] = "an EXEC block without END-EXEC",
         ["malformed-copy-statement"] = "a COPY statement Starforge could not read",
         ["taught-statement-boundary"] = "a taught statement whose end Starforge could not find",
+        ["unsupported-statement"] = "a legacy or vendor statement Starforge does not parse yet",
+        ["exec-unknown-kind"] = "an EXEC interface Starforge does not know",
         ["expected-statement"] = "Starforge expected a statement here",
         ["missing-period"] = "a period Starforge expected is missing",
     };
@@ -288,14 +290,20 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                     continue;
                 }
 
-                if (rule.Kind == DialectRuleKind.Statement && automatic)
+                if (rule.Kind == DialectRuleKind.Statement && rule.End == DialectRule.CommentEnd)
+                {
+                    output.WriteLine("   Comment-only statement: recorded with effects none.");
+                    journal?.Effects("Comment-only statement: recorded with effects none.");
+                }
+                else if (rule.Kind is DialectRuleKind.Statement or DialectRuleKind.Exec && automatic)
                 {
                     output.WriteLine("   Kept as effects unknown: programs that use it stay Partial in the evidence.");
                     journal?.Effects("Effects unknown (automatic run): programs that use it stay Partial in the evidence.");
                 }
-                else if (rule.Kind == DialectRuleKind.Statement)
+                else if (rule.Kind is DialectRuleKind.Statement or DialectRuleKind.Exec)
                 {
-                    var effects = Ask($"   Can {rule.Word} change data or decide what runs next? Answer n only if you are sure it does neither. [n]o / [u]nsure (default unsure): ");
+                    var label = rule.Kind == DialectRuleKind.Exec ? $"EXEC {rule.Word}" : rule.Word!;
+                    var effects = Ask($"   Can {label} change data or decide what runs next? Answer n only if you are sure it does neither. [n]o / [u]nsure (default unsure): ");
                     if (effects == "n")
                     {
                         rule = rule with { Effects = StatementEffects.None };
@@ -572,16 +580,24 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         Answer with one JSON object and nothing else:
         {"category": "...", "explanation": "...", "rule": {...}}
         Categories:
-        - dialect-rule: a site or vendor extension, not standard COBOL, such as a preprocessor include word or a
-          site statement. rule is {"kind":"copyAlias"} when the word includes a member the way COPY does, or
-          {"kind":"statement","end":"period"} / {"kind":"statement","end":"END-<WORD>"} when the word starts a
-          statement; end says where that statement stops. When that word is not the word at the place (for
-          example an earlier statement without a period ran into it), add "word" with the word as it appears in
-          the excerpt, such as "W2".
-        - source-error: the code is wrong (typo, missing quote, misplaced text) and would not compile.
-        - not-cobol: the file is not a COBOL program (data, JCL, a listing, a definitions file).
+        - dialect-rule: a site, preprocessor or legacy vendor extension, not standard Enterprise COBOL. rule is:
+          * {"kind":"copyAlias"} when the word includes a member the way COPY does;
+          * {"kind":"exec"} when EXEC <WORD> ... END-EXEC names a site or vendor EXEC interface;
+          * {"kind":"statement","end":"END-<WORD>"} when an explicit END-<WORD> closes the statement;
+          * {"kind":"statement","end":"nextStatement"} when the verb has no END- word and stops before the next
+            COBOL statement, scope terminator (END-IF, …), ELSE, WHEN or period (for example legacy OS/VS verbs
+            such as EXAMINE, TRANSFORM or EXHIBIT, or site verbs used inside IF ... END-IF);
+          * {"kind":"statement","end":"period"} when the statement is always the last statement before the
+            sentence's period;
+          * {"kind":"statement","end":"comment"} when the word introduces a period-terminated comment in the
+            PROCEDURE DIVISION (such as OS/VS NOTE) whose text up to the next period is commentary, not code.
+          When that word is not the word at the place (for example an earlier statement without a period ran
+          into it), add "word" with the word as it appears in the excerpt, such as "W2".
+        - source-error: the code is wrong (typo, missing quote, misplaced text, text after a period that already
+          ended a NOTE) and would not compile.
+        - not-cobol: the file is not a COBOL program (data, JCL, sort control cards, a listing, a definitions file).
         - missing-copybook: the problem comes from a copybook that was not found.
-        - parser-gap: valid standard COBOL that a COBOL parser should read.
+        - parser-gap: valid standard Enterprise COBOL that a COBOL parser should read.
         Omit rule unless the category is dialect-rule. Keep explanation to two plain-language sentences.
         """;
 
@@ -654,12 +670,28 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
             { Category: "not-cobol" } when group.WholeFile => new DialectRule("not-programs", DialectRuleKind.NotProgram, Paths: group.Programs, Reason: reason),
             { Category: "dialect-rule", RuleKind: "copyAlias" } when word.Length > 0
                 => new DialectRule("copy-" + Slug(word), DialectRuleKind.CopyAlias, word, Reason: reason),
+            { Category: "dialect-rule", RuleKind: "exec" } when word.Length > 0
+                => new DialectRule("exec-" + Slug(word), DialectRuleKind.Exec, word, Reason: reason),
             { Category: "dialect-rule", RuleKind: "statement" } when word.Length > 0
-                => new DialectRule("stmt-" + Slug(word), DialectRuleKind.Statement, word,
-                    string.IsNullOrWhiteSpace(answer.End) ? DialectRule.PeriodEnd : answer.End.Trim(), Reason: reason),
+                => StatementCandidate(word, answer.End, reason),
             _ => null,
         };
         return rule is null ? null : rule with { Id = UniqueId(rule.Id, existing) };
+    }
+
+    private static DialectRule StatementCandidate(string word, string? rawEnd, string reason)
+    {
+        var end = string.IsNullOrWhiteSpace(rawEnd) ? DialectRule.PeriodEnd : rawEnd.Trim();
+        var isComment = end.Equals(DialectRule.CommentEnd, StringComparison.OrdinalIgnoreCase)
+            || end.Equals("comment-period", StringComparison.OrdinalIgnoreCase)
+            || end.Equals("commentPeriod", StringComparison.OrdinalIgnoreCase);
+        return new DialectRule(
+            "stmt-" + Slug(word),
+            DialectRuleKind.Statement,
+            word,
+            isComment ? DialectRule.CommentEnd : end,
+            isComment ? StatementEffects.None : StatementEffects.Unknown,
+            Reason: reason);
     }
 
     private static string RuleWord(TeachGroup group, TeachAnswer answer, IReadOnlyDictionary<string, string>? names)
@@ -758,11 +790,17 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         };
     }
 
-    private static string Label(TeachGroup g) => g.WholeFile ? "(whole file) " + g.Word : g.Word.Length == 0 ? "(no word)" : g.Word;
+    private static string Label(TeachGroup g)
+        => g.WholeFile ? "(whole file) " + g.Word
+            : g.Code == "exec-unknown-kind" && g.Word.Length > 0 ? "EXEC " + g.Word
+            : g.Word.Length == 0 ? "(no word)" : g.Word;
 
     private static string Describe(DialectRule r) => r.Kind switch
     {
         DialectRuleKind.CopyAlias => $"{r.Word} includes a member like COPY",
+        DialectRuleKind.Exec => $"EXEC {r.Word} ... END-EXEC is a site EXEC interface, effects {(r.Effects == StatementEffects.None ? "none" : "unknown")}",
+        DialectRuleKind.Statement when r.End == DialectRule.CommentEnd => $"{r.Word} starts a comment ending at the period, effects none",
+        DialectRuleKind.Statement when r.End == DialectRule.NextStatementEnd => $"{r.Word} is a site statement ending before the next statement or period, effects {(r.Effects == StatementEffects.None ? "none" : "unknown")}",
         DialectRuleKind.Statement => $"{r.Word} is a site statement ending at {(r.End == DialectRule.PeriodEnd ? "the period" : r.End)}, effects {(r.Effects == StatementEffects.None ? "none" : "unknown")}",
         _ => $"{r.PathList.Count} file(s) are not programs",
     };
@@ -803,7 +841,17 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
             ];
         }
 
-        var end = rule.End == DialectRule.PeriodEnd ? "." : " " + rule.End + ".";
+        if (rule.Kind == DialectRuleKind.Exec)
+        {
+            return
+            [
+                "EXAMPLE.cbl:",
+                A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. EXAMPLE."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
+                A("01  EX-FIELD PIC X(8)."), A("PROCEDURE DIVISION."), B($"EXEC {rule.Word} EX-FIELD END-EXEC."), B("GOBACK."),
+            ];
+        }
+
+        var end = rule.End is DialectRule.PeriodEnd or DialectRule.NextStatementEnd or DialectRule.CommentEnd ? "." : " " + rule.End + ".";
         return
         [
             "EXAMPLE.cbl:",

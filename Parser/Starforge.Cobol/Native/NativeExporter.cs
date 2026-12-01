@@ -188,7 +188,17 @@ public static class NativeExporter
                         case IdmsStatement { Kind: IdmsKind.DcReturn } dml:
                             idmsTransfers.Add(IdmsTransfer(dml, roots));
                             break;
+                        case TaughtStatement { EffectsKnown: false } taught:
+                            diagnostics.Add($"starforge-unsupported:taught-statement:{taught.Verb}");
+                            break;
                         case ExecStatementSyntax { Kind: ExecKind.Sql or ExecKind.SqlIms }:
+                            break;
+                        case ExecStatementSyntax { Kind: ExecKind.Other, Parsed: Exec.UnknownExec unknown } when result.Rules.Exec(unknown.Name) is { } execRule:
+                            if (execRule.Effects != Dialect.StatementEffects.None)
+                            {
+                                diagnostics.Add($"starforge-unsupported:taught-exec:{unknown.Name}");
+                            }
+
                             break;
                         case ExecStatementSyntax exec:
                             diagnostics.Add($"starforge-unsupported:{exec.Kind.ToString().ToLowerInvariant()}:{exec.Parsed.Operation}");
