@@ -1,4 +1,4 @@
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-01
 
 # Conversion Parity Validation
 
@@ -70,6 +70,7 @@ An axis with at least one expected symbol and **no code match at all** is theref
 
 - `FILLER`, level-88 condition names, level-66 renames and generated `TypedRecord*` types are excluded from `dataFields`. They are not storage a conversion is expected to reproduce. When a source declares no storage fields at all, such as a copybook of only condition names (IBM's `CEEIGZCT`), its condition names are compared on `dataFields` instead, because they are the whole contract.
 - Data nodes attributed to the `PROCEDURE DIVISION` are excluded. The parser surfaces COBOL special registers such as `WHEN-COMPILED` as data items with `sourceSection: PROCEDURE_DIVISION`; they are injected by the compiler, not declared by the program, so no conversion can carry them. Real storage always carries `WORKING_STORAGE`, `LINKAGE` or `FILE`.
+- Unreferenced copybook fields are excluded when scoring a program (`!IsCopybook`) whose unexpanded COBOL source includes at least one copybook (`COPY`, `-COPY`, `-INC`, `++INCLUDE`, or `EXEC SQL INCLUDE`). `StructuralContext.DataStructure` comes from copy-expanded COBOL, so a shared union copybook (such as a multi-record `DFHCOMMAREA`) otherwise expects dozens of fields the program never declares or touches. Only fields whose identifier—or direct level-88 condition name—appears in non-comment, non-literal program text remain expected; excluded counts are recorded in `dataFields.excluded` and `evidenceNotes`. Copybook artifacts themselves (`IsCopybook == true`) still score every declared member, and programs without unexpanded source or include directives retain all `DataStructure` fields.
 - Fields declared only by an auto-generated stub copybook are excluded — see *Evidence quality* below.
 - A `PERFORM ... UNTIL` operand that is also a data field is dropped from `procedures`; it names a condition, not a paragraph.
 - `CALL WS-PROGRAM-NAME` is not recorded as a callee. The variable holds a program name at runtime; treating the variable as a dependency would invent one.
