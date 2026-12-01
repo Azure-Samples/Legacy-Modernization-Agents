@@ -1,9 +1,20 @@
+using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CobolToQuarkusMigration.Helpers;
+using CobolToQuarkusMigration.Models;
 
 namespace CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 
-public sealed record GeneratedFileEntry(string Source, string Generated, string Kind);
+public sealed record GeneratedFileEntry(string Source, string Generated, string Kind)
+{
+    // Origin run folder for in-memory SHA-256 and parity carry checks; omitted from generated-source-map.json.
+    [JsonIgnore]
+    public string? From { get; init; }
+
+    [JsonIgnore]
+    public string? ConvertedIn { get; init; }
+}
 
 public sealed record CarriedProgram(string Program, string From, DateTime ConvertedAt)
 {
@@ -39,8 +50,10 @@ public static class GeneratedSourceMap
     {
         if (entries.Count == 0) return;
         var current = Read(folder).ToList();
-        var known = current.Select(e => e.Generated).ToHashSet(StringComparer.Ordinal);
-        current.AddRange(entries.Where(e => known.Add(e.Generated)));
+        var known = current.Select(e => e.Generated.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
+        current.AddRange(entries
+            .Select(e => e with { Generated = e.Generated.Replace('\\', '/') })
+            .Where(e => known.Add(e.Generated)));
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, FileName), JsonSerializer.Serialize(current, Json));
     }
@@ -81,12 +94,17 @@ public static class AssistedIncremental
                 missing[program.Program] = $"Earlier output not found in {Path.GetFileName(last.Folder)}; converting again.";
                 continue;
             }
-            carried.Add(new(program.Program, last.Folder, last.ConvertedAt) { ConvertedIn = last.ConvertedIn ?? Path.GetFileName(last.Folder) });
-            files.AddRange(own.Select(e => (last.Folder, e)));
+            var convertedIn = last.ConvertedIn ?? Path.GetFileName(last.Folder);
+            carried.Add(new(program.Program, last.Folder, last.ConvertedAt) { ConvertedIn = convertedIn });
+            files.AddRange(own.Select(e => (last.Folder, e with { From = last.Folder, ConvertedIn = convertedIn })));
         }
         // Carried programs use the copybook classes of their run; copybooks this run converts overwrite them.
         foreach (var folder in carried.Select(c => c.From).Distinct(StringComparer.Ordinal).OrderByDescending(f => f, StringComparer.Ordinal))
-            files.AddRange(MapOf(folder).Where(e => e.Kind == "copybook").Select(e => (folder, e)));
+        {
+            var convertedIn = Path.GetFileName(Path.GetFullPath(folder).TrimEnd('/', '\\'));
+            files.AddRange(MapOf(folder).Where(e => e.Kind == "copybook")
+                .Select(e => (folder, e with { From = folder, ConvertedIn = convertedIn })));
+        }
 
         var programs = plan.Programs.Select(p => missing.TryGetValue(p.Program, out var why) ? p with { Reconversion = why } : p).ToList();
         plan = plan with
@@ -120,7 +138,7 @@ public static class AssistedIncremental
     }
 
     // A map entry is trusted only when it stays inside its run folder.
-    private static string? Inside(string folder, string relative)
+    internal static string? Inside(string folder, string relative)
     {
         if (Path.IsPathRooted(relative)) return null;
         var root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -128,6 +146,127 @@ public static class AssistedIncremental
         return path.StartsWith(root, StringComparison.Ordinal) ? path : null;
     }
 
+    internal static bool SameSource(string a, string b) => Same(a, b);
+
     private static bool Same(string a, string b) =>
         string.Equals(a.Replace('\\', '/'), b.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase);
+
+    internal static string? FileSha256(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        try { return Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))); }
+        catch (IOException) { return null; }
+    }
+
+    internal static bool SameBytes(string folderA, string folderB, string relative) =>
+        Inside(folderA, relative) is { } a && Inside(folderB, relative) is { } b
+        && FileSha256(a) is { } ha && ha == FileSha256(b);
+
+    internal static string? ResolveOriginFolder(AssistedConversionPlan plan, GeneratedFileEntry entry)
+    {
+        if (!string.IsNullOrWhiteSpace(entry.From)) return entry.From;
+        if (entry.Kind == "program")
+            return plan.Carried.FirstOrDefault(c => Same(c.Program, entry.Source))?.From;
+        return plan.Carried.Select(c => c.From)
+            .Distinct(StringComparer.Ordinal)
+            .OrderByDescending(f => f, StringComparer.Ordinal)
+            .FirstOrDefault(f => Inside(f, entry.Generated) is { } path && File.Exists(path));
+    }
+
+    internal static bool OwnFilesModifiedOnDisk(
+        string outputFolder, CarriedProgram carried, IReadOnlyList<GeneratedFileEntry>? carriedFiles = null)
+    {
+        var own = GeneratedSourceMap.Read(carried.From)
+            .Where(e => e.Kind == "program" && Same(e.Source, carried.Program))
+            .ToList();
+        if (own.Count == 0 && carriedFiles is not null)
+            own = carriedFiles.Where(e => e.Kind == "program" && Same(e.Source, carried.Program)).ToList();
+        // Pure metadata tests without carried files on disk have nothing to compare against.
+        if (own.Count == 0) return false;
+        return own.Any(e => AssistedConversionScope.IsMutatedCarriedFile(e.Generated)
+            || Inside(outputFolder, e.Generated) is { } outPath && File.Exists(outPath)
+                && !SameBytes(carried.From, outputFolder, e.Generated));
+    }
+
+    internal static Dictionary<string, string> SnapshotCarriedHashes(string outputFolder, AssistedConversionPlan? plan)
+    {
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (plan is null) return hashes;
+        foreach (var entry in plan.CarriedFiles)
+        {
+            var rel = entry.Generated.Replace('\\', '/');
+            if (Inside(outputFolder, rel) is { } path && FileSha256(path) is { } hash)
+                hashes[rel] = hash;
+        }
+        return hashes;
+    }
+
+    internal static HashSet<string> FindMutatedCarriedFiles(
+        string outputFolder, AssistedConversionPlan? plan, IReadOnlyDictionary<string, string> beforeHashes)
+    {
+        var mutated = new HashSet<string>(StringComparer.Ordinal);
+        if (plan is null) return mutated;
+        foreach (var entry in plan.CarriedFiles)
+        {
+            var rel = entry.Generated.Replace('\\', '/');
+            var after = Inside(outputFolder, rel) is { } path ? FileSha256(path) : null;
+            beforeHashes.TryGetValue(rel, out var before);
+            if (!string.Equals(before, after, StringComparison.Ordinal))
+                mutated.Add(rel);
+        }
+        return mutated;
+    }
+
+    // Carried files live in the same project that Maven / dotnet build compiles, so compile repair needs
+    // their COBOL source identity whenever a regenerated peer breaks a carried caller (or vice versa).
+    internal static (IReadOnlyList<CodeFile> Files, IReadOnlyList<CobolFile> Sources) WithCarriedCompileInputs(
+        string outputFolder, string sourceRoot, IReadOnlyList<CodeFile> generatedFiles, IReadOnlyList<CobolFile> sourceFiles)
+    {
+        if (AssistedConversionScope.Plan is not { CarriedFiles.Count: > 0 } plan)
+            return (generatedFiles, sourceFiles);
+
+        var existingGenerated = generatedFiles
+            .Where(f => !string.IsNullOrWhiteSpace(f.FilePath))
+            .Select(f => Path.GetFullPath(f.FilePath))
+            .ToHashSet(StringComparer.Ordinal);
+        var existingSources = sourceFiles.ToDictionary(
+            s => SourcePathHelper.ForFile(s).Replace('\\', '/'),
+            StringComparer.Ordinal);
+        var mergedFiles = generatedFiles.ToList();
+        var mergedSources = sourceFiles.ToList();
+
+        foreach (var entry in plan.CarriedFiles)
+        {
+            if (Inside(outputFolder, entry.Generated) is not { } genPath || !File.Exists(genPath))
+                continue;
+            if (!existingGenerated.Add(genPath))
+                continue;
+            var srcPath = Path.GetFullPath(Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(entry.Source)));
+            var srcKey = srcPath.Replace('\\', '/');
+            if (!existingSources.TryGetValue(srcKey, out var cobolFile))
+            {
+                if (!File.Exists(srcPath)) continue;
+                cobolFile = new CobolFile
+                {
+                    FileName = Path.GetFileName(srcPath),
+                    FilePath = srcPath,
+                    Content = File.ReadAllText(srcPath),
+                    IsCopybook = entry.Kind == "copybook" || SourceTypeRegistry.IsCopybook(entry.Source),
+                };
+                existingSources[srcKey] = cobolFile;
+                mergedSources.Add(cobolFile);
+            }
+            mergedFiles.Add(new CodeFile
+            {
+                FileName = Path.GetFileName(genPath),
+                FilePath = genPath,
+                Content = File.ReadAllText(genPath),
+                OriginalCobolFileName = SourcePathHelper.NormalizeRelativePath(entry.Source),
+                OriginalSourcePath = SourcePathHelper.ForFile(cobolFile),
+                TargetLanguage = genPath.EndsWith(".java", StringComparison.OrdinalIgnoreCase)
+                    ? "Java" : "CSharp",
+            });
+        }
+        return (mergedFiles, mergedSources);
+    }
 }

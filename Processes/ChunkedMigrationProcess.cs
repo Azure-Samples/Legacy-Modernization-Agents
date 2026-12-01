@@ -429,6 +429,10 @@ public class ChunkedMigrationProcess
                 if (_settings.CompileGate.Enabled && largeFileResults.All(result => result.Success))
                 {
                     progressCallback?.Invoke("Compiling generated code", 6, 6, null);
+                    var beforeCarriedHashes = AssistedIncremental.SnapshotCarriedHashes(
+                        outputFolder, AssistedConversionScope.Plan);
+                    var (compileFiles, compileSources) = AssistedIncremental.WithCarriedCompileInputs(
+                        outputFolder, _sourceRoot, allFiles, cobolFiles);
                     _compileGate = await CSharpCompileGate.RunAsync(
                         outputFolder,
                         ConversionNamespacePolicy.Root("C#"),
@@ -438,9 +442,11 @@ public class ChunkedMigrationProcess
                         _logger,
                         callTargets: SourceCallTargets,
                         cancellationToken: cancellationToken,
-                        generatedFiles: allFiles,
-                        sourceFiles: cobolFiles,
+                        generatedFiles: compileFiles,
+                        sourceFiles: compileSources,
                         sourceDirectory: cobolSourceFolder);
+                    AssistedConversionScope.RecordMutatedCarriedFiles(
+                        AssistedIncremental.FindMutatedCarriedFiles(outputFolder, AssistedConversionScope.Plan, beforeCarriedHashes));
                 }
             }
             else
@@ -521,6 +527,10 @@ public class ChunkedMigrationProcess
                 _logger.LogWarning(persistenceError, "Failed to finalize migration run {RunId}", runId);
             }
             throw;
+        }
+        finally
+        {
+            AssistedConversionScope.Clear();
         }
     }
 

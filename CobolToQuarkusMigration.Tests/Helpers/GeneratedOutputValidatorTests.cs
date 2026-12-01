@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CobolToQuarkusMigration.Agents;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
 using FluentAssertions;
@@ -143,6 +144,118 @@ public sealed class GeneratedOutputValidatorTests : IDisposable
         report.Programs.Single().Failed.Should().BeTrue();
         report.Programs.Single().LostAxes.Should().Contain("dataFields");
         (await File.ReadAllTextAsync(file.FilePath)).Should().Contain("replacement").And.NotContain("neededValue");
+    }
+
+    [Fact]
+    public async Task Run_IncrementalCompileRepairMutatesCarriedJavaFile_RemeasuresParityFromDiskAndUpdatesConvertedIn()
+    {
+        var root = Path.GetFullPath(Path.Combine(".test-artifacts", $"validator-carried-repair-{Guid.NewGuid():N}"));
+        var sourceRoot = Path.Combine(root, "source");
+        var factsRoot = Path.Combine(root, "output", "rekt");
+        var javaRoot = Path.Combine(root, "output", "java");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(factsRoot);
+
+        try
+        {
+            async Task<CobolFile> WriteProgramAsync(string name, string paragraph, string field)
+            {
+                var path = Path.Combine(sourceRoot, name);
+                var cobol = $"       IDENTIFICATION DIVISION.\n       PROGRAM-ID. {Path.GetFileNameWithoutExtension(name)}.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-REC.\n          05 {field} PIC 9(4).\n       PROCEDURE DIVISION.\n       {paragraph}.\n           STOP RUN.\n";
+                await File.WriteAllTextAsync(path, cobol);
+                await File.WriteAllTextAsync(Path.Combine(factsRoot, $"flow-ast-{name}.json"),
+                    JsonSerializer.Serialize(new { nodeType = "PARAGRAPH", name = paragraph, startLine = 8, endLine = 9 }));
+                await File.WriteAllTextAsync(Path.Combine(factsRoot, $"flow-data-{name}.json"),
+                    JsonSerializer.Serialize(new { children = new[] { new { name = field, level = 5, pic = "PIC 9(4)" } } }));
+                DependencyEvidenceFixture.Write(root, sourceRoot, name);
+                return new CobolFile { FileName = name, FilePath = path, Content = cobol };
+            }
+
+            var a = await WriteProgramAsync("A.cbl", "PROCESS-ALPHA", "ALPHA-AMOUNT");
+            var b = await WriteProgramAsync("B.cbl", "PROCESS-BRAVO", "BRAVO-AMOUNT");
+
+            var run1 = Path.Combine(javaRoot, "20261130-100000");
+            ConversionEligibility.Select([a, b], sourceRoot, factsRoot, run1,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            var aPath1 = Path.Combine(run1, "com/example/A.java");
+            var bPath1 = Path.Combine(run1, "com/example/B.java");
+            Directory.CreateDirectory(Path.GetDirectoryName(aPath1)!);
+            await File.WriteAllTextAsync(aPath1, "package com.example; public class A { void processAlpha() { int alphaAmount = brokenCarriedCall(); } }");
+            await File.WriteAllTextAsync(bPath1, "package com.example; public class B { void processBravo() { int bravoAmount = 1; } }");
+            var aFile1 = new CodeFile { FileName = "A.java", FilePath = aPath1, OriginalCobolFileName = "A.cbl", OriginalSourcePath = a.FilePath, TargetLanguage = "Java" };
+            var bFile1 = new CodeFile { FileName = "B.java", FilePath = bPath1, OriginalCobolFileName = "B.cbl", OriginalSourcePath = b.FilePath, TargetLanguage = "Java" };
+            await ConversionParityPostPass.RunAsync([aFile1, bFile1], run1, "Java",
+                sourcePrograms: [a.FilePath, b.FilePath], repositoryRoot: root, sourceDirectory: sourceRoot, applyGate: false);
+            AssistedRunOutcome.Record(AssistedConversionScope.Plan!, run1);
+            AssistedConversionScope.Clear();
+
+            // Run 2: B changes and reconverts cleanly; A is carried, but javac reports an error inside carried A.java.
+            await File.AppendAllTextAsync(b.FilePath, "      * changed\n");
+            b = new CobolFile { FileName = b.FileName, FilePath = b.FilePath, Content = await File.ReadAllTextAsync(b.FilePath) };
+            DependencyEvidenceFixture.Write(root, sourceRoot, "B.cbl");
+
+            var run2 = Path.Combine(javaRoot, "20261130-110000");
+            var selected2 = ConversionEligibility.Select([a, b], sourceRoot, factsRoot, run2,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            selected2.Should().ContainSingle().Which.FileName.Should().Be("B.cbl");
+
+            var bPath2 = Path.Combine(run2, "com/example/B.java");
+            Directory.CreateDirectory(Path.GetDirectoryName(bPath2)!);
+            await File.WriteAllTextAsync(bPath2, "package com.example; public class B { void processBravo() { int bravoAmount = 2; } }");
+            var bFile2 = new CodeFile
+            {
+                FileName = "B.java", FilePath = bPath2, Content = await File.ReadAllTextAsync(bPath2),
+                OriginalCobolFileName = "B.cbl", OriginalSourcePath = b.FilePath, TargetLanguage = "Java",
+            };
+
+            var fakeMaven = Path.Combine(run2, OperatingSystem.IsWindows() ? "fake-maven.cmd" : "fake-maven");
+            await File.WriteAllTextAsync(fakeMaven, OperatingSystem.IsWindows()
+                ? "@echo off\r\nfindstr brokenCarriedCall com\\example\\A.java >nul\r\nif errorlevel 1 exit /b 0\r\necho [ERROR] com/example/A.java:[1,1] cannot find symbol: method brokenCarriedCall()\r\nexit /b 1\r\n"
+                : "#!/bin/sh\nif ! grep -q brokenCarriedCall com/example/A.java; then exit 0; fi\nprintf '[ERROR] com/example/A.java:[1,1] cannot find symbol: method brokenCarriedCall()\\n'\nexit 1\n");
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(fakeMaven, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var carriedA2Path = Path.Combine(run2, "com/example/A.java");
+            var repairCalls = 0;
+            var result = await GeneratedOutputValidator.RunAsync(
+                [bFile2], [b], sourceRoot, run2, TargetLanguage.Java,
+                new CompileGateSettings { MaxRepairRounds = 1 }, NullLogger.Instance,
+                request =>
+                {
+                    repairCalls++;
+                    request.CompilerDiagnostics.Should().ContainSingle();
+                    request.Source.Should().Contain("ALPHA-AMOUNT");
+                    return Task.FromResult<IReadOnlyDictionary<string, string>?>(new Dictionary<string, string>
+                    {
+                        // Compile fix removes brokenCarriedCall() and drops processAlpha/alphaAmount so live parity becomes 0.
+                        [carriedA2Path] = "package com.example; public class A { int replacementOnly = 1; }"
+                    });
+                },
+                new MigrationExecutionOptions { RepositoryRoot = root, MavenExecutable = fakeMaven });
+
+            repairCalls.Should().Be(1);
+            result.JavaBuild!.Compiled.Should().BeTrue();
+            result.Accepted.Should().BeFalse();
+
+            var parity2 = JsonSerializer.Deserialize<ConversionParityReport>(
+                await File.ReadAllTextAsync(Path.Combine(run2, ConversionParityPostPass.ArtifactName)))!;
+            var recheckedA = parity2.Programs.Single(p => p.Program == "A.cbl");
+            recheckedA.Score.Should().Be(0);
+            recheckedA.Failed.Should().BeTrue();
+            recheckedA.EvidenceNotes.Should().NotContain(note => ConversionParityPostPass.IsCarryNote(note));
+            parity2.Programs.Single(p => p.Program == "B.cbl").Score.Should().Be(1.0);
+            parity2.BelowThresholdCount.Should().Be(1);
+
+            AssistedRunOutcome.Record(AssistedConversionScope.Plan!, run2);
+            var record2 = AssistedConversionRecord.Load(run2)!;
+            record2.Programs["A.cbl"].ConvertedIn.Should().Be("20261130-110000");
+            record2.Programs["B.cbl"].ConvertedIn.Should().Be("20261130-110000");
+        }
+        finally
+        {
+            AssistedConversionScope.Clear();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
     }
 
     private async Task<(CobolFile Source, CodeFile File)> WriteAsync(string code)

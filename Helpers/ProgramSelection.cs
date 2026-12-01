@@ -134,7 +134,7 @@ public static class ProgramSelection
     /// tested by position. Folding that into the pattern instead invites a match that backtracks
     /// around the asterisk and follows a COPY that was deliberately commented out.
     /// </remarks>
-    private static IEnumerable<string> CopyTargets(string? content)
+    internal static IEnumerable<string> CopyTargets(string? content)
     {
         if (string.IsNullOrEmpty(content)) return Enumerable.Empty<string>();
 

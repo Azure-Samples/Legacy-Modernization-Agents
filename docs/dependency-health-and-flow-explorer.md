@@ -92,8 +92,16 @@ portal run detail say how many programs were unchanged and skipped. When every p
 unchanged, nothing is sent to the AI and nothing is copied; the run ends with "Nothing changed" and
 the plan says which run holds each program's output. `--reconvert-all` (or
 `CONVERSION_RECONVERT_ALL=true`, `ConversionSettings.ReconvertAll`) converts everything again.
-`--clean-output` deletes the earlier runs and so their records. Each run's `conversion-parity.json`
-covers the programs it converted; parity for an unchanged program stays in the run that converted it.
+`--clean-output` deletes the earlier runs and so their records. Each incremental run that writes
+generated output retains carried entries in `generated-source-map.json`, carries evaluated
+`conversion-parity.json` entries forward with a deduplicated `"Carried unchanged from <ConvertedIn>."`
+note (falling back to live evaluation from disk if no earlier parity entry exists), and recomputes
+parity summary totals across newly converted and carried programs. Carried files also participate in
+compile-gate repair: if compile repair edits a carried file or a bound copybook's generated output
+changes, post-compile parity re-evaluates the affected program from disk instead of reusing its old
+score, and `assisted-conversion-record.json` updates `ConvertedIn` when a carried program's own file
+was modified. When every program is unchanged (`NothingToConvert`), output and `conversion-parity.json`
+remain in the earlier run folder that produced them.
 
 `dotnet run -- dependency-plan --source source --facts output/rekt` plans without a model and
 prints the labels, counts and top reasons (`--output <dir>` also writes the plan files, `--mode draft`

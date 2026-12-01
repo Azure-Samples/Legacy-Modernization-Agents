@@ -21,6 +21,10 @@ public static class ConversionParityPostPass
 
     private const double DefaultThreshold = 0.75;
     private const int DefaultMaxParallelRepairs = 4;
+    private const string CarryNotePrefix = "Carried unchanged from ";
+
+    internal static bool IsCarryNote(string note) =>
+        note.StartsWith(CarryNotePrefix, StringComparison.Ordinal);
 
     public static async Task<string> RunAsync(
         IEnumerable<CodeFile> generatedFiles,
@@ -49,6 +53,9 @@ public static class ConversionParityPostPass
         var files = generatedFiles
             .Where(f => !string.IsNullOrWhiteSpace(f.FilePath))
             .ToList();
+        var activePlan = AssistedConversionScope.Plan;
+        var hasCarried = activePlan is { NothingToConvert: false }
+            && (activePlan.Carried.Count > 0 || activePlan.CarriedFiles.Count > 0);
         Directory.CreateDirectory(outputFolder);
         await File.WriteAllTextAsync(Path.Combine(outputFolder, "generated-source-map.json"),
             JsonSerializer.Serialize(files.Select(file => new
@@ -58,6 +65,8 @@ public static class ConversionParityPostPass
                 kind = Helpers.SourceTypeRegistry.IsCopybook(FileIdentity(file))
                     ? "copybook" : "program"
             }), new JsonSerializerOptions { WriteIndented = true }), cancellationToken);
+        if (activePlan is { NothingToConvert: false } && activePlan.CarriedFiles.Count > 0)
+            GeneratedSourceMap.Merge(outputFolder, activePlan.CarriedFiles);
 
         var namedPrograms = (sourcePrograms ?? Enumerable.Empty<string>())
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -74,7 +83,7 @@ public static class ConversionParityPostPass
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        if (files.Count == 0 && expectedPrograms.Count == 0) return string.Empty;
+        if (files.Count == 0 && expectedPrograms.Count == 0 && !hasCarried) return string.Empty;
 
         var threshold = ReadThreshold(logger);
         var gate = ReadGate(logger);
@@ -259,19 +268,28 @@ public static class ConversionParityPostPass
             results.Add(NoOutput(program, ambiguousPrograms.TryGetValue(program, out var n) ? n : 1));
         }
 
+        if (hasCarried)
+        {
+            var carriedResults = await CollectCarriedResultsAsync(
+                activePlan!, outputFolder, sourceRoot, factsDir, targetLanguage, threshold,
+                provider, stubCopybooks, converted, repair, Identity, logger, cancellationToken);
+            results.AddRange(carriedResults);
+        }
+
         if (preserveRepairHistory)
         {
             var previous = JsonSerializer.Deserialize<ConversionParityReport>(
                 await File.ReadAllTextAsync(Path.Combine(outputFolder, ArtifactName), cancellationToken))
                 ?? throw new InvalidOperationException("Cannot revalidate a missing parity report.");
             var history = previous.Programs.ToDictionary(program => program.Program, StringComparer.OrdinalIgnoreCase);
-            results = results.Select(result => history.TryGetValue(result.Program, out var old)
-                ? result with
-                {
-                    RepairAttempts = old.RepairAttempts, AcceptedRepairs = old.AcceptedRepairs, RepairNote = old.RepairNote,
-                    RepairBatches = old.RepairBatches, TooLargeToRepair = old.TooLargeToRepair,
-                }
-                : result).ToList();
+            results = results.Select(result =>
+                history.TryGetValue(result.Program, out var old) && (!HasCarryNote(old) || HasCarryNote(result))
+                    ? result with
+                    {
+                        RepairAttempts = old.RepairAttempts, AcceptedRepairs = old.AcceptedRepairs, RepairNote = old.RepairNote,
+                        RepairBatches = old.RepairBatches, TooLargeToRepair = old.TooLargeToRepair,
+                    }
+                    : result).ToList();
         }
         var report = BuildReport(results, targetLanguage, threshold, gate);
         await WriteArtifactAsync(report, outputFolder, logger);
@@ -477,8 +495,321 @@ public static class ConversionParityPostPass
             NotEvaluatedCount = results.Count - evaluated.Count,
             BelowThresholdCount = stamped.Count(r => r.Failed),
             AverageScore = evaluated.Count == 0 ? null : Math.Round(evaluated.Average(r => r.Score!.Value), 4),
-            ReducedEvidenceCount = evaluated.Count(r => r.EvidenceNotes.Count > 0),
+            ReducedEvidenceCount = evaluated.Count(r => r.EvidenceNotes.Any(n => !IsCarryNote(n))),
         };
+    }
+
+    private static bool HasCarryNote(ProgramParityResult result) =>
+        result.EvidenceNotes.Any(IsCarryNote);
+
+    private static string? ExtractCarryOrigin(ProgramParityResult cached)
+    {
+        var existing = cached.EvidenceNotes.FirstOrDefault(IsCarryNote);
+        if (existing is null) return null;
+        var origin = existing[CarryNotePrefix.Length..].TrimEnd('.');
+        return string.IsNullOrWhiteSpace(origin) ? null : origin;
+    }
+
+    private static ProgramParityResult WithCarryNote(
+        ProgramParityResult cached, string identity, string? explicitOrigin, string fromFolder)
+    {
+        var origin = !string.IsNullOrWhiteSpace(explicitOrigin)
+            ? explicitOrigin
+            : ExtractCarryOrigin(cached) ?? Path.GetFileName(Path.GetFullPath(fromFolder).TrimEnd('/', '\\'));
+        var note = $"Carried unchanged from {origin}.";
+        // Strip earlier carry notes so multi-hop carries never stack duplicate stamps.
+        var notes = cached.EvidenceNotes
+            .Where(n => !IsCarryNote(n))
+            .Append(note)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return cached with { Program = identity, EvidenceNotes = notes };
+    }
+
+    private static async Task<List<ProgramParityResult>> CollectCarriedResultsAsync(
+        AssistedConversionPlan plan,
+        string outputFolder,
+        string sourceRoot,
+        string factsDir,
+        string targetLanguage,
+        double threshold,
+        StructuralContextProvider provider,
+        StubCopybookCatalog stubCopybooks,
+        HashSet<string> converted,
+        Func<ParityRepairRequest, Task<IReadOnlyDictionary<string, string>?>>? repair,
+        Func<string, string> Identity,
+        ILogger? logger,
+        CancellationToken cancellationToken)
+    {
+        var maps = new Dictionary<string, IReadOnlyList<GeneratedFileEntry>>(StringComparer.Ordinal);
+        IReadOnlyList<GeneratedFileEntry> MapOf(string folder)
+        {
+            var key = Path.GetFullPath(folder);
+            if (!maps.TryGetValue(key, out var entries))
+                maps[key] = entries = GeneratedSourceMap.Read(key);
+            return entries;
+        }
+
+        var reports = new Dictionary<string, ConversionParityReport?>(StringComparer.Ordinal);
+        async ValueTask<ConversionParityReport?> ReportOfAsync(string folder)
+        {
+            var key = Path.GetFullPath(folder);
+            if (reports.TryGetValue(key, out var existing)) return existing;
+            var path = Path.Combine(key, ArtifactName);
+            ConversionParityReport? parsed = null;
+            if (File.Exists(path))
+            {
+                try
+                {
+                    parsed = JsonSerializer.Deserialize<ConversionParityReport>(
+                        await File.ReadAllTextAsync(path, cancellationToken));
+                }
+                catch (Exception ex) when (ex is IOException or JsonException)
+                {
+                    logger?.LogWarning(ex, "[ConversionParity] Could not read prior parity artifact at {Path}; evaluating carried files from disk.", path);
+                }
+            }
+            reports[key] = parsed;
+            return parsed;
+        }
+
+        var outputMap = MapOf(outputFolder);
+
+        async Task<bool> BoundCopybooksUnchangedAsync(CarriedProgram carried, string programIdentity)
+        {
+            var boundRefs = new List<string>();
+            var evidence = DependencyEvidenceGate.LoadEvidence(factsDir, programIdentity)
+                ?? DependencyEvidenceGate.LoadEvidence(factsDir, carried.Program);
+            if (evidence is not null)
+            {
+                foreach (var def in evidence.Definitions.Where(d => d.Kind == "COPY"))
+                {
+                    if (!string.IsNullOrWhiteSpace(def.Path)) boundRefs.Add(Identity(def.Path));
+                    else if (!string.IsNullOrWhiteSpace(def.Name)) boundRefs.Add(def.Name);
+                }
+            }
+            else
+            {
+                foreach (var cb in ProgramFactsArtifactLocator.TryLoad(factsDir, programIdentity)?.Data.CopybooksUsed ?? [])
+                {
+                    if (!string.IsNullOrWhiteSpace(cb)) boundRefs.Add(cb);
+                }
+                var srcPath = Path.GetFullPath(Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(programIdentity)));
+                if (File.Exists(srcPath))
+                {
+                    foreach (var target in Helpers.ProgramSelection.CopyTargets(await File.ReadAllTextAsync(srcPath, cancellationToken)))
+                        boundRefs.Add(target);
+                }
+            }
+
+            if (boundRefs.Count == 0) return true;
+
+            bool MatchesBound(string mapSource, string bound)
+            {
+                var rel = Identity(mapSource);
+                if (bound.Contains('/') || bound.Contains('\\'))
+                    return string.Equals(rel, SourcePathHelper.NormalizeRelativePath(bound), StringComparison.OrdinalIgnoreCase);
+                if (bound.Contains('.'))
+                    return string.Equals(rel, bound, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(Path.GetFileName(rel), bound, StringComparison.OrdinalIgnoreCase);
+                return string.Equals(Path.GetFileNameWithoutExtension(rel), bound, StringComparison.OrdinalIgnoreCase);
+            }
+
+            var fromCopybooks = MapOf(carried.From)
+                .Where(e => e.Kind == "copybook" && boundRefs.Any(b => MatchesBound(e.Source, b)))
+                .Select(e => e.Generated.Replace('\\', '/'))
+                .ToHashSet(StringComparer.Ordinal);
+            var outCopybooks = outputMap
+                .Where(e => e.Kind == "copybook" && boundRefs.Any(b => MatchesBound(e.Source, b)))
+                .Select(e => e.Generated.Replace('\\', '/'))
+                .ToHashSet(StringComparer.Ordinal);
+
+            if (!fromCopybooks.SetEquals(outCopybooks)) return false;
+            return outCopybooks.All(rel =>
+                !AssistedConversionScope.IsMutatedCarriedFile(rel)
+                && AssistedIncremental.SameBytes(carried.From, outputFolder, rel));
+        }
+
+        async Task<ProgramParityResult> EvaluateCarriedOnDiskAsync(
+            string identity, IReadOnlyList<string> fullPaths, bool allowRepair)
+        {
+            var existingPaths = fullPaths.Where(File.Exists).Distinct(StringComparer.Ordinal).ToList();
+            if (existingPaths.Count == 0)
+                return NoOutput(identity, 1);
+
+            var names = existingPaths.Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal).ToList();
+            var generatedFile = names.Count == 1 ? names[0]! : $"{names[0]} (+{names.Count - 1} more)";
+            var parts = new List<string>();
+            var current = new Dictionary<string, string>(StringComparer.Ordinal);
+            var readFailures = new List<string>();
+            foreach (var path in existingPaths)
+            {
+                try
+                {
+                    var text = await File.ReadAllTextAsync(path, cancellationToken);
+                    parts.Add(text);
+                    current[path] = text;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    readFailures.Add($"{Path.GetFileName(path)} ({ex.GetType().Name})");
+                }
+            }
+
+            if (parts.Count == 0)
+            {
+                return new ProgramParityResult
+                {
+                    Program = identity,
+                    GeneratedFile = generatedFile,
+                    Outcome = ParityOutcome.NotEvaluated,
+                    NotEvaluatedReason = $"Generated output on disk could not be read: {string.Join(", ", readFailures)}.",
+                };
+            }
+
+            StructuralContext? context = null;
+            try
+            {
+                context = await provider.GetAsync(identity);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex, "[ConversionParity] StructuralContext lookup failed for carried {Program}", identity);
+            }
+
+            var facts = ProgramFactsArtifactLocator.TryLoad(factsDir, identity);
+            var measured = ConversionParityValidator.Evaluate(
+                identity, generatedFile, string.Join("\n", parts), context, facts, stubCopybooks);
+            if (readFailures.Count > 0)
+            {
+                measured = new ProgramParityResult
+                {
+                    Program = identity,
+                    GeneratedFile = generatedFile,
+                    Outcome = ParityOutcome.NotEvaluated,
+                    NotEvaluatedReason = $"Partial generated output: could not read {string.Join(", ", readFailures)}.",
+                };
+            }
+            else if (allowRepair && repair is not null && Fails(measured, threshold))
+            {
+                var sourcePath = Path.GetFullPath(Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(identity)));
+                if (File.Exists(sourcePath))
+                {
+                    measured = await RepairAsync(
+                        measured,
+                        await File.ReadAllTextAsync(sourcePath, cancellationToken),
+                        current,
+                        targetLanguage,
+                        threshold,
+                        repair,
+                        candidate => ConversionParityValidator.Evaluate(
+                            identity, generatedFile, string.Join("\n", candidate.Values), context, facts, stubCopybooks),
+                        logger,
+                        cancellationToken);
+                }
+            }
+
+            return measured;
+        }
+
+        var carriedResults = new List<ProgramParityResult>();
+
+        foreach (var carried in plan.Carried)
+        {
+            var program = Identity(carried.Program);
+            if (!converted.Add(program)) continue;
+
+            var ownOut = outputMap
+                .Where(e => e.Kind == "program" && AssistedIncremental.SameSource(Identity(e.Source), program))
+                .ToList();
+            if (ownOut.Count == 0)
+            {
+                ownOut = plan.CarriedFiles
+                    .Where(e => e.Kind == "program" && AssistedIncremental.SameSource(Identity(e.Source), program))
+                    .ToList();
+            }
+
+            var ownFrom = MapOf(carried.From)
+                .Where(e => e.Kind == "program" && AssistedIncremental.SameSource(Identity(e.Source), program))
+                .ToList();
+            if (ownFrom.Count == 0) ownFrom = ownOut;
+
+            var outRels = ownOut.Select(e => e.Generated.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
+            var fromRels = ownFrom.Select(e => e.Generated.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
+            var ownUnchanged = outRels.Count > 0
+                && outRels.SetEquals(fromRels)
+                && outRels.All(rel =>
+                    !AssistedConversionScope.IsMutatedCarriedFile(rel)
+                    && AssistedIncremental.SameBytes(carried.From, outputFolder, rel));
+            var copybooksUnchanged = ownUnchanged && await BoundCopybooksUnchangedAsync(carried, program);
+
+            if (ownUnchanged && copybooksUnchanged)
+            {
+                var priorReport = await ReportOfAsync(carried.From);
+                var cached = priorReport?.Programs.FirstOrDefault(p =>
+                    AssistedIncremental.SameSource(Identity(p.Program), program)
+                    || AssistedIncremental.SameSource(p.Program, carried.Program));
+                if (cached is { Outcome: ParityOutcome.Evaluated })
+                {
+                    carriedResults.Add(WithCarryNote(cached, program, carried.ConvertedIn, carried.From));
+                    continue;
+                }
+            }
+
+            var fullPaths = ownOut
+                .Select(e => AssistedIncremental.Inside(outputFolder, e.Generated))
+                .Where(p => p is not null)
+                .Select(p => p!)
+                .ToList();
+            carriedResults.Add(await EvaluateCarriedOnDiskAsync(program, fullPaths, allowRepair: !ownUnchanged));
+        }
+
+        foreach (var cbGroup in plan.CarriedFiles
+            .Where(e => e.Kind == "copybook")
+            .GroupBy(e => Identity(e.Source), StringComparer.OrdinalIgnoreCase))
+        {
+            var copybook = cbGroup.Key;
+            if (string.IsNullOrWhiteSpace(copybook) || !converted.Add(copybook)) continue;
+
+            var fromFolder = cbGroup
+                .Select(e => AssistedIncremental.ResolveOriginFolder(plan, e))
+                .FirstOrDefault(f => !string.IsNullOrWhiteSpace(f));
+            var entries = outputMap
+                .Where(e => e.Kind == "copybook" && AssistedIncremental.SameSource(Identity(e.Source), copybook))
+                .ToList();
+            if (entries.Count == 0) entries = cbGroup.ToList();
+
+            var outRels = entries.Select(e => e.Generated.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
+            var ownUnchanged = !string.IsNullOrWhiteSpace(fromFolder)
+                && outRels.Count > 0
+                && outRels.All(rel =>
+                    !AssistedConversionScope.IsMutatedCarriedFile(rel)
+                    && AssistedIncremental.SameBytes(fromFolder!, outputFolder, rel));
+
+            if (ownUnchanged)
+            {
+                var priorReport = await ReportOfAsync(fromFolder!);
+                var cached = priorReport?.Programs.FirstOrDefault(p =>
+                    AssistedIncremental.SameSource(Identity(p.Program), copybook)
+                    || AssistedIncremental.SameSource(p.Program, cbGroup.First().Source));
+                if (cached is { Outcome: ParityOutcome.Evaluated })
+                {
+                    var explicitOrigin = ExtractCarryOrigin(cached)
+                        ?? cbGroup.Select(e => e.ConvertedIn).FirstOrDefault(c => !string.IsNullOrWhiteSpace(c));
+                    carriedResults.Add(WithCarryNote(cached, copybook, explicitOrigin, fromFolder!));
+                    continue;
+                }
+            }
+
+            var fullPaths = entries
+                .Select(e => AssistedIncremental.Inside(outputFolder, e.Generated))
+                .Where(p => p is not null)
+                .Select(p => p!)
+                .ToList();
+            carriedResults.Add(await EvaluateCarriedOnDiskAsync(copybook, fullPaths, allowRepair: !ownUnchanged));
+        }
+
+        return carriedResults;
     }
 
     private static async Task WriteArtifactAsync(

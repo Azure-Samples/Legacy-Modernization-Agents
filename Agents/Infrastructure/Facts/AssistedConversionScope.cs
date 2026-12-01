@@ -7,7 +7,10 @@ namespace CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 // assumptions for programs it converts; prompts and scaffolds read the same assumptions.
 public static class AssistedConversionScope
 {
-    private sealed record Scope(AssistedConversionPlan Plan, HashSet<string> Accepted);
+    private sealed record Scope(
+        AssistedConversionPlan Plan,
+        HashSet<string> Accepted,
+        HashSet<string> MutatedCarriedFiles);
 
     private static readonly AsyncLocal<Scope?> Current = new();
 
@@ -15,9 +18,20 @@ public static class AssistedConversionScope
 
     public static void Set(AssistedConversionPlan plan) => Current.Value = new(plan,
         plan.Programs.Where(p => AssistedLabels.Converts(p.Label)).SelectMany(p => p.AcceptedIssues)
-            .ToHashSet(StringComparer.Ordinal));
+            .ToHashSet(StringComparer.Ordinal),
+        new HashSet<string>(StringComparer.Ordinal));
 
     public static void Clear() => Current.Value = null;
+
+    internal static void RecordMutatedCarriedFiles(IEnumerable<string> relativePaths)
+    {
+        if (Current.Value is not { } scope) return;
+        foreach (var path in relativePaths)
+            scope.MutatedCarriedFiles.Add(path.Replace('\\', '/'));
+    }
+
+    internal static bool IsMutatedCarriedFile(string relativePath) =>
+        Current.Value?.MutatedCarriedFiles.Contains(relativePath.Replace('\\', '/')) == true;
 
     // Null when no assisted run is active, so the gate keeps its strict behaviour.
     public static Func<string, bool>? Accepts =>

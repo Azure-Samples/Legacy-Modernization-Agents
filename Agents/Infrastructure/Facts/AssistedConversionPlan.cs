@@ -293,7 +293,13 @@ public sealed record AssistedConversionRecord(IReadOnlyDictionary<string, Assist
             if (done.Contains(program.Program))
                 programs[program.Program] = new(program.Label, Keys(program), program.Hashes, DateTime.UtcNow) { ConvertedIn = run };
             else if (carried.TryGetValue(program.Program, out var kept))
-                programs[program.Program] = new(program.Label, Keys(program), program.Hashes, kept.ConvertedAt) { ConvertedIn = kept.ConvertedIn };
+            {
+                // Compile repair can rewrite a carried file in place; point ConvertedIn at the run whose bytes now live here.
+                var modified = AssistedIncremental.OwnFilesModifiedOnDisk(outputDirectory, kept, plan.CarriedFiles);
+                programs[program.Program] = modified
+                    ? new(program.Label, Keys(program), program.Hashes, DateTime.UtcNow) { ConvertedIn = run }
+                    : new(program.Label, Keys(program), program.Hashes, kept.ConvertedAt) { ConvertedIn = kept.ConvertedIn };
+            }
         }
         Directory.CreateDirectory(outputDirectory);
         File.WriteAllText(Path.Combine(outputDirectory, FileName), JsonSerializer.Serialize(

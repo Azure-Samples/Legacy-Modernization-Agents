@@ -523,6 +523,10 @@ public class MigrationProcess
             if (targetLang == TargetLanguage.CSharp && _settings.CompileGate.Enabled)
             {
                 progressCallback?.Invoke("Compiling generated code", 5, totalSteps);
+                var beforeCarriedHashes = AssistedIncremental.SnapshotCarriedHashes(
+                    javaOutputFolder, AssistedConversionScope.Plan);
+                var (compileFiles, compileSources) = AssistedIncremental.WithCarriedCompileInputs(
+                    javaOutputFolder, sourceRoot, javaFiles, cobolFiles);
                 _compileGate = await CSharpCompileGate.RunAsync(
                     javaOutputFolder,
                     ConversionNamespacePolicy.Root("C#"),
@@ -532,9 +536,11 @@ public class MigrationProcess
                     _logger,
                     callTargets: SourceCallTargets,
                     cancellationToken: cancellationToken,
-                    generatedFiles: javaFiles,
-                    sourceFiles: cobolFiles,
+                    generatedFiles: compileFiles,
+                    sourceFiles: compileSources,
                     sourceDirectory: cobolSourceFolder);
+                AssistedConversionScope.RecordMutatedCarriedFiles(
+                    AssistedIncremental.FindMutatedCarriedFiles(javaOutputFolder, AssistedConversionScope.Plan, beforeCarriedHashes));
                 RefreshFromDisk(javaFiles);
             }
 
@@ -638,6 +644,10 @@ public class MigrationProcess
             }
             progressCallback?.Invoke($"Error: {ex.Message}", 0, 0);
             throw;
+        }
+        finally
+        {
+            AssistedConversionScope.Clear();
         }
     }
 

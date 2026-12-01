@@ -1,5 +1,10 @@
 using System.Globalization;
+using System.Text.Json;
 using CobolToQuarkusMigration.Agents;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
+using CobolToQuarkusMigration.Helpers;
+using CobolToQuarkusMigration.Models;
+using CobolToQuarkusMigration.Tests.Helpers;
 using FluentAssertions;
 using Xunit;
 
@@ -21,6 +26,7 @@ public class ConversionParityPostPassTests : IDisposable
         Environment.ExitCode = _originalExitCode;
         Environment.SetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS", _originalRepairRounds);
         Environment.SetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable, _originalRepairParallel);
+        AssistedConversionScope.Clear();
     }
 
     [Theory]
@@ -732,6 +738,320 @@ public class ConversionParityPostPassTests : IDisposable
     {
         Environment.SetEnvironmentVariable("MIN_PROGRAM_SCORE", raw);
         ConversionParityPostPass.ReadThreshold().Should().Be(0.75);
+    }
+
+    [Fact]
+    public async Task RunAsync_IncrementalCarriesUnchangedParityAcrossMultipleHopsWithoutDuplicatingNotesAndRetainsSourceMap()
+    {
+        Environment.SetEnvironmentVariable("ON_LOW_SCORE", "warn");
+        Environment.SetEnvironmentVariable("MIN_PROGRAM_SCORE", "0.75");
+        var root = Path.GetFullPath(Path.Combine(".test-artifacts", $"parity-carry-{Guid.NewGuid():N}"));
+        var sourceRoot = Path.Combine(root, "source");
+        var factsRoot = Path.Combine(root, "output", "rekt");
+        var javaRoot = Path.Combine(root, "output", "java");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(factsRoot);
+
+        try
+        {
+            var sharedPath = Path.Combine(sourceRoot, "SHARED.cpy");
+            await File.WriteAllTextAsync(sharedPath, "       01 SHARED-REC.\n          05 SHARED-AMOUNT PIC 9(4).\n");
+            var copyDef = new DependencyDefinition
+            {
+                Kind = "COPY",
+                Name = "SHARED.cpy",
+                Path = Path.GetFullPath(sharedPath),
+                Sha256 = DependencyEvidenceFixture.Hash(sharedPath),
+            };
+            DependencyEvidenceFixture.Write(root, sourceRoot, "SHARED.cpy");
+
+            var a = await WriteRektProgramAsync(root, sourceRoot, factsRoot, "A.cbl", "PROCESS-ALPHA", ["ALPHA-AMOUNT"], copyDef);
+            var b = await WriteRektProgramAsync(root, sourceRoot, factsRoot, "B.cbl", "PROCESS-BRAVO", ["BRAVO-FIRST", "BRAVO-SECOND"]);
+            var shared = new CobolFile { FileName = "SHARED.cpy", FilePath = sharedPath, Content = await File.ReadAllTextAsync(sharedPath) };
+
+            var run1 = Path.Combine(javaRoot, "20261130-100000");
+            var selected1 = ConversionEligibility.Select([a, b, shared], sourceRoot, factsRoot, run1,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            selected1.Select(f => f.FileName).Should().BeEquivalentTo("A.cbl", "B.cbl", "SHARED.cpy");
+
+            var aJava1 = await WriteJavaOutputAsync(run1, "com/example/A.java", a.FilePath,
+                "package com.example; class A { void processAlpha() { int alphaAmount = 1; } }");
+            var bJava1 = await WriteJavaOutputAsync(run1, "com/example/B.java", b.FilePath,
+                "package com.example; class B { void processBravo() { int bravoFirst = 1; int bravoSecond = 2; } }");
+            var sharedJava1 = await WriteJavaOutputAsync(run1, "com/shared/Shared.java", sharedPath,
+                "package com.shared; class Shared { int sharedAmount; }");
+
+            await ConversionParityPostPass.RunAsync([aJava1, bJava1, sharedJava1], run1, "Java",
+                sourcePrograms: [a.FilePath, b.FilePath, sharedPath], repositoryRoot: root, sourceDirectory: sourceRoot);
+            AssistedRunOutcome.Record(AssistedConversionScope.Plan!, run1);
+            AssistedConversionScope.Clear();
+
+            // Hop 1 -> 2: B changes and drops one field (score < 0.75); A and SHARED are carried unchanged.
+            await File.AppendAllTextAsync(b.FilePath, "      * hop 2\n");
+            b = new CobolFile { FileName = b.FileName, FilePath = b.FilePath, Content = await File.ReadAllTextAsync(b.FilePath) };
+            DependencyEvidenceFixture.Write(root, sourceRoot, "B.cbl");
+
+            var run2 = Path.Combine(javaRoot, "20261130-110000");
+            var selected2 = ConversionEligibility.Select([a, b, shared], sourceRoot, factsRoot, run2,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            selected2.Should().ContainSingle().Which.FileName.Should().Be("B.cbl");
+
+            var bJava2 = await WriteJavaOutputAsync(run2, "com/example/B.java", b.FilePath,
+                "package com.example; class B { void processBravo() { int unrelated = 0; } }");
+            var md2 = await ConversionParityPostPass.RunAsync([bJava2], run2, "Java",
+                sourcePrograms: [b.FilePath], repositoryRoot: root, sourceDirectory: sourceRoot);
+
+            GeneratedSourceMap.Read(run2).Select(e => e.Generated)
+                .Should().BeEquivalentTo("com/example/A.java", "com/example/B.java", "com/shared/Shared.java");
+
+            var report2 = await ReadReportAsync(run2);
+            report2.EvaluatedCount.Should().Be(3);
+            report2.NotEvaluatedCount.Should().Be(0);
+            report2.BelowThresholdCount.Should().Be(1);
+            // Only SourceDeclared SHARED.cpy has a reduced-evidence note; A.cbl's carry note is not reduced evidence.
+            report2.ReducedEvidenceCount.Should().Be(1);
+            var bScore2 = report2.Programs.Single(p => p.Program == "B.cbl").Score!.Value;
+            bScore2.Should().BeLessThan(0.75);
+            report2.AverageScore.Should().Be(Math.Round((1.0 + bScore2 + 1.0) / 3.0, 4));
+            md2.Should().Contain("Evaluated: **3**").And.Contain("Failing parity: **1**");
+
+            var carriedA2 = report2.Programs.Single(p => p.Program == "A.cbl");
+            carriedA2.Score.Should().Be(1.0);
+            carriedA2.EvidenceNotes.Should().Equal("Carried unchanged from 20261130-100000.");
+            var carriedShared2 = report2.Programs.Single(p => p.Program == "SHARED.cpy");
+            carriedShared2.Score.Should().Be(1.0);
+            carriedShared2.EvidenceNotes.Where(note => ConversionParityPostPass.IsCarryNote(note))
+                .Should().Equal("Carried unchanged from 20261130-100000.");
+
+            AssistedRunOutcome.Record(AssistedConversionScope.Plan!, run2);
+            AssistedConversionScope.Clear();
+
+            // Hop 2 -> 3: B changes again; A and SHARED carry from run2 while keeping run1's single note.
+            await File.AppendAllTextAsync(b.FilePath, "      * hop 3\n");
+            b = new CobolFile { FileName = b.FileName, FilePath = b.FilePath, Content = await File.ReadAllTextAsync(b.FilePath) };
+            DependencyEvidenceFixture.Write(root, sourceRoot, "B.cbl");
+
+            var run3 = Path.Combine(javaRoot, "20261130-120000");
+            var selected3 = ConversionEligibility.Select([a, b, shared], sourceRoot, factsRoot, run3,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            selected3.Should().ContainSingle().Which.FileName.Should().Be("B.cbl");
+
+            var bJava3 = await WriteJavaOutputAsync(run3, "com/example/B.java", b.FilePath,
+                "package com.example; class B { void processBravo() { int bravoFirst = 1; int bravoSecond = 2; } }");
+            await ConversionParityPostPass.RunAsync([bJava3], run3, "Java",
+                sourcePrograms: [b.FilePath], repositoryRoot: root, sourceDirectory: sourceRoot);
+
+            var report3 = await ReadReportAsync(run3);
+            report3.EvaluatedCount.Should().Be(3);
+            report3.BelowThresholdCount.Should().Be(0);
+            report3.AverageScore.Should().Be(1.0);
+            report3.Programs.Single(p => p.Program == "A.cbl").EvidenceNotes
+                .Should().Equal("Carried unchanged from 20261130-100000.");
+            var carriedShared3 = report3.Programs.Single(p => p.Program == "SHARED.cpy");
+            carriedShared3.EvidenceNotes.Where(note => ConversionParityPostPass.IsCarryNote(note))
+                .Should().Equal("Carried unchanged from 20261130-100000.");
+            carriedShared3.EvidenceNotes.Should().Contain(note => note.Contains("Direct copybook members only", StringComparison.Ordinal));
+        }
+        finally
+        {
+            AssistedConversionScope.Clear();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_CarriedProgramWithoutPriorParityArtifactEvaluatesFromDiskWithoutParityRepair()
+    {
+        Environment.SetEnvironmentVariable("ON_LOW_SCORE", "warn");
+        Environment.SetEnvironmentVariable("MIN_PROGRAM_SCORE", "0.75");
+        Environment.SetEnvironmentVariable("PARITY_REPAIR_MAX_ROUNDS", "1");
+        var root = Path.GetFullPath(Path.Combine(".test-artifacts", $"parity-fallback-{Guid.NewGuid():N}"));
+        var sourceRoot = Path.Combine(root, "source");
+        var factsRoot = Path.Combine(root, "output", "rekt");
+        var javaRoot = Path.Combine(root, "output", "java");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(factsRoot);
+
+        try
+        {
+            var a = await WriteRektProgramAsync(root, sourceRoot, factsRoot, "A.cbl", "PROCESS-ALPHA", ["ALPHA-AMOUNT"]);
+            var b = await WriteRektProgramAsync(root, sourceRoot, factsRoot, "B.cbl", "PROCESS-BRAVO", ["BRAVO-AMOUNT"]);
+
+            var run1 = Path.Combine(javaRoot, "20261130-100000");
+            ConversionEligibility.Select([a, b], sourceRoot, factsRoot, run1,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            // A.java on disk lacks alphaAmount (below threshold), and run1 has no conversion-parity.json.
+            await WriteJavaOutputAsync(run1, "com/example/A.java", a.FilePath,
+                "package com.example; class A { void unrelated() {} }");
+            await WriteJavaOutputAsync(run1, "com/example/B.java", b.FilePath,
+                "package com.example; class B { void processBravo() { int bravoAmount = 1; } }");
+            GeneratedSourceMap.Merge(run1, [
+                new GeneratedFileEntry("A.cbl", "com/example/A.java", "program"),
+                new GeneratedFileEntry("B.cbl", "com/example/B.java", "program"),
+            ]);
+            AssistedRunOutcome.Record(AssistedConversionScope.Plan!, run1);
+            AssistedConversionScope.Clear();
+
+            await File.AppendAllTextAsync(b.FilePath, "      * changed\n");
+            b = new CobolFile { FileName = b.FileName, FilePath = b.FilePath, Content = await File.ReadAllTextAsync(b.FilePath) };
+            DependencyEvidenceFixture.Write(root, sourceRoot, "B.cbl");
+
+            var run2 = Path.Combine(javaRoot, "20261130-110000");
+            ConversionEligibility.Select([a, b], sourceRoot, factsRoot, run2,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            var bJava2 = await WriteJavaOutputAsync(run2, "com/example/B.java", b.FilePath,
+                "package com.example; class B { void processBravo() { int bravoAmount = 1; } }");
+
+            var repairedPrograms = new List<string>();
+            await ConversionParityPostPass.RunAsync([bJava2], run2, "Java",
+                sourcePrograms: [b.FilePath], repositoryRoot: root, sourceDirectory: sourceRoot,
+                repair: req =>
+                {
+                    repairedPrograms.Add(req.Program);
+                    return Task.FromResult<IReadOnlyDictionary<string, string>?>(null);
+                });
+
+            repairedPrograms.Should().BeEmpty("untouched carried files must not trigger AI parity repair");
+            var report2 = await ReadReportAsync(run2);
+            var carriedA = report2.Programs.Single(p => p.Program == "A.cbl");
+            carriedA.Outcome.Should().Be(ParityOutcome.Evaluated);
+            carriedA.Score.Should().Be(0);
+            carriedA.Failed.Should().BeTrue();
+            carriedA.EvidenceNotes.Should().NotContain(note => ConversionParityPostPass.IsCarryNote(note));
+            report2.BelowThresholdCount.Should().Be(1);
+        }
+        finally
+        {
+            AssistedConversionScope.Clear();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_CarriedProgramReevaluatesFromDiskWhenSharedCopybookOutputChanges()
+    {
+        Environment.SetEnvironmentVariable("ON_LOW_SCORE", "warn");
+        Environment.SetEnvironmentVariable("MIN_PROGRAM_SCORE", "0.75");
+        var root = Path.GetFullPath(Path.Combine(".test-artifacts", $"parity-shared-cb-{Guid.NewGuid():N}"));
+        var sourceRoot = Path.Combine(root, "source");
+        var factsRoot = Path.Combine(root, "output", "rekt");
+        var javaRoot = Path.Combine(root, "output", "java");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(factsRoot);
+
+        try
+        {
+            var sharedPath = Path.Combine(sourceRoot, "SHARED.cpy");
+            await File.WriteAllTextAsync(sharedPath, "       01 SHARED-REC.\n          05 SHARED-AMOUNT PIC 9(4).\n");
+            var copyDef = new DependencyDefinition
+            {
+                Kind = "COPY",
+                Name = "SHARED.cpy",
+                Path = Path.GetFullPath(sharedPath),
+                Sha256 = DependencyEvidenceFixture.Hash(sharedPath),
+            };
+            DependencyEvidenceFixture.Write(root, sourceRoot, "SHARED.cpy");
+
+            var a = await WriteRektProgramAsync(root, sourceRoot, factsRoot, "A.cbl", "PROCESS-ALPHA", ["ALPHA-AMOUNT"], copyDef);
+            var b = await WriteRektProgramAsync(root, sourceRoot, factsRoot, "B.cbl", "PROCESS-BRAVO", ["BRAVO-AMOUNT"], copyDef);
+            var shared = new CobolFile { FileName = "SHARED.cpy", FilePath = sharedPath, Content = await File.ReadAllTextAsync(sharedPath) };
+
+            var run1 = Path.Combine(javaRoot, "20261130-100000");
+            ConversionEligibility.Select([a, b, shared], sourceRoot, factsRoot, run1,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            // A.java on disk lacks processAlpha/alphaAmount, while run1's cached parity claims 1.0 so cache reuse vs live evaluation is unmistakable.
+            await WriteJavaOutputAsync(run1, "com/example/A.java", a.FilePath,
+                "package com.example; class A { void missingSymbols() {} }");
+            await WriteJavaOutputAsync(run1, "com/example/B.java", b.FilePath,
+                "package com.example; class B { void processBravo() { int bravoAmount = 1; } }");
+            await WriteJavaOutputAsync(run1, "com/shared/Shared.java", sharedPath,
+                "package com.shared; class Shared { int sharedAmount = 1; }");
+            GeneratedSourceMap.Merge(run1, [
+                new GeneratedFileEntry("A.cbl", "com/example/A.java", "program"),
+                new GeneratedFileEntry("B.cbl", "com/example/B.java", "program"),
+                new GeneratedFileEntry("SHARED.cpy", "com/shared/Shared.java", "copybook"),
+            ]);
+            await File.WriteAllTextAsync(Path.Combine(run1, ConversionParityPostPass.ArtifactName),
+                JsonSerializer.Serialize(ConversionParityPostPass.BuildReport(
+                    [Evaluated("A.cbl", 1.0), Evaluated("B.cbl", 1.0), Evaluated("SHARED.cpy", 1.0)],
+                    "Java", 0.75, ConversionParityPostPass.ParityGate.Warn)));
+            AssistedRunOutcome.Record(AssistedConversionScope.Plan!, run1);
+            AssistedConversionScope.Clear();
+
+            // B changes, so B and its bound SHARED.cpy are selected; Shared.java gets regenerated with different bytes.
+            await File.AppendAllTextAsync(b.FilePath, "      * changed\n");
+            b = new CobolFile { FileName = b.FileName, FilePath = b.FilePath, Content = await File.ReadAllTextAsync(b.FilePath) };
+            DependencyEvidenceFixture.Write(root, sourceRoot, "B.cbl", copyDef);
+
+            var run2 = Path.Combine(javaRoot, "20261130-110000");
+            var selected2 = ConversionEligibility.Select([a, b, shared], sourceRoot, factsRoot, run2,
+                new ConversionSettings { ReconvertAll = false }, null, "Java/Quarkus");
+            selected2.Select(f => f.FileName).Should().BeEquivalentTo("B.cbl", "SHARED.cpy");
+
+            var bJava2 = await WriteJavaOutputAsync(run2, "com/example/B.java", b.FilePath,
+                "package com.example; class B { void processBravo() { int bravoAmount = 2; } }");
+            var sharedJava2 = await WriteJavaOutputAsync(run2, "com/shared/Shared.java", sharedPath,
+                "package com.shared; public class Shared { public int sharedAmount = 99; }");
+
+            await ConversionParityPostPass.RunAsync([bJava2, sharedJava2], run2, "Java",
+                sourcePrograms: [b.FilePath, sharedPath], repositoryRoot: root, sourceDirectory: sourceRoot);
+
+            var report2 = await ReadReportAsync(run2);
+            var recheckedA = report2.Programs.Single(p => p.Program == "A.cbl");
+            recheckedA.Score.Should().Be(0);
+            recheckedA.EvidenceNotes.Should().NotContain(note => ConversionParityPostPass.IsCarryNote(note));
+
+            AssistedRunOutcome.Record(AssistedConversionScope.Plan!, run2);
+            // A.java itself was not edited, so ConvertedIn still points at run1 where A.java came from.
+            AssistedConversionRecord.Load(run2)!.Programs["A.cbl"].ConvertedIn.Should().Be("20261130-100000");
+        }
+        finally
+        {
+            AssistedConversionScope.Clear();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static async Task<CobolFile> WriteRektProgramAsync(
+        string root,
+        string sourceRoot,
+        string factsRoot,
+        string fileName,
+        string paragraph,
+        IReadOnlyList<string> fields,
+        params DependencyDefinition[] definitions)
+    {
+        var path = Path.Combine(sourceRoot, fileName);
+        var copyLines = string.Join("", definitions.Where(d => d.Kind == "COPY").Select(d => $"           COPY {Path.GetFileNameWithoutExtension(d.Name)}.\n"));
+        var fieldLines = string.Join("", fields.Select(f => $"       05 {f} PIC 9(4).\n"));
+        var content = $"       IDENTIFICATION DIVISION.\n       PROGRAM-ID. {Path.GetFileNameWithoutExtension(fileName)}.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-REC.\n{copyLines}{fieldLines}       PROCEDURE DIVISION.\n       {paragraph}.\n           STOP RUN.\n";
+        await File.WriteAllTextAsync(path, content);
+        await File.WriteAllTextAsync(Path.Combine(factsRoot, $"flow-ast-{fileName}.json"),
+            JsonSerializer.Serialize(new { nodeType = "PARAGRAPH", name = paragraph, startLine = 8, endLine = 9 }));
+        await File.WriteAllTextAsync(Path.Combine(factsRoot, $"flow-data-{fileName}.json"),
+            JsonSerializer.Serialize(new
+            {
+                children = fields.Select(f => new { name = f, level = 5, pic = "PIC 9(4)" }).ToArray()
+            }));
+        DependencyEvidenceFixture.Write(root, sourceRoot, fileName, definitions);
+        return new CobolFile { FileName = fileName, FilePath = path, Content = content };
+    }
+
+    private static async Task<CodeFile> WriteJavaOutputAsync(
+        string runFolder, string relativeOutput, string originalSourcePath, string code)
+    {
+        var fullPath = Path.Combine(runFolder, relativeOutput);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        await File.WriteAllTextAsync(fullPath, code);
+        return new CodeFile
+        {
+            FileName = Path.GetFileName(fullPath),
+            FilePath = fullPath,
+            Content = code,
+            OriginalCobolFileName = Path.GetFileName(originalSourcePath),
+            OriginalSourcePath = originalSourcePath,
+            TargetLanguage = "Java",
+        };
     }
 
     private static CobolToQuarkusMigration.Models.CodeFile Generated(
