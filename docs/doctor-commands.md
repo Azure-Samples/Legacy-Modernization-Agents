@@ -338,6 +338,11 @@ dotnet build
 ./doctor.sh portal   # Opens http://localhost:5028
 ```
 
+When `./doctor.sh run` or `./doctor.sh reverse-eng` launches the background portal and port 5028 already has a listener:
+- If `GET /api/health/databases` reports the same resolved SQLite database (`Data/migration.db`), `doctor.sh` reuses the running portal instead of terminating it.
+- If port 5028 belongs to another checkout or process and `MCP_WEB_PORT` was not explicitly set in the shell, `doctor.sh` selects the next free port in `5029..5039` without killing the existing listener.
+- An existing listener is replaced only when `MCP_WEB_PORT` was explicitly set in the shell or `FORCE_PORTAL_RESTART=1` is passed.
+
 ## Helper scripts
 
 `helper-scripts/` holds small shell scripts for checking on and resetting a local install. `./doctor.sh run` stays the way to start a migration; these scripts do not replace it. Run them from the repository root, because several use relative paths such as `Data/migration.db`.

@@ -1,8 +1,8 @@
 # Portal
 
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-01
 
-`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028. Related deep dives: [Estate Mission Control and the AI Loop](estate-mission-control.md), [Ask the Report](ask-the-report.md), [Dependency Health and Semantic Flow Explorer](dependency-health-and-flow-explorer.md).
+`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028 by default. Port precedence is explicit `MCP_WEB_PORT` first, then `ASPNETCORE_URLS` / `ASPNETCORE_HTTP_PORTS`, then `http://localhost:5028`. Related deep dives: [Estate Mission Control and the AI Loop](estate-mission-control.md), [Ask the Report](ask-the-report.md), [Dependency Health and Semantic Flow Explorer](dependency-health-and-flow-explorer.md).
 
 ## Tabs
 
@@ -233,7 +233,7 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 > - Work in progress (a parse, teach session, conversion or portal AI call) is listed first and shown as running while it lasts.
 > - **Follow newest** switches to the live run so you can watch a conversion as it happens.
 > - **All · Parser · Code · Portal AI** narrows the list: Parser is Starforge parser runs and teach sessions, Code is conversion model attempts and managed launches, Portal AI is chat and Prompt Studio. Follow newest stays inside the chosen part; the choice is kept for the browser tab.
-> - A **Teach parser** session names the AI service, model and endpoint it used, and the model calls and tokens it made (from `output/.metrics/usage/teach.jsonl`).
+> - A **Teach parser** session names the AI service, model and endpoint it used, and the model calls and tokens it made (from `output/.metrics/usage/teach.jsonl`). Both **AI Loop** and **Token usage** use the same human-readable teach run ID (for example `teach-20261130-181424-bb693a`), cross-link to each other, and still resolve legacy `teach:<name>` and SHA-256 `teach-<hash>` URLs.
 
 ### AST Explorer: Structure and Raw AST
 

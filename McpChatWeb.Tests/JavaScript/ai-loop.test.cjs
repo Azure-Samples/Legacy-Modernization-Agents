@@ -48,7 +48,7 @@ function fixture(fetcher, globals = {}) {
   vm.runInContext(readinessSource, context);
   vm.runInContext(source, context);
   const view = new context.window.AiLoopView('root');
-  return { view, document, root, timers, calls, listeners, motion };
+  return { view, window: context.window, document, root, timers, calls, listeners, motion };
 }
 
 test('native results explain input and parser gaps without treating recorded bindings as current files', () => {
@@ -709,4 +709,37 @@ test('conversion detail names the parser evidence it read and links the parse ru
   const uncatalogued = f.view.renderDetail({ ...detail('82'), parserEvidence: { engine: 'rekt', writtenAt: null } });
   assert.match(uncatalogued, /legacy REKT parser/);
   assert.match(uncatalogued, /parse run not catalogued/);
+});
+
+test('teach-parser selection normalizes legacy teach: and hash IDs to canonical runId and cross-links to Token Usage', async () => {
+  const canonicalId = 'teach-20261130-181424-bb693a';
+  const teachPayload = {
+    ...detail(canonicalId),
+    summary: { runId: canonicalId, activityKind: 'teach-parser', activityId: canonicalId, status: 'completed' },
+    teach: {
+      name: canonicalId,
+      groups: [],
+      usage: { calls: 2, callsWithTokens: 2, inputTokens: 120, outputTokens: 30, providers: ['GitHub Copilot'] }
+    }
+  };
+  const f = fixture(url => Promise.resolve(response(isRunList(url)
+    ? { runs: [teachPayload.summary], managedRuns: [], pollSeconds: 5, hasMore: false }
+    : teachPayload)));
+
+  await f.view.select('teach:' + canonicalId);
+  assert.equal(f.view.selected, canonicalId);
+  assert.equal(f.view.error, null);
+  assert.match(f.root.innerHTML, /\[Teach parser\] teach-20261130-181424-bb693a/);
+  assert.match(f.root.innerHTML, /data-ail-tokens="teach-20261130-181424-bb693a"/);
+
+  await f.view.select('teach-6be00f6203e59cce49f15043');
+  assert.equal(f.view.selected, canonicalId);
+  assert.equal(f.view.error, null);
+
+  let switched = null, selectedTokenRun = null;
+  f.window.switchDashboard = tab => { switched = tab; };
+  f.window.tokenUsageView = { selectRun: id => { selectedTokenRun = id; } };
+  f.view.openTokenUsage('teach:' + canonicalId);
+  assert.equal(switched, 'tokenusage');
+  assert.equal(selectedTokenRun, canonicalId);
 });

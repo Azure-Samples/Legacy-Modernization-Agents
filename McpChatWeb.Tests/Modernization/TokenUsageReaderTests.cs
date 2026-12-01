@@ -140,7 +140,7 @@ public sealed class TokenUsageReaderTests : IDisposable
 
         Assert.Equal(new[] { "GitHub Copilot", "Azure OpenAI" }, report.ByRun.Single(r => r.RunId == "7").Providers);
         Assert.Empty(report.ByRun.Single(r => r.RunId == "8").Providers);
-        Assert.Equal(new[] { "Azure OpenAI" }, report.ByRun.Single(r => r.RunId == "teach:t1").Providers);
+        Assert.Equal(new[] { "Azure OpenAI" }, report.ByRun.Single(r => r.RunId == "teach-t1").Providers);
         Assert.Equal(new[] { "GitHub Copilot", "Azure OpenAI" }, report.ByAgent.Single(a => a.Agent == "AgentA").Providers);
         Assert.Empty(report.ByAgent.Single(a => a.Agent == "AgentOld").Providers);
     }
@@ -236,7 +236,7 @@ public sealed class TokenUsageReaderTests : IDisposable
         var chatOnly = await Reader().GetReportAsync("all", "chat", 0, nowUtc: Now);
 
         Assert.Equal(
-            new[] { ("11", "conversion"), ("chat", "chat"), ("prompt-studio", "prompt-studio"), ("teach:teach-20260107-100000-abc123", "teach") },
+            new[] { ("11", "conversion"), ("chat", "chat"), ("prompt-studio", "prompt-studio"), ("teach-20260107-100000-abc123", "teach") },
             all.ByRun.Select(r => (r.RunId, r.Kind)).OrderBy(r => r.RunId, StringComparer.Ordinal));
         Assert.Equal(2, all.ByRun.Single(r => r.Kind == "teach").Calls);
         Assert.Equal("recorded", all.ByRun.Single(r => r.Kind == "chat").Status);

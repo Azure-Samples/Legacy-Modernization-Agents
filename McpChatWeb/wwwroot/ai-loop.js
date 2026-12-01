@@ -34,7 +34,10 @@ class AiLoopView {
       const saved = JSON.parse(sessionStorage.getItem('ai-loop-selection') || 'null');
       if (saved?.version === 2 && saved.followLatest === false) {
         if (saved.managedRunId && /^[A-Za-z0-9_-]{1,64}$/.test(saved.managedRunId)) this.managedRunId = saved.managedRunId;
-        else if (saved.selected && /^[A-Za-z0-9_-]{1,64}(~([A-Za-z0-9_-]{1,64}|@[0-9]+))?$/.test(saved.selected)) this.selected = saved.selected;
+        else if (saved.selected && /^(teach:)?[A-Za-z0-9_-]{1,64}(~([A-Za-z0-9_-]{1,64}|@[0-9]+))?$/.test(saved.selected)) {
+          const [rawId, attempt] = saved.selected.split('~');
+          this.selected = this.normalizeRunId(rawId) + (attempt ? '~' + attempt : '');
+        }
       }
       if (this.managedRunId || this.selected) this.followLatest = false;
       const area = sessionStorage.getItem('ai-loop-area');
@@ -145,7 +148,14 @@ class AiLoopView {
           : attemptId ? '?attemptId=' + encodeURIComponent(attemptId) : '';
         detail = runId ? await this.get(`/api/ai-loop/${encodeURIComponent(runId)}${locator}`, controller.signal) : null;
         if (!current() || this.selected !== selection) return;
-        if (detail && detail.summary?.runId !== runId) throw new Error('Run identity mismatch');
+        if (detail && detail.summary?.runId !== runId) {
+          if ((runId.startsWith('teach-') || runId.startsWith('teach:')) && detail.summary?.activityKind === 'teach-parser') {
+            this.selected = this.runKey(detail.summary);
+            this.saveSelection();
+          } else {
+            throw new Error('Run identity mismatch');
+          }
+        }
       }
       const processId = detail?.summary.managedRunId || managedRunId;
       this.processLog = null;
@@ -287,12 +297,28 @@ class AiLoopView {
     this.timer = setTimeout(() => this.loadAndRender(), seconds * 1000);
   }
 
+  normalizeRunId(id) {
+    const text = String(id || '');
+    if (!text.startsWith('teach:')) return text;
+    const rest = text.slice('teach:'.length);
+    return rest ? (rest.startsWith('teach-') ? rest : 'teach-' + rest) : text;
+  }
+
+  openTokenUsage(runId) {
+    const id = this.normalizeRunId(runId);
+    if (!id) return;
+    if (typeof window.switchDashboard === 'function') window.switchDashboard('tokenusage');
+    if (typeof window.tokenUsageView?.selectRun === 'function') window.tokenUsageView.selectRun(id);
+  }
+
   async select(runId) {
+    const [rawId, attempt] = String(runId || '').split('~');
+    const normalized = this.normalizeRunId(rawId) + (attempt ? '~' + attempt : '');
     this.followLatest = false;
     this.managedRunId = null;
     this.managedStatus = null;
     this.processLog = null;
-    this.selected = runId;
+    this.selected = normalized;
     this.saveSelection();
     this.detail = null;
     this.render();
@@ -452,6 +478,7 @@ class AiLoopView {
       this.loadAndRender();
     });
     root.querySelectorAll('[data-ail-attempt]').forEach(button => button.addEventListener('click', () => this.select(button.dataset.ailAttempt)));
+    root.querySelectorAll('[data-ail-tokens]').forEach(button => button.addEventListener('click', () => this.openTokenUsage(button.dataset.ailTokens)));
     root.querySelector('#ail-native-filter')?.addEventListener('change', event => {
       this.nativeProgramFilter = event.target.value;
       this.render();
@@ -748,13 +775,13 @@ class AiLoopView {
         </article>`;
     };
     return `<section class="ail-teach" aria-label="Teach the parser session">
-      <h3><span class="emc-badge">Teach parser</span> ${this.esc(t.name || s.activityId)}</h3>
+      <h3><span class="emc-badge">Teach parser</span> ${this.esc(s.runId || t.name || s.activityId)}</h3>
       <div class="ail-meta">Status: ${this.esc(this.statusLabel(s.status))} · ${t.mode === 'automatic'
         ? 'Automatic: you agreed once for this estate; rules were saved only when their check passed'
         : 'Reviewed by you, group by group'} · started ${this.esc(this.when(s.startedAt))}
         · finished ${this.esc(this.when(s.finishedAt))}<br>
         Your AI endpoint: ${ai}<br>
-        ${this.teachUsage(t.usage)}
+        ${this.teachUsage(t.usage, s.runId)}
         Estate folder(s): ${(t.sources || []).map(x => `<code>${this.esc(x)}</code>`).join(', ') || 'not recorded'}
         · rules file: <code>${this.esc(t.rulesFile || 'not recorded')}</code></div>
       ${d.warning ? `<p class="emc-warn">${this.esc(d.warning)}</p>` : ''}
@@ -775,11 +802,12 @@ class AiLoopView {
   }
 
   // Calls this session recorded in the usage log; sessions from before that log say nothing here.
-  teachUsage(u) {
+  teachUsage(u, runId) {
     if (!u?.calls) return '';
     const missing = u.calls - u.callsWithTokens;
+    const link = runId ? ` · <button type="button" class="emc-btn" data-ail-tokens="${this.esc(runId)}">Token usage</button>` : '';
     return `Model calls: ${this.esc(u.calls)}${u.callsWithTokens ? ` · tokens ${this.esc(u.inputTokens.toLocaleString('en-US'))} in / ${this.esc(u.outputTokens.toLocaleString('en-US'))} out` : ''}
-      ${missing ? ` · ${this.esc(missing)} without a token count` : ''}<br>`;
+      ${missing ? ` · ${this.esc(missing)} without a token count` : ''}${link}<br>`;
   }
 
   // Raw service values as recorded (configured ServiceType or a provider name) to the name people know.

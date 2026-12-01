@@ -22,6 +22,11 @@ eval "$(sed -n \
     -e '/^release_conversion_lock()/,/^}/p' \
     -e '/^conversion_process_checkout()/,/^}/p' \
     -e '/^guard_concurrent_run()/,/^}/p' \
+    -e '/^canonical_file_path()/,/^}/p' \
+    -e '/^portal_health_sqlite_path()/,/^}/p' \
+    -e '/^portal_serves_database()/,/^}/p' \
+    -e '/^pick_free_portal_port()/,/^}/p' \
+    -e '/^launch_portal_background()/,/^}/p' \
     "$REPO_ROOT/doctor.sh")"
 # shellcheck source=../lib/ports.sh
 source "$REPO_ROOT/tools/lib/ports.sh"
@@ -221,6 +226,37 @@ else
     fail "run guard ignores a stale lock and releases its own on exit"
 fi
 rm -rf "$guard_dir"
+
+portal_smoke_dir="$REPO_ROOT/Logs/.portal-smoke-$$"
+mkdir -p "$portal_smoke_dir/Data" "$portal_smoke_dir/Logs"
+if (
+    REPO_ROOT="$portal_smoke_dir"
+    RED="" GREEN="" YELLOW="" BLUE="" CYAN="" BOLD="" NC=""
+    DEFAULT_MCP_HOST="localhost"
+    DEFAULT_MCP_PORT="58740"
+    _DOCTOR_INIT_PORT_CHECKED=1
+    MCP_WEB_PORT_EXPLICIT=""
+    PORTAL_STARTUP_WAIT_SECONDS=0
+    open_url_in_browser() { :; }
+    DOTNET_CMD="fake_dotnet"
+    fake_dotnet() { printf '%s\n' "$MCP_WEB_PORT" >"$portal_smoke_dir/launched-port"; }
+    kill_port_listeners() { printf '%s\n' "$1" >"$portal_smoke_dir/killed-port"; }
+    port_listen_pids() { [[ "$1" == "58740" ]] && echo 9999 || true; }
+    curl() { printf '{"sqlite":{"connected":true,"path":"%s/Data/migration.db"}}' "$portal_smoke_dir"; }
+
+    launch_portal_background "$portal_smoke_dir/Data/migration.db" >"$portal_smoke_dir/reuse.log" 2>&1
+    [[ "$PORTAL_REUSED" == "1" && -z "${PORTAL_PID:-}" && ! -e "$portal_smoke_dir/killed-port" && ! -e "$portal_smoke_dir/launched-port" ]] || exit 1
+
+    curl() { printf '{"sqlite":{"connected":true,"path":"%s/other/migration.db"}}' "$portal_smoke_dir"; }
+    launch_portal_background "$portal_smoke_dir/Data/migration.db" >"$portal_smoke_dir/fallback.log" 2>&1
+    wait "$PORTAL_PID" 2>/dev/null || true
+    [[ "$PORTAL_REUSED" == "0" && "$PORTAL_URL" == "http://localhost:58741" && ! -e "$portal_smoke_dir/killed-port" && "$(cat "$portal_smoke_dir/launched-port")" == "58741" ]]
+); then
+    pass "launch_portal_background reuses matching portal and picks free fallback port without killing existing listener"
+else
+    fail "launch_portal_background reuses matching portal and picks free fallback port without killing existing listener"
+fi
+rm -rf "$portal_smoke_dir"
 
 echo ""
 if [[ $failures -gt 0 ]]; then

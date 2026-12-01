@@ -155,7 +155,11 @@ public sealed partial class AiLoopReader
     [GeneratedRegex("^[A-Za-z0-9_-]{1,64}$")]
     private static partial Regex RunIdPattern();
 
-    public static bool IsValidRunId(string? runId) => runId is not null && RunIdPattern().IsMatch(runId);
+    [GeneratedRegex("^teach:[A-Za-z0-9_-]{1,64}$")]
+    private static partial Regex LegacyTeachRunIdPattern();
+
+    public static bool IsValidRunId(string? runId) =>
+        runId is not null && (RunIdPattern().IsMatch(runId) || LegacyTeachRunIdPattern().IsMatch(runId));
 
     public int PollSeconds => Math.Max(1, LoadOptions(out _).PollSeconds);
 
@@ -236,7 +240,7 @@ public sealed partial class AiLoopReader
         if (runId.StartsWith("native-", StringComparison.Ordinal))
             return attemptId is null && attemptIndex is null
                 ? NativeActivities().FirstOrDefault(d => d.Summary.RunId == runId) : null;
-        if (runId.StartsWith("teach-", StringComparison.Ordinal))
+        if (runId.StartsWith("teach-", StringComparison.Ordinal) || runId.StartsWith("teach:", StringComparison.Ordinal))
             return attemptId is null && attemptIndex is null ? await TeachDetailAsync(runId, ct) : null;
         if (runId.StartsWith(PortalRunPrefix, StringComparison.Ordinal))
             return attemptId is null && attemptIndex is null

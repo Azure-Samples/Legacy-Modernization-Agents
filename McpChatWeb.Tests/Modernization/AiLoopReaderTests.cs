@@ -89,7 +89,8 @@ public sealed class AiLoopReaderTests : IDisposable
         var reader = Reader();
         var summary = Assert.Single(await reader.ListRunsAsync());
         Assert.Equal("teach-parser", summary.ActivityKind);
-        Assert.Equal("teach:teach-1", summary.ActivityId);
+        Assert.Equal("teach-1", summary.RunId);
+        Assert.Equal("teach-1", summary.ActivityId);
         Assert.Equal(2, summary.Calls);
         var teach = (await reader.GetRunAsync(summary.RunId))!.Teach!;
         Assert.Equal("m1", teach.Endpoint!.Model);
@@ -103,6 +104,50 @@ public sealed class AiLoopReaderTests : IDisposable
         Assert.Equal((2, 1, 40L, 6L), (used.Calls, used.CallsWithTokens, used.InputTokens, used.OutputTokens));
         Assert.Equal(new[] { "Azure OpenAI" }, used.Providers);
         Assert.Null(await reader.GetRunAsync(summary.RunId, attemptId: "x"));
+    }
+
+    [Fact]
+    public async Task TeachRunIdMatchesTokenUsageAndResolvesLegacyIdentifiers()
+    {
+        const string sessionName = "teach-20261130-181424-bb693a";
+        TeachJournal(sessionName, new
+        {
+            schemaVersion = 1,
+            activityKind = "teach-parser",
+            name = sessionName,
+            status = "completed",
+            startedAt = T0,
+            finishedAt = T0.AddSeconds(12),
+            groups = Array.Empty<object>(),
+        });
+        var usage = new AiUsageLog(Path.Combine(_root, "output", ".metrics"));
+        usage.Record(AiUsageLog.Teach, sessionName, "ParserTeachAgent", "GitHub Copilot", "claude-sonnet-4.6", 900, true, 10, 20,
+            new Microsoft.Extensions.AI.UsageDetails { InputTokenCount = 120, OutputTokenCount = 30 }, endpoint: AiUsageLog.TeachEndpoint);
+
+        var aiLoop = Reader();
+        var tokenReader = new TokenUsageReader(NullLogger<TokenUsageReader>.Instance, _root);
+
+        var summary = Assert.Single(await aiLoop.ListRunsAsync());
+        var tokenRun = Assert.Single((await tokenReader.GetReportAsync("all", null, 0, nowUtc: T0.AddMinutes(5))).ByRun);
+        Assert.Equal(sessionName, summary.RunId);
+        Assert.Equal(sessionName, summary.ActivityId);
+        Assert.Equal(summary.RunId, tokenRun.RunId);
+
+        var legacyHash = AiLoopReader.LegacyTeachLocator($"output/teach-parser/{sessionName}");
+        Assert.Equal("teach-6be00f6203e59cce49f15043", legacyHash);
+
+        foreach (var candidate in new[] { sessionName, "teach:" + sessionName, legacyHash })
+        {
+            Assert.True(AiLoopReader.IsValidRunId(candidate));
+            var resolved = await aiLoop.GetRunAsync(candidate);
+            Assert.NotNull(resolved);
+            Assert.Equal(sessionName, resolved!.Summary.RunId);
+        }
+
+        var canonicalFiltered = await tokenReader.GetReportAsync("all", sessionName, 0, nowUtc: T0.AddMinutes(5));
+        var legacyFiltered = await tokenReader.GetReportAsync("all", "teach:" + sessionName, 0, nowUtc: T0.AddMinutes(5));
+        Assert.Equal(150, canonicalFiltered.Totals.TotalTokens);
+        Assert.Equal(150, legacyFiltered.Totals.TotalTokens);
     }
 
     [Fact]

@@ -99,13 +99,40 @@ class TokenUsageView {
 
   // ── actions (delegated from the root) ────────────────────────────────────
 
+  normalizeRunId(id) {
+    const text = String(id || '');
+    if (!text.startsWith('teach:')) return text;
+    const rest = text.slice('teach:'.length);
+    return rest ? (rest.startsWith('teach-') ? rest : 'teach-' + rest) : 'teach';
+  }
+
+  selectRun(runId) {
+    this.runId = runId ? this.normalizeRunId(runId) : null;
+    return this.loadAndRender();
+  }
+
+  openAiLoop(runId) {
+    const id = this.normalizeRunId(runId);
+    if (!id) return;
+    if (typeof window.switchDashboard === 'function') window.switchDashboard('ailoop');
+    if (window.aiLoopView) {
+      if (window.aiLoopView.area !== 'all') window.aiLoopView.area = 'all';
+      window.aiLoopView.select(id);
+    }
+  }
+
   handle(target) {
     const el = target?.closest?.('[data-tku]');
     if (!el) return;
     const action = el.dataset.tku;
     if (action === 'refresh') this.loadAndRender();
     else if (action === 'period') { this.period = el.dataset.value; this.save(); this.render(); }
-    else if (action === 'run') { this.runId = el.dataset.value === this.runId ? null : el.dataset.value; this.loadAndRender(); }
+    else if (action === 'run') {
+      const next = this.normalizeRunId(el.dataset.value);
+      this.runId = next === this.runId ? null : next;
+      this.loadAndRender();
+    }
+    else if (action === 'ai-loop') this.openAiLoop(el.dataset.value);
     else if (action === 'all-runs') { this.runId = null; this.loadAndRender(); }
     else if (action === 'sort') {
       const key = el.dataset.value;
@@ -164,7 +191,10 @@ class TokenUsageView {
   runLabel(run) {
     const id = String(run.runId);
     if (run.kind === 'conversion') return `Run ${id}`;
-    if (run.kind === 'teach') return id.includes(':') ? `Teach parser ${id.slice(id.indexOf(':') + 1)}` : 'Teach parser';
+    if (run.kind === 'teach') {
+      const clean = this.normalizeRunId(id);
+      return clean === 'teach' ? 'Teach parser' : `Teach parser ${clean}`;
+    }
     if (run.kind === 'chat') return 'Portal chat';
     if (run.kind === 'prompt-studio') return 'Prompt Studio';
     return id;
@@ -232,9 +262,12 @@ class TokenUsageView {
 
   renderBody(d) {
     const t = d.totals || {};
-    const selected = this.runId && ((d.byRun || []).find(r => r.runId === this.runId)
-      || { runId: this.runId, kind: /^[0-9]+$/.test(this.runId) ? 'conversion' : this.runId.split(':')[0] });
-    const filter = this.runId ? `<div class="tku-filter">Showing <strong>${this.esc(this.runLabel(selected))}</strong>
+    const normalizedFilter = this.runId ? this.normalizeRunId(this.runId) : null;
+    const selected = normalizedFilter && ((d.byRun || []).find(r => this.normalizeRunId(r.runId) === normalizedFilter)
+      || { runId: normalizedFilter, kind: /^[0-9]+$/.test(normalizedFilter) ? 'conversion' : (normalizedFilter.startsWith('teach-') || normalizedFilter === 'teach') ? 'teach' : normalizedFilter.split(':')[0] });
+    const canOpenAiLoop = selected && (selected.kind === 'conversion' || (selected.kind === 'teach' && selected.runId !== 'teach'));
+    const filter = selected ? `<div class="tku-filter">Showing <strong>${this.esc(this.runLabel(selected))}</strong>
+      ${canOpenAiLoop ? `<button type="button" class="tku-btn tku-btn-small" data-tku="ai-loop" data-value="${this.esc(selected.runId)}">Open in AI Loop</button>` : ''}
       <button type="button" class="tku-btn tku-btn-small" data-tku="all-runs">Show all runs</button></div>` : '';
     if (!t.calls && !(d.buckets?.day || []).some(b => b.calls > 0)) {
       return `${filter}<div class="tku-empty">
@@ -385,7 +418,7 @@ class TokenUsageView {
     if (!runs.length) return '';
     const th = (key, label, cls = '') =>
       `<th class="${cls}"><button type="button" class="tku-sort" data-tku="sort" data-value="${key}">${label}${this.sort.key === key ? (this.sort.dir > 0 ? ' ▲' : ' ▼') : ''}</button></th>`;
-    const rows = this.sortedRuns(runs).map(r => `<tr class="tku-row${r.runId === this.runId ? ' selected' : ''}" data-tku="run" data-value="${this.esc(r.runId)}" tabindex="0" title="Show only this run">
+    const rows = this.sortedRuns(runs).map(r => `<tr class="tku-row${this.normalizeRunId(r.runId) === this.runId ? ' selected' : ''}" data-tku="run" data-value="${this.esc(this.normalizeRunId(r.runId))}" tabindex="0" title="Show only this run">
         <td>${this.esc(this.runLabel(r))}</td>
         <td>${this.esc(this.kindLabel(r.kind))}</td>
         <td><span class="tku-status tku-status-${this.esc(String(r.status).replace(/[^a-z-]/g, ''))}">${this.esc(r.status === 'recorded' ? '—' : r.status)}</span></td>

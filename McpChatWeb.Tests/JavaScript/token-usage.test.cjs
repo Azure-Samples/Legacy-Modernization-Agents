@@ -50,7 +50,7 @@ function fixture(payloads) {
   });
   vm.runInContext(source, context);
   const view = new context.window.TokenUsageView('token-usage-root');
-  return { view, root, timers, urls };
+  return { view, window: context.window, root, timers, urls };
 }
 
 const target = (tku, value) => ({ closest: () => ({ dataset: { tku, value } }) });
@@ -179,4 +179,39 @@ test('with nothing recorded it says so plainly', async () => {
   await f.view.loadAndRender();
   assert.match(f.root.innerHTML, /No AI calls recorded yet/);
   assert.doesNotMatch(f.root.innerHTML, /tku-banner/);
+});
+
+test('teach runs render canonical human-readable IDs and cross-link to AI Loop', async () => {
+  const canonicalId = 'teach-20261130-181424-bb693a';
+  const f = fixture(report({
+    byRun: [
+      {
+        runId: canonicalId,
+        kind: 'teach',
+        status: 'recorded',
+        models: ['claude-sonnet-4.6'],
+        providers: ['GitHub Copilot'],
+        calls: 2,
+        callsWithTokens: 2,
+        callsWithoutTokens: 0,
+        inputTokens: 120,
+        outputTokens: 30,
+        totalTokens: 150,
+        lastCallAt: '2026-11-30T18:15:00Z'
+      }
+    ]
+  }));
+
+  await f.view.selectRun('teach:' + canonicalId);
+  assert.equal(f.view.runId, canonicalId);
+  assert.match(f.root.innerHTML, /Teach parser teach-20261130-181424-bb693a/);
+  assert.match(f.root.innerHTML, /data-tku="ai-loop" data-value="teach-20261130-181424-bb693a"/);
+
+  let switched = null, aiSelected = null;
+  f.window.switchDashboard = tab => { switched = tab; };
+  f.window.aiLoopView = { area: 'code', select: id => { aiSelected = id; } };
+  f.view.openAiLoop('teach:' + canonicalId);
+  assert.equal(switched, 'ailoop');
+  assert.equal(f.window.aiLoopView.area, 'all');
+  assert.equal(aiSelected, canonicalId);
 });

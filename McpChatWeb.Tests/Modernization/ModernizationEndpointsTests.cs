@@ -78,4 +78,51 @@ public class ModernizationEndpointsTests : IClassFixture<Integration.WebAppFacto
         var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("billing/CUSTOMER.cbl", payload.GetProperty("identity").GetString());
     }
+
+    [Fact]
+    public async Task AiLoopTeachEndpoints_AcceptCanonicalColonAndLegacyHashIds()
+    {
+        const string sessionName = "teach-20261130-181424-bb693a";
+        var dir = System.IO.Directory.CreateTempSubdirectory("lma-teach-http-");
+        try
+        {
+            var teachDir = System.IO.Path.Combine(dir.FullName, "output", "teach-parser", sessionName);
+            System.IO.Directory.CreateDirectory(teachDir);
+            await System.IO.File.WriteAllTextAsync(
+                System.IO.Path.Combine(teachDir, "teach.json"),
+                JsonSerializer.Serialize(new
+                {
+                    schemaVersion = 1,
+                    activityKind = "teach-parser",
+                    name = sessionName,
+                    status = "completed",
+                    startedAt = "2026-11-30T18:14:24Z",
+                    finishedAt = "2026-11-30T18:15:00Z",
+                    groups = System.Array.Empty<object>(),
+                }));
+
+            using var factory = _factory.WithWebHostBuilder(builder =>
+                builder.ConfigureServices(services =>
+                {
+                    Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.RemoveAll<McpChatWeb.Services.AiLoopReader>(services);
+                    Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, sp =>
+                        new McpChatWeb.Services.AiLoopReader(
+                            Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Microsoft.Extensions.Logging.ILogger<McpChatWeb.Services.AiLoopReader>>(sp),
+                            dir.FullName));
+                }));
+            var client = factory.CreateClient();
+
+            foreach (var id in new[] { sessionName, "teach:" + sessionName, "teach-6be00f6203e59cce49f15043" })
+            {
+                var response = await client.GetAsync($"/api/ai-loop/{System.Uri.EscapeDataString(id)}");
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(sessionName, payload.GetProperty("summary").GetProperty("runId").GetString());
+            }
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
 }

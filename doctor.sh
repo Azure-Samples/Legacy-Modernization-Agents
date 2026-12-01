@@ -275,6 +275,8 @@ check_copilot_cli_versions() {
         fi
     fi
 }
+MCP_WEB_PORT_EXPLICIT="${MCP_WEB_PORT:+1}"
+_DOCTOR_INIT_PORT_CHECKED=1
 DEFAULT_MCP_HOST="localhost"
 # MCP_WEB_PORT in Config/ai-config.local.env moves the portal; a shell value still wins at launch.
 DEFAULT_MCP_PORT="$(read_local_config_value MCP_WEB_PORT)"
@@ -466,32 +468,118 @@ launch_mcp_web_ui() {
     ASPNETCORE_URLS="$url" ASPNETCORE_HTTP_PORTS="$port" "$DOTNET_CMD" run --project "$REPO_ROOT/McpChatWeb"
 }
 
+canonical_file_path() {
+    local target="${1:-}"
+    [[ -n "$target" ]] || return 1
+    if [[ -L "$target" ]] && declare -F resolve_symlinks >/dev/null 2>&1; then
+        target="$(resolve_symlinks "$target")"
+    fi
+    local dir base resolved_dir
+    dir="$(dirname "$target")"
+    base="$(basename "$target")"
+    if [[ -d "$dir" ]]; then
+        resolved_dir="$(cd "$dir" 2>/dev/null && pwd -P)" || resolved_dir="$dir"
+    else
+        resolved_dir="$dir"
+    fi
+    printf '%s/%s\n' "${resolved_dir%/}" "$base"
+}
+
+portal_health_sqlite_path() {
+    local base_url="${1%/}"
+    command -v curl >/dev/null 2>&1 || return 1
+    local payload
+    payload="$(curl -fsS --max-time 2 "$base_url/api/health/databases" 2>/dev/null)" || return 1
+    [[ -n "$payload" ]] || return 1
+    if command -v perl >/dev/null 2>&1; then
+        printf '%s' "$payload" | perl -MJSON::PP -e '
+            my $raw = do { local $/; <STDIN> };
+            my $doc = eval { decode_json($raw) };
+            if ($doc && ref($doc) eq "HASH" && ref($doc->{sqlite}) eq "HASH" && defined $doc->{sqlite}{path}) {
+                print $doc->{sqlite}{path};
+            }
+        ' 2>/dev/null
+    else
+        printf '%s' "$payload" | sed -n 's/.*"sqlite"[^{]*{[^}]*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+    fi
+}
+
+portal_serves_database() {
+    local base_url="$1" expected_db="$2" reported_db canon_reported canon_expected
+    reported_db="$(portal_health_sqlite_path "$base_url")" || return 1
+    [[ -n "$reported_db" ]] || return 1
+    canon_reported="$(canonical_file_path "$reported_db")" || return 1
+    canon_expected="$(canonical_file_path "$expected_db")" || return 1
+    [[ "$canon_reported" == "$canon_expected" ]]
+}
+
+pick_free_portal_port() {
+    local start_port="$1" end_port="${2:-$((start_port + 10))}" candidate
+    for ((candidate = start_port; candidate <= end_port; candidate++)); do
+        if [[ -z "$(port_listen_pids "$candidate")" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Function to launch portal in background for monitoring during migration
 launch_portal_background() {
     local db_path="${1:-$REPO_ROOT/Data/migration.db}"
-    local host="${MCP_WEB_HOST:-$DEFAULT_MCP_HOST}"
-    local port="${MCP_WEB_PORT:-$DEFAULT_MCP_PORT}"
+    local host="${MCP_WEB_HOST:-${DEFAULT_MCP_HOST:-localhost}}"
+    local port="${MCP_WEB_PORT:-${DEFAULT_MCP_PORT:-5028}}"
     local url="http://$host:$port"
+    local port_forced=0
+    if [[ "${MCP_WEB_PORT_EXPLICIT:-0}" == "1" || "${FORCE_PORTAL_RESTART:-0}" == "1" ]]; then
+        port_forced=1
+    elif [[ -z "${_DOCTOR_INIT_PORT_CHECKED:-}" && -n "${MCP_WEB_PORT:-}" ]]; then
+        port_forced=1
+    fi
+    PORTAL_PID=""
+    PORTAL_REUSED=0
+    PORTAL_URL="$url"
 
     echo ""
     echo -e "${BLUE}🌐 Launching Portal in Background for Monitoring...${NC}"
     echo "===================================================="
-    
-    # Check if port is already in use and clean up (only kill the LISTEN socket owner)
+
     if [[ -n "$(port_listen_pids "$port")" ]]; then
-        echo -e "${YELLOW}⚠️  Port $port is already in use. Cleaning up...${NC}"
-        kill_port_listeners "$port" && echo -e "${GREEN}✅ Killed existing process on port $port${NC}" || true
-        sleep 1
+        if [[ "${FORCE_PORTAL_RESTART:-0}" != "1" ]] && portal_serves_database "$url" "$db_path"; then
+            echo -e "${GREEN}♻️  Reusing existing portal at ${BOLD}$url${NC} (SQLite: $db_path)"
+            PORTAL_REUSED=1
+            echo -e "${CYAN}📊 Monitor migration progress in portal: $url${NC}"
+            echo -e "${CYAN}📄 Click 'Migration Monitor' button to see real-time progress${NC}"
+            echo ""
+            return 0
+        fi
+        if [[ "$port_forced" == "1" ]]; then
+            echo -e "${YELLOW}⚠️  Port $port was explicitly requested and is in use. Replacing existing listener...${NC}"
+            kill_port_listeners "$port" && echo -e "${GREEN}✅ Killed existing process on port $port${NC}" || true
+            sleep 1
+        else
+            local fallback_port
+            if fallback_port="$(pick_free_portal_port "$((port + 1))" "$((port + 11))")"; then
+                echo -e "${YELLOW}⚠️  Port $port is already in use by another process; using free port $fallback_port instead.${NC}"
+                port="$fallback_port"
+                url="http://$host:$port"
+                PORTAL_URL="$url"
+            else
+                echo -e "${YELLOW}⚠️  Port $port and fallback ports $((port + 1))-$((port + 11)) are all in use; leaving existing listeners untouched (set MCP_WEB_PORT to force a port).${NC}"
+                PORTAL_URL=""
+                return 0
+            fi
+        fi
     fi
 
-    # Launch portal in background
+    mkdir -p "$REPO_ROOT/Logs"
     export MIGRATION_DB_PATH="$db_path"
-    ASPNETCORE_URLS="$url" ASPNETCORE_HTTP_PORTS="$port" "$DOTNET_CMD" run --project "$REPO_ROOT/McpChatWeb" > "$REPO_ROOT/Logs/portal.log" 2>&1 &
+    MCP_WEB_PORT="$port" ASPNETCORE_URLS="$url" ASPNETCORE_HTTP_PORTS="$port" "$DOTNET_CMD" run --project "$REPO_ROOT/McpChatWeb" > "$REPO_ROOT/Logs/portal.log" 2>&1 &
     PORTAL_PID=$!
-    
+
     # Wait for portal to start
     echo -e "${BLUE}⏳ Waiting for portal to start...${NC}"
-    local max_wait=15
+    local max_wait="${PORTAL_STARTUP_WAIT_SECONDS:-15}"
     local waited=0
     while [[ -z "$(port_listen_pids "$port")" ]]; do
         sleep 1
@@ -501,12 +589,12 @@ launch_portal_background() {
             break
         fi
     done
-    
+
     if [[ -n "$(port_listen_pids "$port")" ]]; then
         echo -e "${GREEN}✅ Portal running at ${BOLD}$url${NC} (PID: $PORTAL_PID)"
         open_url_in_browser "$url"
     fi
-    
+
     echo -e "${CYAN}📊 Monitor migration progress in portal: $url${NC}"
     echo -e "${CYAN}📄 Click 'Migration Monitor' button to see real-time progress${NC}"
     echo ""
@@ -2215,7 +2303,7 @@ run_migration() {
     if [[ $migration_exit -ne 0 ]]; then
         echo ""
         echo -e "${RED}❌ Migration process failed (exit code $migration_exit).${NC}"
-        echo -e "${BLUE}ℹ️  Portal is still running at http://localhost:$DEFAULT_MCP_PORT for debugging${NC}"
+        echo -e "${BLUE}ℹ️  Portal is running at ${PORTAL_URL:-http://localhost:$DEFAULT_MCP_PORT} for debugging${NC}"
         return $migration_exit
     fi
 
@@ -2233,13 +2321,11 @@ run_migration() {
 
     echo ""
     echo -e "${GREEN}✅ Migration completed successfully!${NC}"
-    echo -e "${BLUE}🌐 Portal is running at http://localhost:$DEFAULT_MCP_PORT${NC}"
+    echo -e "${BLUE}🌐 Portal is running at ${PORTAL_URL:-http://localhost:$DEFAULT_MCP_PORT}${NC}"
     echo -e "${CYAN}📊 View results in 'Migration Monitor' or '📄 Reverse Engineering Results'${NC}"
     echo ""
-    echo -e "${YELLOW}Press Ctrl+C to stop the portal when done viewing.${NC}"
-    
-    # Keep portal running in foreground now
     if [[ -n "$PORTAL_PID" ]] && kill -0 "$PORTAL_PID" 2>/dev/null; then
+        echo -e "${YELLOW}Press Ctrl+C to stop the portal when done viewing.${NC}"
         # Bring portal to foreground by waiting for it
         wait "$PORTAL_PID"
     fi
@@ -2505,7 +2591,7 @@ run_reverse_engineering() {
         echo "    inject them into conversion prompts (or pass --skip-reverse-engineering --reuse-re)"
         echo ""
         echo -e "${CYAN}📄 View in Portal:${NC}"
-        echo "  • Portal running at: http://localhost:${DEFAULT_MCP_PORT}"
+        echo "  • Portal running at: ${PORTAL_URL:-http://localhost:${DEFAULT_MCP_PORT}}"
         echo "  • Click '📄 Reverse Engineering Results' button to view the full RE report"
         echo "  • Each run card now has a '🔬 RE Results' button to view or delete persisted results"
         echo ""
@@ -2514,17 +2600,15 @@ run_reverse_engineering() {
         echo "  • Run full migration: ./doctor.sh run"
         echo "  • Or run conversion only with RE context: ./doctor.sh convert-only  (answer 'y' to reuse)"
         echo ""
-        echo -e "${CYAN}Portal is running. Press Ctrl+C to stop.${NC}"
-        
-        # Keep portal running
         if [ -n "$PORTAL_PID" ]; then
+            echo -e "${CYAN}Portal is running. Press Ctrl+C to stop.${NC}"
             wait $PORTAL_PID 2>/dev/null
         fi
     else
         echo ""
         echo -e "${RED}❌ Reverse engineering failed (exit code $exit_code)${NC}"
-        if [ -n "$PORTAL_PID" ]; then
-            echo -e "${YELLOW}Portal is still running at http://localhost:${DEFAULT_MCP_PORT} for debugging${NC}"
+        if [ -n "$PORTAL_PID" ] || [ "${PORTAL_REUSED:-0}" = "1" ]; then
+            echo -e "${YELLOW}Portal is still running at ${PORTAL_URL:-http://localhost:${DEFAULT_MCP_PORT}} for debugging${NC}"
         fi
     fi
 

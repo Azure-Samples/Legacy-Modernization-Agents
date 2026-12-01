@@ -15,24 +15,7 @@ using Neo4j.Driver;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Configure Kestrel with SO_REUSEADDR to allow port reuse
-builder.WebHost.ConfigureKestrel(serverOptions =>
-{
-	// Allow address reuse to prevent "address already in use" errors
-	serverOptions.ConfigureEndpointDefaults(listenOptions =>
-	{
-		listenOptions.UseConnectionLogging();
-	});
-
-	// doctor.sh passes the port it resolved from MCP_WEB_PORT; a lone portal keeps 5028.
-	var portalPort = int.TryParse(Environment.GetEnvironmentVariable("MCP_WEB_PORT"), out var webPort) ? webPort
-		: int.TryParse(Environment.GetEnvironmentVariable("ASPNETCORE_HTTP_PORTS"), out var httpPorts) ? httpPorts
-		: 5028;
-	serverOptions.ListenAnyIP(portalPort, listenOptions =>
-	{
-		listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
-	});
-});
+PortalHostBinding.Configure(builder);
 
 builder.Services.Configure<McpOptions>(builder.Configuration.GetSection("Mcp"));
 builder.Services.PostConfigure<McpOptions>(options =>
@@ -96,6 +79,11 @@ builder.Services.AddSingleton<McpChatWeb.Services.ProcessManager>(sp =>
 });
 
 builder.Services.AddSingleton<PortalState>();
+builder.Services.AddSingleton<PortalModelConfig>(sp =>
+	new PortalModelConfig(
+		sp.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>(),
+		sp.GetRequiredService<PortalState>(),
+		builder.Environment.ContentRootPath));
 
 // Singletons: stateless readers over the filesystem and the scan cache.
 builder.Services.AddSingleton<McpChatWeb.Services.RektEstateReader>();
@@ -3375,7 +3363,7 @@ app.MapGet("/api/documentation/reverse-engineering-report", async () =>
 });
 
 // Database health check endpoint
-app.MapGet("/api/health/databases", async () =>
+app.MapGet("/api/health/databases", async (PortalModelConfig modelConfig) =>
 {
 	var result = new
 	{
@@ -3384,24 +3372,20 @@ app.MapGet("/api/health/databases", async () =>
 		aiModel = new { connected = false, status = "Unknown", modelId = "", codexModelId = "" }
 	};
 
-	// Check AI Model Configuration
 	try
 	{
-		var config = app.Configuration;
-		// Try to get from environment variable first or config section
-		var chatModelId = config.GetValue<string>("AISETTINGS__CHATMODELID") 
-						  ?? config.GetValue<string>("AISettings:ChatModelId") 
-						  ?? "Unknown";
-		
-		var codexModelId = config.GetValue<string>("AISETTINGS__MODELID") 
-						  ?? config.GetValue<string>("AISettings:ModelId") 
-						  ?? "Unknown";
-		
+		var snapshot = modelConfig.Resolve();
 		result = new
 		{
 			sqlite = result.sqlite,
 			neo4j = result.neo4j,
-			aiModel = new { connected = true, status = "Configured", modelId = chatModelId, codexModelId = codexModelId }
+			aiModel = new
+			{
+				connected = snapshot.Connected,
+				status = snapshot.Status,
+				modelId = snapshot.ModelId,
+				codexModelId = snapshot.CodexModelId
+			}
 		};
 	}
 	catch (Exception)
@@ -3966,25 +3950,22 @@ app.MapFallbackToFile("index.html");
 // Portal session state (registered as DI singleton)
 var portalState = app.Services.GetRequiredService<PortalState>();
 
-app.MapGet("/api/models/available", () =>
+app.MapGet("/api/models/available", (PortalModelConfig modelConfig) =>
 {
 	var models = new List<McpChatWeb.Models.ModelInfo>();
-	var serviceType = portalState.ConnectedServiceType
-		?? Environment.GetEnvironmentVariable("AZURE_OPENAI_SERVICE_TYPE") ?? "AzureOpenAI";
-	var isCopilotSdk = serviceType.Equals("GitHubCopilot", StringComparison.OrdinalIgnoreCase) ||
-	                   serviceType.Equals("GitHubCopilotSDK", StringComparison.OrdinalIgnoreCase);
-	var provider = isCopilotSdk ? "GitHub Copilot SDK" : "Azure OpenAI";
+	var snapshot = modelConfig.Resolve();
+	var serviceType = snapshot.ServiceType;
+	var isCopilotSdk = PortalModelConfig.IsCopilotService(serviceType);
+	var provider = isCopilotSdk ? "GitHub Copilot SDK" : serviceType.Equals("OpenAI", StringComparison.OrdinalIgnoreCase) ? "OpenAI" : "Azure OpenAI";
 
-	// If we have discovered models from the connect flow, use those
 	if (portalState.DiscoveredModels.Count > 0)
 	{
 		models.AddRange(portalState.DiscoveredModels);
 	}
 	else
 	{
-		// Fallback: show models configured via ./doctor.sh setup (from env vars)
-		var codeModel = Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID") ?? "";
-		var chatModel = Environment.GetEnvironmentVariable("AZURE_OPENAI_CHAT_MODEL_ID") ?? "";
+		var codeModel = snapshot.CodexModelId == "Unknown" ? "" : snapshot.CodexModelId;
+		var chatModel = snapshot.ModelId == "Unknown" ? "" : snapshot.ModelId;
 
 		foreach (var id in new[] { codeModel, chatModel }.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct())
 		{
@@ -3995,17 +3976,8 @@ app.MapGet("/api/models/available", () =>
 		}
 	}
 
-	var currentModelId = portalState.ActiveModelId
-		?? Environment.GetEnvironmentVariable("AZURE_OPENAI_CHAT_MODEL_ID")
-		?? Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID")
-		?? "";
-
-	// Determine if setup is needed (no models configured at all)
-	var hasEndpoint = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT"))
-		&& !Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT")!.Contains("your-endpoint")
-		&& !Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT")!.Contains("placeholder");
-	var hasModelId = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID"));
-	var needsSetup = !hasEndpoint && !isCopilotSdk && !hasModelId && portalState.DiscoveredModels.Count == 0;
+	var currentModelId = snapshot.ModelId == "Unknown" ? "" : snapshot.ModelId;
+	var needsSetup = snapshot.NeedsSetup;
 
 	string? copilotAuthDescription = null, copilotAuthError = null;
 	if (isCopilotSdk)
@@ -4024,7 +3996,7 @@ app.MapGet("/api/models/available", () =>
 		copilotAuth = isCopilotSdk ? (copilotAuthError ?? copilotAuthDescription) : null,
 		needsSetup,
 		isConnected = portalState.DiscoveredModels.Count > 0,
-		connectedEndpoint = portalState.ConnectedEndpoint
+		connectedEndpoint = portalState.ConnectedEndpoint ?? snapshot.Endpoint
 	});
 });
 
@@ -4074,13 +4046,16 @@ app.MapPost("/api/models/active", async (McpChatWeb.Models.SetActiveModelRequest
 	return Results.Ok(new { activeModelId = portalState.ActiveModelId, serviceType = Environment.GetEnvironmentVariable("AZURE_OPENAI_SERVICE_TYPE") });
 });
 
-app.MapGet("/api/models/active", () =>
+app.MapGet("/api/models/active", (PortalModelConfig modelConfig) =>
 {
-	var activeModel = portalState.ActiveModelId
-	               ?? Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID")
-	               ?? "unknown";
-	var serviceType = Environment.GetEnvironmentVariable("AZURE_OPENAI_SERVICE_TYPE") ?? "";
-	return Results.Ok(new { activeModelId = activeModel, serviceType });
+	var snapshot = modelConfig.Resolve();
+	var activeModel = snapshot.ModelId == "Unknown" ? "unknown" : snapshot.ModelId;
+	return Results.Ok(new
+	{
+		activeModelId = activeModel,
+		codexModelId = snapshot.CodexModelId,
+		serviceType = snapshot.Connected ? snapshot.ServiceType : ""
+	});
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -4581,6 +4556,7 @@ app.MapPost("/api/models/save-config", async (McpChatWeb.Models.SaveModelConfigR
 			Environment.SetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT_NAME", request.CodeModelId);
 			Environment.SetEnvironmentVariable("AISETTINGS__MODELID", request.CodeModelId);
 			Environment.SetEnvironmentVariable("AISETTINGS__DEPLOYMENTNAME", request.CodeModelId);
+			portalState.ActiveCodeModelId = request.CodeModelId;
 		}
 
 		if (!string.IsNullOrWhiteSpace(request.ChatModelId))

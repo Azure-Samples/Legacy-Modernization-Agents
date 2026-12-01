@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using CobolToQuarkusMigration.Helpers;
 using FileAccess = System.IO.FileAccess;
 
@@ -81,9 +82,37 @@ public sealed partial class AiLoopReader
         }
     }
 
+    [GeneratedRegex("^[A-Za-z0-9_-]{1,58}$")]
+    private static partial Regex TeachSessionNamePattern();
+
+    public static string CanonicalTeachRunId(string sessionName, string? fallbackRelativePath = null)
+    {
+        if (sessionName.StartsWith("teach-", StringComparison.Ordinal) && RunIdPattern().IsMatch(sessionName))
+            return sessionName;
+        if (TeachSessionNamePattern().IsMatch(sessionName))
+            return "teach-" + sessionName;
+        return LegacyTeachLocator(fallbackRelativePath ?? sessionName);
+    }
+
+    internal static string LegacyTeachLocator(string relativePath) =>
+        "teach-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(relativePath)))[..24].ToLowerInvariant();
+
+    private static bool MatchesTeachRunId(AiLoopRunDetail detail, string requestedId)
+    {
+        if (detail.Summary.RunId == requestedId || detail.Summary.ActivityId == requestedId)
+            return true;
+        if (requestedId.StartsWith("teach:", StringComparison.Ordinal))
+        {
+            var raw = requestedId["teach:".Length..];
+            if (detail.Teach?.Name == raw || detail.Summary.RunId == CanonicalTeachRunId(raw, detail.OutputFolder))
+                return true;
+        }
+        return detail.OutputFolder is { Length: > 0 } folder && LegacyTeachLocator(folder) == requestedId;
+    }
+
     private async Task<AiLoopRunDetail?> TeachDetailAsync(string runId, CancellationToken ct)
     {
-        var detail = TeachActivities().FirstOrDefault(d => d.Summary.RunId == runId);
+        var detail = TeachActivities().FirstOrDefault(d => MatchesTeachRunId(d, runId));
         if (detail?.Teach is not { } session) return detail;
         var folder = Path.Join(RepoRoot, MetricsFolder, AiUsageLog.Folder);
         if (!Directory.Exists(folder) || (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return detail;
@@ -162,7 +191,7 @@ public sealed partial class AiLoopReader
 
         var endpoint = Child(doc, "endpoint");
         var relative = Path.GetRelativePath(RepoRoot, directory).Replace('\\', '/');
-        var locator = "teach-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(relative)))[..24].ToLowerInvariant();
+        var canonicalId = CanonicalTeachRunId(name!, relative);
         var sent = records.Count(r => r.Decision == "sent");
         var reused = records.Count(r => r.Decision == "reused");
         var failed = records.Count(r => r.AnswerError is not null);
@@ -171,10 +200,10 @@ public sealed partial class AiLoopReader
             ? records.LastOrDefault() is { } current ? $"Group {records.Count}: {current.Label}" : "Reading the estate"
             : $"{records.Count} group(s) looked at · {sent} sent" + (reused > 0 ? $" · {reused} earlier answer(s) reused" : string.Empty)
                 + $" · {saved.Count} rule(s) saved";
-        var summary = new AiLoopRunSummary(locator, "teach-parser", null, status, start, finish,
+        var summary = new AiLoopRunSummary(canonicalId, "teach-parser", null, status, start, finish,
             finish is { } end ? Math.Max(0, (long)(end - start.Value).TotalMilliseconds) : null,
             sent, failed, 0, 0, stage, RequestCoverage: "teach-journal", FailureReason: Text(doc, "error", 2000),
-            LastEventAt: last, ActivityKind: "teach-parser", ActivityId: "teach:" + name);
+            LastEventAt: last, ActivityKind: "teach-parser", ActivityId: canonicalId);
         var session = new TeachSession(relative + "/teach.json", name!, Strings(doc, "sources"), Text(doc, "rulesFile", 1000),
             endpoint.ValueKind == JsonValueKind.Object ? new(Text(endpoint, "service", 200), Text(endpoint, "endpoint", 1000), Text(endpoint, "model", 200)) : null,
             Counts(Child(doc, "before")), Counts(Child(doc, "after")), records, saved, groups.GetArrayLength() > records.Count,

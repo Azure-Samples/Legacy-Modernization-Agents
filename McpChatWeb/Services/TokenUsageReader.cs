@@ -86,6 +86,23 @@ public sealed partial class TokenUsageReader
 
     public static bool IsValidRunId(string? runId) => runId is not null && RunKeyPattern().IsMatch(runId);
 
+    private static string? NormalizeFilterRunId(string? runId)
+    {
+        if (runId is null || !runId.StartsWith("teach:", StringComparison.Ordinal))
+            return runId;
+        var session = runId["teach:".Length..];
+        return session.Length == 0 ? "teach" : AiLoopReader.CanonicalTeachRunId(session);
+    }
+
+    private static string ResolveSourceRunId(string source, string? session)
+    {
+        if (session is null || !FileIdPattern().IsMatch(session))
+            return source;
+        return source == AiUsageLog.Teach
+            ? AiLoopReader.CanonicalTeachRunId(session)
+            : $"{source}:{session}";
+    }
+
     private sealed record Call(DateTime Ts, string RunId, string Kind, string Agent, string? Model, string? Provider,
         bool Success, long? Input, long? Output, long? CacheRead, long? CacheWrite, long? Reasoning, double? Cost,
         long? NanoAiu, long PromptChars, long ResponseChars, bool OlderVersion, bool RejectedOutcome = false)
@@ -111,11 +128,12 @@ public sealed partial class TokenUsageReader
         var offset = TimeSpan.FromMinutes(Math.Clamp(tzOffsetMinutes, -14 * 60, 14 * 60));
         DateTime? windowStart = span is { } length ? now - length : null;
 
+        var normalizedRunId = NormalizeFilterRunId(runId);
         var files = ReadAll();
         var ended = await AiLoopReader.EndedRunStatusesAsync(RepoRoot, _logger, ct);
         var runs = files.SelectMany(f => f.Runs.Select(r => (Meta: r, Status: Status(r, f.LastWriteUtc, ended, now))))
             .ToList();
-        var allCalls = files.SelectMany(f => f.Calls).Where(c => runId is null || c.RunId == runId).ToList();
+        var allCalls = files.SelectMany(f => f.Calls).Where(c => normalizedRunId is null || c.RunId == normalizedRunId).ToList();
         var calls = allCalls.Where(c => windowStart is null || c.Ts >= windowStart).ToList();
 
         var byRun = runs
@@ -337,8 +355,7 @@ public sealed partial class TokenUsageReader
                         break;
                     case AiLoopEvents.LlmCall:
                         var session = source is null ? null : Str(root, "session");
-                        var runId = source is null ? fileId
-                            : session is not null && FileIdPattern().IsMatch(session) ? $"{source}:{session}" : source;
+                        var runId = source is null ? fileId : ResolveSourceRunId(source, session);
                         calls.Add(new Call(ts, runId, source ?? Conversion, Str(root, "agent") ?? "(unknown)",
                             Str(root, "model"), Str(root, "provider"), Bool(root, "success") ?? Str(root, "outcome") == "succeeded",
                             Long(root, "inputTokens"), Long(root, "outputTokens"), Long(root, "cacheReadTokens"),
@@ -351,8 +368,7 @@ public sealed partial class TokenUsageReader
                         break;
                     case AiLoopEvents.LlmCallSkipped:
                         var skippedSession = source is null ? null : Str(root, "session");
-                        skips.Add(new Skipped(ts, source is null ? fileId
-                            : skippedSession is not null && FileIdPattern().IsMatch(skippedSession) ? $"{source}:{skippedSession}" : source));
+                        skips.Add(new Skipped(ts, source is null ? fileId : ResolveSourceRunId(source, skippedSession)));
                         break;
                 }
             }
