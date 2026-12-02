@@ -68,7 +68,7 @@ public static class AssistedConversionPlanner
             };
 
         DependencyEvidence? evidence = null;
-        try { evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, identity); }
+        try { evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, identity, sourceRoot); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
         var context = Context(identity, file.FilePath, evidence);
 
@@ -387,13 +387,30 @@ public static class AssistedConversionPlanner
     private static DialectRules? LoadRules(string sourceRoot)
     {
         var explicitPath = Environment.GetEnvironmentVariable("STARFORGE_RULES");
-        var candidate = !string.IsNullOrWhiteSpace(explicitPath)
+        var explicitShared = Environment.GetEnvironmentVariable("STARFORGE_SHARED_RULES");
+        var parent = Directory.GetParent(Path.GetFullPath(sourceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
+
+        var sharedPath = !string.IsNullOrWhiteSpace(explicitShared)
+            ? (explicitShared.Equals("none", StringComparison.OrdinalIgnoreCase) ? null : explicitShared)
+            : string.IsNullOrWhiteSpace(explicitPath) && parent is not null
+                ? Path.Combine(parent.FullName, "contracts", "starforge-dialect.json")
+                : null;
+        var localPath = !string.IsNullOrWhiteSpace(explicitPath)
             ? explicitPath
-            : Directory.GetParent(Path.GetFullPath(sourceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))) is { } parent
+            : parent is not null
                 ? Path.Combine(parent.FullName, "Config", "starforge-dialect.local.json")
                 : null;
-        if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate)) return null;
-        try { return DialectRules.Load(candidate); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { return null; }
+
+        try
+        {
+            var shared = !string.IsNullOrWhiteSpace(sharedPath) && File.Exists(sharedPath) ? DialectRules.Load(sharedPath) : DialectRules.Empty;
+            var local = !string.IsNullOrWhiteSpace(localPath) && File.Exists(localPath) ? DialectRules.Load(localPath) : DialectRules.Empty;
+            var merged = DialectRules.Merge(shared, local);
+            return merged.IsEmpty ? null : merged;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return null;
+        }
     }
 }

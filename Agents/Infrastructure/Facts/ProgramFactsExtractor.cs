@@ -178,12 +178,13 @@ public sealed class ProgramFactsExtractor
                 Redefines: !string.IsNullOrEmpty(d.Redefines)))
             .ToList();
 
-        var callEvidence = TryLoadEvidence(_rektDir, programRelativePath);
+        var evidenceSourceRoot = DependencyEvidencePaths.UnwrapStagingRoot(_stagingDir) ?? _stagingDir;
+        var callEvidence = TryLoadEvidence(_rektDir, programRelativePath, evidenceSourceRoot);
         // A dynamic operand is a data name; only resolved targets (bound via the export) are callees.
         var calleesList = ctx.CallTargets
             .Where(c => !c.IsDynamic)
             .Select(c => DependencyEvidenceGate.ResolveCallTarget(
-                c.TargetProgram, callEvidence, _stagingDir, catalog))
+                c.TargetProgram, callEvidence, evidenceSourceRoot, catalog))
             .Where(n => !string.IsNullOrEmpty(n))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
@@ -214,7 +215,9 @@ public sealed class ProgramFactsExtractor
             RelativePath = programRelativePath,
             SourceHash = sourceHash,
             Confidence = confidence,
-            DependencyEvidence = DependencyEvidenceGate.LoadEvidence(_rektDir, programRelativePath),
+            DependencyEvidence = callEvidence is null
+                ? null
+                : DependencyEvidencePaths.ToPortable(callEvidence, _stagingDir, _rektDir),
             Warnings = warnings.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             PreprocessNotes = preprocessNotes,
             Summary = new ProgramSummary
@@ -324,17 +327,18 @@ public sealed class ProgramFactsExtractor
         string sourceFolder,
         string rektDir)
     {
+        var evidenceSourceRoot = DependencyEvidencePaths.UnwrapStagingRoot(sourceFolder) ?? sourceFolder;
         var map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var caller in programRelativePaths)
         {
             var ctx = loader.Load(caller, sourceFolder);
-            var evidence = TryLoadEvidence(rektDir, caller);
+            var evidence = TryLoadEvidence(rektDir, caller, evidenceSourceRoot);
             foreach (var callee in ctx.CallTargets.Where(c => !c.IsDynamic))
             {
                 var rawTarget = callee.TargetProgram;
                 if (string.IsNullOrEmpty(rawTarget)) continue;
 
-                var key = DependencyEvidenceGate.ResolveCallTarget(rawTarget, evidence, sourceFolder, catalog);
+                var key = DependencyEvidenceGate.ResolveCallTarget(rawTarget, evidence, evidenceSourceRoot, catalog);
 
                 if (!map.TryGetValue(key, out var list))
                 {
@@ -354,9 +358,9 @@ public sealed class ProgramFactsExtractor
     }
 
     // Discovery only: the conversion gate rejects evidence this projection could not trust.
-    private static DependencyEvidence? TryLoadEvidence(string rektDir, string programRelativePath)
+    private static DependencyEvidence? TryLoadEvidence(string rektDir, string programRelativePath, string sourceFolder)
     {
-        try { return DependencyEvidenceGate.LoadEvidence(rektDir, programRelativePath); }
+        try { return DependencyEvidenceGate.LoadEvidence(rektDir, programRelativePath, sourceFolder); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             return null;

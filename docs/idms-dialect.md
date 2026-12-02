@@ -1,5 +1,7 @@
 # CA IDMS programs
 
+**Last updated**: 2026-12-02
+
 Some COBOL programs are written for the CA IDMS precompiler. They contain `COPY IDMS` statements, IDMS sections and IDMS DML statements (`OBTAIN`, `STORE`, `TRANSFER CONTROL`, `DC RETURN`, …) that a plain COBOL parser does not know. This page explains what Starforge reads in those programs, what you must provide, and how REKT is called for them.
 
 Starforge's IDMS support is written from Broadcom's public CA IDMS 19.0 documentation (see [Sources](#sources)). No vendor copybook or record layout is included in this repository.

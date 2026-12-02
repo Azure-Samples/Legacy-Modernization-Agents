@@ -312,8 +312,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
             .Where(item => item["kind"]!.GetValue<string>() == "SQL_DECLARATION").ToList();
         bound.Select(item => item["name"]!.GetValue<string>()).Should().BeEquivalentTo("ACCOUNT", "CUSTOMER");
         foreach (var item in bound)
-            DoctorFixture.ShouldBeSamePath(item["path"]!.GetValue<string>(),
-                DoctorFixture.RealPath(declarations.Single(path => path.Contains(item["name"]!.GetValue<string>(), StringComparison.Ordinal))));
+            item["path"]!.GetValue<string>().Should().Be($"estate/db2/{item["name"]!.GetValue<string>()}.cpy");
     }
 
     [Fact]
@@ -332,7 +331,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         var bound = current["definitions"]!.AsArray().Select(item => item!.AsObject())
             .Should().ContainSingle(item => item["kind"]!.GetValue<string>() == "SQL_DECLARATION").Which;
         bound["name"]!.GetValue<string>().Should().Be("ACCOUNT");
-        DoctorFixture.ShouldBeSamePath(bound["path"]!.GetValue<string>(), DoctorFixture.RealPath(job));
+        bound["path"]!.GetValue<string>().Should().Be("estate/jcl/DB2CRE.jcl");
     }
 
     [Fact]
@@ -442,7 +441,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         call.Select(property => property.Key).Should().BeEquivalentTo("kind", "name", "path", "sha256");
         call["kind"]!.GetValue<string>().Should().Be("CALL");
         call["name"]!.GetValue<string>().Should().Be("SUBPROG");
-        DoctorFixture.ShouldBeSamePath(call["path"]!.GetValue<string>(), DoctorFixture.RealPath(callee));
+        call["path"]!.GetValue<string>().Should().Be("estate/SUBPROG.cbl");
         call["sha256"]!.GetValue<string>().Should().Be(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(callee))));
     }
 
@@ -463,7 +462,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
 
         current["unresolvedDiagnostics"]!.AsArray().Should().BeEmpty();
         var call = CallDefinitions(current).Should().ContainSingle().Which;
-        DoctorFixture.ShouldBeSamePath(call["path"]!.GetValue<string>(), DoctorFixture.RealPath(Path.Join(Source, "estate/SUBPROG.cbl")));
+        call["path"]!.GetValue<string>().Should().Be("estate/SUBPROG.cbl");
         Directory.Exists(Path.Join(Source, "other/.preprocessed")).Should().BeFalse();
     }
 
@@ -510,7 +509,8 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         var current = JsonNode.Parse(File.ReadAllText(Path.Join(RektOutput, Relative + ".report/dependency-evidence.json")))!;
         current["placeholderContaminated"]!.GetValue<bool>().Should().BeFalse();
         current["relativePath"]!.GetValue<string>().Should().Be(Relative);
-        DoctorFixture.ShouldBeSamePath(current["originalSourcePath"]!.GetValue<string>(), DoctorFixture.RealPath(_program));
+        current["originalSourcePath"]!.GetValue<string>().Should().Be(Relative);
+        current["exportPath"]!.GetValue<string>().Should().Be(Relative + "-deps.json");
         foreach (var export in exports)
             DoctorFixture.After(export, "--program").Should().Contain($"/.dependency-input/{Relative}/");
         return (current, exports);

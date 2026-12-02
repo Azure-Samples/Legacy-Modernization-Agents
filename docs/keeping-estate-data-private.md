@@ -1,6 +1,6 @@
 # Keeping estate data private
 
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-02
 
 The repository is public. The code you convert, and everything derived from it, is not.
 Three mechanisms keep the two apart.
@@ -27,7 +27,9 @@ tools/check-no-estate-data.sh --all            # audit every tracked file
 The hook refuses a commit that adds a mainframe source file, or text containing an estate
 name. Names come from two places that are never committed:
 
-- file names under `source/` that contain a digit (program, copybook and job names);
+- file names under `source/` (excluding the public upstream demo folders `bank-of-z`,
+  `carddemo`, `genapp` and `quickstart`, whose source files remain blocked) that contain
+  a digit (program, copybook and job names);
 - `Config/sensitive-terms.local.txt`, one term per line, for anything else, such as company
   or application names.
 

@@ -4,12 +4,12 @@ public static class CliApp
 {
     public const string Usage = """
         Usage:
-          starforge coverage --source <estate-dir> [--source <estate-dir>...] --out <dir> [--rekt-baseline <dir>] [--rules <file>]
-          starforge parse <program-file> [--source <estate-dir>...] [--out <file.json>] [--rules <file>]
-          starforge emit --source <estate-dir> [--source <estate-dir>...] --out <dir> [--rules <file>] [--scope all|top-level]
+          starforge coverage --source <estate-dir> [--source <estate-dir>...] --out <dir> [--rekt-baseline <dir>] [--rules <file>...]
+          starforge parse <program-file> [--source <estate-dir>...] [--out <file.json>] [--rules <file>...]
+          starforge emit --source <estate-dir> [--source <estate-dir>...] --out <dir> [--rules <file>...] [--scope all|top-level]
           starforge native-export --program <file> --copybooks <dir> [--profile <file.json>] [--cics-definitions <csd|yaml>...]
             [--vsam-definitions <idcams-jcl>...] [--sql-declarations <member>...] [--platform-contracts <file.json>]
-            [--commarea-closure <.commarea-closure.json>] [--rules <file>] --out <file-deps.json>
+            [--commarea-closure <.commarea-closure.json>] [--rules <file>...] --out <file-deps.json>
           starforge diff-rekt --layouts --rekt <rekt-baseline-dir> --source <estate-dir> [--source <estate-dir>...] --out <dir>
           starforge diff-rekt --procedure --rekt <rekt-baseline-dir> --source <estate-dir> [--source <estate-dir>...] --out <dir>
           starforge diff-rekt exec --source <estate-dir> [--source <estate-dir>...] --rekt-baseline <dir> --out <dir>
@@ -17,7 +17,7 @@ public static class CliApp
             [--starforge-evidence <PARSER_ENGINE=starforge output/rekt>]
             (runs Parser/Starforge.Cobol.ModelDiff, which loads both trees through the application's own readers)
         emit --scope top-level reads only the files directly in each --source folder (loose programs beside estate folders).
-        --rules reads the site's taught dialect rules (Config/starforge-dialect.local.json; see docs/teach-the-parser.md).
+        --rules reads shared and site dialect rules (contracts/starforge-dialect.json and Config/starforge-dialect.local.json; later --rules override earlier ones; see docs/teach-the-parser.md).
         """;
 
     public static int Run(string[] args, TextWriter stdout, TextWriter stderr)
@@ -72,14 +72,21 @@ public static class CliApp
 
     internal static Dialect.DialectRules LoadRules(CommandLine cmd)
     {
-        if (cmd.Single("rules") is not { Length: > 0 } path)
+        var paths = cmd.All("rules").Where(p => p.Length > 0).ToList();
+        if (paths.Count == 0)
         {
             return Dialect.DialectRules.Empty;
         }
 
         try
         {
-            return Dialect.DialectRules.Load(Path.GetFullPath(path));
+            var merged = Dialect.DialectRules.Empty;
+            foreach (var path in paths)
+            {
+                merged = Dialect.DialectRules.Merge(merged, Dialect.DialectRules.Load(Path.GetFullPath(path)));
+            }
+
+            return merged;
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException)
         {

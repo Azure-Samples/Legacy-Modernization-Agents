@@ -263,7 +263,7 @@ public static class ParserFactsReport
         ProgramFacts? facts = null;
         if (factsDirectory is not null)
         {
-            try { evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, identity); }
+            try { evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, identity, root); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
             facts = ProgramFactsArtifactLocator.TryLoad(factsDirectory, identity, () => listing.Value);
         }

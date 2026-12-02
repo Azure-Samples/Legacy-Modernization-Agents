@@ -139,7 +139,8 @@ public static class ConversionEligibility
         var bound = new HashSet<string>(StringComparer.Ordinal);
         foreach (var program in programs)
         {
-            var evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, DependencyEvidenceGate.Identity(program, sourceRoot));
+            var evidence = DependencyEvidenceGate.LoadEvidence(
+                factsDirectory, DependencyEvidenceGate.Identity(program, sourceRoot), sourceRoot);
             foreach (var definition in evidence?.Definitions.Where(d => d.Kind == "COPY") ?? [])
                 bound.Add(Path.GetFullPath(definition.Path));
         }

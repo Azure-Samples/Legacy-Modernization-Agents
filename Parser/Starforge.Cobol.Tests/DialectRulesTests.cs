@@ -47,14 +47,14 @@ public sealed class DialectRulesTests : IDisposable
     {
         _estate.Write("copy/PANREC.cpy", A("01  PAN-REC."), B("05  PR-ID PIC 9(4)."));
         string[] program = [A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. MAIN."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
-            A("++INCLUDE PANREC"), A("PROCEDURE DIVISION."), B("MOVE 1 TO PR-ID."), B("GOBACK.")];
+            A("+INCLUDE PANREC"), A("PROCEDURE DIVISION."), B("MOVE 1 TO PR-ID."), B("GOBACK.")];
 
         Process(null, program).UnreadableSource().Should().ContainSingle();
 
-        var taught = Process(DialectRules.Create([new DialectRule("panvalet", DialectRuleKind.CopyAlias, "++include")]), program);
+        var taught = Process(DialectRules.Create([new DialectRule("site-include", DialectRuleKind.CopyAlias, "+include")]), program);
         taught.UnreadableSource().Should().BeEmpty();
         taught.Programs[0].Items.Select(i => i.Name).Should().Contain("PR-ID");
-        taught.TaughtUses.Should().ContainSingle().Which.Should().Match<TaughtUse>(u => u.RuleId == "panvalet" && u.Range.StartLine == 5);
+        taught.TaughtUses.Should().ContainSingle().Which.Should().Match<TaughtUse>(u => u.RuleId == "site-include" && u.Range.StartLine == 5);
         ParseDiagnostics(taught).Should().BeNull();
     }
 
@@ -108,6 +108,7 @@ public sealed class DialectRulesTests : IDisposable
     [InlineData("""{"version":1,"rules":[{"id":"n","kind":"notProgram","paths":["est/*.cbl"]}]}""", "must be an exact path")]
     [InlineData("""{"version":1,"rules":[{"id":"c","kind":"copyAlias","word":"COPY"}]}""", "COPY is a word Starforge already reads")]
     [InlineData("""{"version":1,"rules":[{"id":"i","kind":"copyAlias","word":"-INC"}]}""", "-INC is a word Starforge already reads")]
+    [InlineData("""{"version":1,"rules":[{"id":"p","kind":"copyAlias","word":"++INCLUDE"}]}""", "++INCLUDE is a word Starforge already reads")]
     [InlineData("""{"version":1,"rules":[{"id":"e","kind":"exec","word":"CICS"}]}""", "EXEC CICS is an interface Starforge already reads")]
     [InlineData("""{"version":2,"rules":[]}""", "\"version\" must be 1")]
     public void InvalidRulesAreRejected(string json, string message)
@@ -198,33 +199,32 @@ public sealed class DialectRulesTests : IDisposable
         _estate.Write("copy/INCREC.cpy", A("01  INC-REC."), B("05  INC-A PIC X(12)."));
         _estate.Write("copy/COL8REC.cpy", A("01  COL8-REC."), B("05  COL8-B PIC X(4)."));
         _estate.Write("copy/PAN1REC.cpy", A("01  PAN1-REC."), B("05  PAN1-C PIC X(4)."));
+        _estate.Write("copy/PAN8REC.cpy", A("01  PAN8-REC."), B("05  PAN8-D PIC X(4)."));
         var lines = new[]
         {
             "000100 IDENTIFICATION DIVISION.",
             "000200 PROGRAM-ID. MAIN.",
             "000300* -INC NOT-AN-INCLUDE",
+            "000350* ++INCLUDE NOT-AN-INCLUDE",
             "000400 DATA DIVISION.",
             "000500 WORKING-STORAGE SECTION.",
             "-INC INCREC",
             A("-INC COL8REC"),
             "++INCLUDE PAN1REC",
+            A("++INCLUDE PAN8REC."),
             "000600 01  WS-CONT PIC X(12) VALUE 'HELLO-",
             "000700-    'WORLD'.",
             "000800 PROCEDURE DIVISION.",
             "000900     MOVE WS-CONT TO INC-A.",
-            "001000     MOVE 'X' TO COL8-B PAN1-C.",
+            "001000     MOVE 'X' TO COL8-B PAN1-C PAN8-D.",
             "001100     GOBACK.",
         };
 
-        // Without ++INCLUDE taught, only ++INCLUDE fails; both -INC forms and col-7 '-' continuation succeed.
-        var before = Process(null, lines);
-        before.UnreadableSource().Select(d => d.Range!.Value.StartLine).Should().Equal(8);
-
-        var rules = DialectRules.Create([new DialectRule("copy-pan", DialectRuleKind.CopyAlias, "++INCLUDE")]);
-        var after = Process(rules, lines);
-        after.UnreadableSource().Should().BeEmpty();
-        after.Programs[0].Items.Select(i => i.Name).Should().Contain(["INC-A", "COL8-B", "PAN1-C", "WS-CONT"]);
-        ParseDiagnostics(after).Should().BeNull();
+        var parsed = Process(null, lines);
+        parsed.UnreadableSource().Should().BeEmpty();
+        parsed.TaughtUses.Should().BeEmpty();
+        parsed.Programs[0].Items.Select(i => i.Name).Should().Contain(["INC-A", "COL8-B", "PAN1-C", "PAN8-D", "WS-CONT"]);
+        ParseDiagnostics(parsed).Should().BeNull();
     }
 
     [Fact]
@@ -296,5 +296,38 @@ public sealed class DialectRulesTests : IDisposable
         var site = nested.Sites.Should().ContainSingle().Subject;
         site.Word.Should().Be("XTRACE");
         scan.Excerpt(site).Should().Contain("XTRACE");
+    }
+
+    [Fact]
+    public void MergeLayersLocalRulesOverSharedRulesAndCliLoadsRepeatableRulesFlags()
+    {
+        var shared = DialectRules.Create(
+        [
+            new DialectRule("stmt-xtrace", DialectRuleKind.Statement, "XTRACE", DialectRule.PeriodEnd, StatementEffects.Unknown),
+            new DialectRule("copy-shared", DialectRuleKind.CopyAlias, "+INC"),
+            new DialectRule("excl-shared", DialectRuleKind.NotProgram, Paths: ["est/A.cbl", "est/B.cbl"]),
+        ]);
+        var local = DialectRules.Create(
+        [
+            new DialectRule("local-xtrace", DialectRuleKind.Statement, "XTRACE", DialectRule.NextStatementEnd, StatementEffects.None),
+            new DialectRule("excl-local", DialectRuleKind.NotProgram, Paths: ["est/B.cbl"]),
+        ]);
+
+        var merged = DialectRules.Merge(shared, local);
+
+        merged.Statement("XTRACE")!.Should().Match<DialectRule>(r =>
+            r.Id == "local-xtrace" && r.End == DialectRule.NextStatementEnd && r.Effects == StatementEffects.None);
+        merged.CopyAlias("+INC")!.Id.Should().Be("copy-shared");
+        merged.NotProgram("est/A.cbl")!.Id.Should().Be("excl-shared");
+        merged.NotProgram("est/B.cbl")!.Id.Should().Be("excl-local");
+
+        var sharedFile = Path.Combine(_estate.Root, "shared-rules.json");
+        var localFile = Path.Combine(_estate.Root, "local-rules.json");
+        File.WriteAllText(sharedFile, shared.ToJson());
+        File.WriteAllText(localFile, local.ToJson());
+
+        var cliLoaded = Starforge.Cobol.Cli.CliApp.LoadRules(
+            Starforge.Cobol.Cli.CommandLine.Parse(["--rules", sharedFile, "--rules", localFile]));
+        cliLoaded.Sha256.Should().Be(merged.Sha256);
     }
 }

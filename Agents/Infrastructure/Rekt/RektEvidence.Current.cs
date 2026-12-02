@@ -35,8 +35,12 @@ public static partial class RektEvidence
 
     private static bool EvidenceCurrentOrThrow(string sourceRoot, string relativePath, string outputRoot)
     {
+        sourceRoot = PyCompat.Resolve(sourceRoot);
+        outputRoot = PyCompat.Resolve(outputRoot);
         var source = PyCompat.Resolve(Path.Join(sourceRoot, relativePath));
-        var evidence = ReadJson(Path.Join(outputRoot, relativePath + ".report", "dependency-evidence.json"));
+        var evidence = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.ResolveEvidenceJson(
+            ReadJson(Path.Join(outputRoot, relativePath + ".report", "dependency-evidence.json")),
+            sourceRoot, relativePath, outputRoot);
         if (NativeProducer.OfEvidence(PyJson.Str(Subscript(evidence, "producer"))) is not { } engine) return false;
         using var producer = NativeProducer.Use(engine);
         if (!PyJson.PyEquals(Subscript(evidence, "schemaVersion"), 1)

@@ -91,6 +91,10 @@ public static class JsonReport
             {
                 w.WriteBoolean("idms", true);
             }
+            else if (inc.Directive is not ("COPY" or "EXEC SQL INCLUDE"))
+            {
+                w.WriteString("directive", inc.Directive);
+            }
 
             if (inc.ReplacingPairs > 0)
             {

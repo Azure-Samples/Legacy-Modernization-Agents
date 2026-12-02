@@ -18,7 +18,8 @@ public sealed class LogicalSource
         string text,
         List<(int Start, int Line, int Column, int Length)> runs,
         IReadOnlyList<ReaderMark> marks,
-        IReadOnlyList<Diagnostic> diagnostics)
+        IReadOnlyList<Diagnostic> diagnostics,
+        IReadOnlyList<Preprocessing.LibraryDirective>? libraryDirectives = null)
     {
         File = file;
         InitialFormat = initialFormat;
@@ -38,6 +39,7 @@ public sealed class LogicalSource
 
         Marks = marks;
         Diagnostics = diagnostics;
+        LibraryDirectives = libraryDirectives ?? Array.Empty<Preprocessing.LibraryDirective>();
     }
 
     public SourceFile File { get; }
@@ -54,6 +56,9 @@ public sealed class LogicalSource
     public IReadOnlyList<ReaderMark> Marks { get; }
 
     public IReadOnlyList<Diagnostic> Diagnostics { get; }
+
+    // Library and preprocessor directives detected in raw source coordinates before column slicing.
+    public IReadOnlyList<Preprocessing.LibraryDirective> LibraryDirectives { get; }
 
     public int RunCount => _runStart.Length;
 

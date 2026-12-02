@@ -281,9 +281,11 @@ public sealed class NativeRunActivityTests : IDisposable
     {
         var command = "OPERATION=\"$2\"; PARSE_EXIT=\"$3\"; INGEST_EXIT=\"$4\"\n"
             + DoctorSection("native_activity_program() {", "\nrun_rekt_parse_impl()") + "\n"
+            + DoctorSection("starforge_offer_teach() {", "\nstarforge_place_report()") + "\n"
             + DoctorSection("run_rekt_ingest() {", "\nrun_rekt_ingest_impl()") + "\n"
-            + DoctorSection("run_rekt_full() {", "\nrun_rekt_status()") + "\n"
+            + DoctorSection("rekt_full_next_steps() {", "\nrun_rekt_status()") + "\n"
             + """
+            run_teach_parser() { return 0; }
             run_rekt_parse_impl() {
                 native_activity_program estate/A.cbl running
                 native_activity_program estate/A.cbl Full

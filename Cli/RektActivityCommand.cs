@@ -21,7 +21,7 @@ public static class RektActivityCommand
         var outputRoot = new Option<string?>("--output-root", "REKT output root, to measure a finished program.");
         var engine = new Option<string>("--engine", () => "starforge", "Parser engine (parser operation).");
         var estates = new Option<string[]>("--estate", "Estate parsed (parser operation; repeatable).") { AllowMultipleArgumentsPerToken = false };
-        var rules = new Option<string?>("--rules", "Taught rules file the parser reads (parser operation).");
+        var rules = new Option<string[]>("--rules", "Taught rules file(s) the parser reads (parser operation; repeatable).") { AllowMultipleArgumentsPerToken = false };
         var command = new Option<string>("--command", () => "rekt-parse", "Native command being journalled.").FromAmong(NativeRunActivity.Commands);
         cmd.AddArgument(operation);
         cmd.AddArgument(path);
@@ -48,7 +48,7 @@ public static class RektActivityCommand
                         break;
                     case "parser":
                         NativeRunActivity.Parser(target, parse.GetValueForOption(engine)!,
-                            parse.GetValueForOption(estates) ?? [], parse.GetValueForOption(rules));
+                            parse.GetValueForOption(estates) ?? [], parse.GetValueForOption(rules) ?? []);
                         break;
                     default:
                         NativeRunActivity.Finish(target, parse.GetValueForOption(exitCode));

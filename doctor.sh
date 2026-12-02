@@ -3021,18 +3021,33 @@ starforge_cli() {
     lma_cli_run "$_STARFORGE_CLI_ASSEMBLY" "$@"
 }
 
-# Site rules taught with ./doctor.sh teach-parser. The file stays local (git-ignored); every
-# Starforge parse reads it when it exists. STARFORGE_RULES points at another file.
+# Site rules taught with ./doctor.sh teach-parser. The local file stays git-ignored; shared generic
+# rules live in contracts/starforge-dialect.json. STARFORGE_RULES / STARFORGE_SHARED_RULES override paths.
 starforge_rules_file() {
     printf '%s\n' "${STARFORGE_RULES:-$REPO_ROOT/Config/starforge-dialect.local.json}"
 }
 
-# Sets _STARFORGE_RULES_ARGS to "--rules <file>" when the rules file exists, else to nothing.
+starforge_shared_rules_file() {
+    if [[ -n "${STARFORGE_SHARED_RULES:-}" ]]; then
+        [[ "$STARFORGE_SHARED_RULES" == none ]] || printf '%s\n' "$STARFORGE_SHARED_RULES"
+        return 0
+    fi
+    [[ -z "${STARFORGE_RULES:-}" ]] && printf '%s\n' "$REPO_ROOT/contracts/starforge-dialect.json"
+    return 0
+}
+
+# Sets _STARFORGE_RULES_ARGS to repeatable "--rules <file>" flags (shared first, local overriding).
+# Skips an unmodified empty shared rules file so zero-rule estates do not report active taught rules.
 starforge_rules_args() {
-    local rules
+    local shared rules compact
+    shared="$(starforge_shared_rules_file)"
     rules="$(starforge_rules_file)"
     _STARFORGE_RULES_ARGS=()
-    [[ -f "$rules" ]] && _STARFORGE_RULES_ARGS=(--rules "$rules")
+    if [[ -n "$shared" && -f "$shared" ]]; then
+        compact="$(tr -d '[:space:]' < "$shared" 2>/dev/null || true)"
+        [[ "$compact" == '{"version":1,"rules":[]}' ]] || _STARFORGE_RULES_ARGS+=(--rules "$shared")
+    fi
+    [[ -n "$rules" && -f "$rules" ]] && _STARFORGE_RULES_ARGS+=(--rules "$rules")
     return 0
 }
 
@@ -3442,7 +3457,12 @@ run_starforge_emit() {
     rm -rf "$tree"
     starforge_rules_args
     if (( ${#_STARFORGE_RULES_ARGS[@]} > 0 )); then
-        echo -e "  ${BLUE}Starforge: using taught rules from ${_STARFORGE_RULES_ARGS[1]#"$REPO_ROOT"/}${NC}"
+        local -a rule_labels=()
+        local rule_idx
+        for (( rule_idx = 1; rule_idx < ${#_STARFORGE_RULES_ARGS[@]}; rule_idx += 2 )); do
+            rule_labels+=("${_STARFORGE_RULES_ARGS[$rule_idx]#"$REPO_ROOT"/}")
+        done
+        echo -e "  ${BLUE}Starforge: using taught rules from $(IFS=', '; printf '%s' "${rule_labels[*]}")${NC}"
     fi
     for estate in "$@"; do
         echo -e "  ${BLUE}[$estate] Starforge: parsing in-process (no container)${NC}"
@@ -3506,14 +3526,14 @@ starforge_teach_mode() {
     esac
 }
 
-# ./doctor.sh teach-parser [run|report|list|remove <id>|share <id>|forget]. See docs/teach-the-parser.md.
+# ./doctor.sh teach-parser [run|report|list|remove <id>|promote <id>|share <id>|forget]. See docs/teach-the-parser.md.
 run_teach_parser() {
     local sub="${1:-run}"
     (( $# == 0 )) || shift
     case "$sub" in
-        run|report|list|remove|share|forget) ;;
+        run|report|list|remove|promote|share|forget) ;;
         *)
-            echo -e "${RED}❌ Usage: ./doctor.sh teach-parser [run [--review]|report|list|remove <id>|share <id> [--github]|forget]${NC}" >&2
+            echo -e "${RED}❌ Usage: ./doctor.sh teach-parser [run [--review]|report|list|remove <id>|promote <id>|share <id> [--github]|forget]${NC}" >&2
             return 2 ;;
     esac
     ensure_lma_cli || return 1
@@ -3525,10 +3545,10 @@ run_teach_parser() {
     if [[ "$sub" == run && "$(starforge_teach_mode)" == review && " $* " != *" --review "* ]]; then
         args+=(--review)
     fi
-    if [[ "$sub" == run || "$sub" == report || "$sub" == share ]]; then
+    if [[ "$sub" == run || "$sub" == report || "$sub" == share || "$sub" == promote ]]; then
         local dirs dir
         dirs="$(starforge_estate_dirs)" || return 1
-        if [[ -z "$dirs" && "$sub" != share ]]; then
+        if [[ -z "$dirs" && "$sub" != share && "$sub" != promote ]]; then
             echo -e "${RED}❌ No COBOL programs in source/.${NC}" >&2
             return 1
         fi
@@ -3538,13 +3558,17 @@ run_teach_parser() {
         echo -e "${RED}❌ No AI configuration. Run ./doctor.sh setup first.${NC}" >&2
         return 1
     fi
-    (cd "$REPO_ROOT" && lma_cli teach-parser "${args[@]}" "$@" --rules "$(starforge_rules_file)")
+    local shared
+    shared="$(starforge_shared_rules_file)"
+    (cd "$REPO_ROOT" && lma_cli teach-parser "${args[@]}" "$@" --rules "$(starforge_rules_file)" --shared-rules "${shared:-none}")
 }
 
 starforge_rules_checksum() {
-    local rules
+    local shared rules
+    shared="$(starforge_shared_rules_file)"
     rules="$(starforge_rules_file)"
-    [[ -f "$rules" ]] && cksum < "$rules"
+    [[ -n "$shared" && -f "$shared" ]] && cksum < "$shared"
+    [[ -n "$rules" && -f "$rules" ]] && cksum < "$rules"
     return 0
 }
 

@@ -10,7 +10,7 @@ using Xunit;
 
 namespace CobolToQuarkusMigration.Tests.Cli;
 
-// Every estate here is made up; the include word follows the public Panvalet ++INCLUDE form.
+// Every estate here is made up; +INCLUDE stands in for a site precompiler include word.
 public sealed class TeachParserTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "teach-" + Guid.NewGuid().ToString("N"));
@@ -42,7 +42,7 @@ public sealed class TeachParserTests : IDisposable
         Write("copy/CUSTREC.cpy", A("01  CUST-REC."), B("05  CUST-BALANCE PIC S9(7)V99 COMP-3."));
         Write("cobol/ORDERS.cbl", A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. ORDERS."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
             A("01  WS-SECRET-NAME PIC X(20) VALUE 'ACME HOLDINGS'."), "      *    PRIVATE NOTE ABOUT THE CUSTOMER",
-            A("++INCLUDE CUSTREC"), A("PROCEDURE DIVISION."), B("MOVE 0 TO CUST-BALANCE."), B("GOBACK."));
+            A("+INCLUDE CUSTREC"), A("PROCEDURE DIVISION."), B("MOVE 0 TO CUST-BALANCE."), B("GOBACK."));
     }
 
     private sealed class FakeClient(string answer, int failures = 0, System.Net.HttpStatusCode failure = System.Net.HttpStatusCode.ServiceUnavailable,
@@ -96,21 +96,21 @@ public sealed class TeachParserTests : IDisposable
         return (output.ToString(), client, created);
     }
 
-    private const string IncludeAnswer = """{"category":"dialect-rule","explanation":"Panvalet include.","rule":{"kind":"copyAlias"}}""";
+    private const string IncludeAnswer = """{"category":"dialect-rule","explanation":"Site precompiler include.","rule":{"kind":"copyAlias"}}""";
 
     [Fact]
     public async Task ConsentedCopyAliasIsVerifiedAndSaved()
     {
         IncludeProgram();
 
-        var (output, client, _) = await Run("y\ny\n", """{"category":"dialect-rule","explanation":"Panvalet include.","rule":{"kind":"copyAlias"}}""");
+        var (output, client, _) = await Run("y\ny\n", """{"category":"dialect-rule","explanation":"Site precompiler include.","rule":{"kind":"copyAlias"}}""");
 
         var prompt = client.Prompts.Should().ContainSingle().Subject;
-        prompt.Should().Contain("++INCLUDE W").And.Contain("PIC X(20) VALUE '...'").And.Contain("(comment removed)");
+        prompt.Should().Contain("+INCLUDE W").And.Contain("PIC X(20) VALUE '...'").And.Contain("(comment removed)");
         prompt.Should().NotContainAny("CUSTREC", "WS-SECRET-NAME", "ACME", "PRIVATE", "ORDERS");
         output.Should().Contain("Fixes 1 of 1 place(s).").And.Contain("Nothing else changed.").And.Contain("It read every place in every program.");
         var rule = TeachParserCommand.LoadRules(_rulesPath).Rules.Should().ContainSingle().Subject;
-        rule.Should().Match<DialectRule>(r => r.Kind == DialectRuleKind.CopyAlias && r.Word == "++INCLUDE" && r.Id == "copy-include");
+        rule.Should().Match<DialectRule>(r => r.Kind == DialectRuleKind.CopyAlias && r.Word == "+INCLUDE" && r.Id == "copy-include");
     }
 
     [Fact]
@@ -336,7 +336,7 @@ public sealed class TeachParserTests : IDisposable
     public void ShareWritesANoteWithOnlyTheGenericRuleAndAMadeUpExampleAndSendsNothing()
     {
         IncludeProgram();
-        var rules = DialectRules.Create([new DialectRule("copy-include", DialectRuleKind.CopyAlias, "++INCLUDE", Reason: "seen in ORDERS")]);
+        var rules = DialectRules.Create([new DialectRule("copy-include", DialectRuleKind.CopyAlias, "+INCLUDE", Reason: "seen in ORDERS")]);
 
         var (exit, output, posted) = Share(rules, "copy-include");
 
@@ -344,7 +344,7 @@ public sealed class TeachParserTests : IDisposable
         posted.Should().BeEmpty();
         output.Should().Contain("Nothing has been sent");
         var note = File.ReadAllText(Path.Combine(NotesDir, "copy-include.md"));
-        note.Should().Contain("\"word\": \"++INCLUDE\"").And.Contain("++INCLUDE EXAMPLEC").And.NotContainAny("ORDERS", "CUSTREC", "seen in");
+        note.Should().Contain("\"word\": \"+INCLUDE\"").And.Contain("+INCLUDE EXAMPLEC").And.NotContainAny("ORDERS", "CUSTREC", "seen in");
     }
 
     [Fact]
@@ -366,7 +366,7 @@ public sealed class TeachParserTests : IDisposable
         IncludeProgram();
         var terms = Path.Combine(_root, "terms.txt");
         File.WriteAllText(terms, "# site terms\nEXAMPLEC\n");
-        var rules = DialectRules.Create([new DialectRule("copy-include", DialectRuleKind.CopyAlias, "++INCLUDE")]);
+        var rules = DialectRules.Create([new DialectRule("copy-include", DialectRuleKind.CopyAlias, "+INCLUDE")]);
 
         var (exit, output, _) = Share(rules, "copy-include", sensitiveTerms: terms);
 
@@ -392,7 +392,7 @@ public sealed class TeachParserTests : IDisposable
     [InlineData("y\n", true)]
     public void PostingToGitHubHappensOnlyAfterTheNoteIsShownAndConfirmed(string answer, bool posts)
     {
-        var rules = DialectRules.Create([new DialectRule("copy-include", DialectRuleKind.CopyAlias, "++INCLUDE")]);
+        var rules = DialectRules.Create([new DialectRule("copy-include", DialectRuleKind.CopyAlias, "+INCLUDE")]);
 
         var (exit, output, posted) = Share(rules, "copy-include", answer, github: true);
 
@@ -401,7 +401,7 @@ public sealed class TeachParserTests : IDisposable
         posted.Should().HaveCount(posts ? 1 : 0);
         if (posts)
         {
-            posted[0].Should().StartWith("Starforge dialect: include word ++INCLUDE\n# Starforge dialect");
+            posted[0].Should().StartWith("Starforge dialect: include word +INCLUDE\n# Starforge dialect");
         }
     }
 
@@ -636,5 +636,47 @@ public sealed class TeachParserTests : IDisposable
         rules.Statement("EXAMINE")!.Effects.Should().Be(StatementEffects.Unknown);
         rules.Statement("EXHIBIT")!.End.Should().Be(DialectRule.NextStatementEnd);
         rules.Statement("TRANSFORM")!.End.Should().Be(DialectRule.NextStatementEnd);
+    }
+
+    [Fact]
+    public async Task SharedRulesAreAppliedDuringTeachRunWithoutBeingCopiedIntoLocalRulesAndPromoteMovesCleanGenericRules()
+    {
+        Write("cobol/BOTH.cbl",
+            A("IDENTIFICATION DIVISION."), A("PROGRAM-ID. BOTH."), A("DATA DIVISION."), A("WORKING-STORAGE SECTION."),
+            A("01  WS-A PIC X(4)."), A("PROCEDURE DIVISION."),
+            B("SHAREDVERB WS-A."),
+            B("LOCALVERB WS-A."),
+            B("GOBACK."));
+        var sharedPath = Path.Combine(_root, "contracts", "starforge-dialect.json");
+        var sharedRules = DialectRules.Create([new DialectRule("stmt-sharedverb", DialectRuleKind.Statement, "SHAREDVERB", DialectRule.PeriodEnd)]);
+        TeachParser.Save(sharedPath, sharedRules);
+        new TeachConsent(ConsentPath).Give([_estate], new TeachAiEndpoint("AzureOpenAI", "https://example.invalid", "other-model", () => null!));
+
+        var (output, client, _) = await Run(
+            string.Empty,
+            """{"category":"dialect-rule","explanation":"Generic vendor trace verb.","rule":{"kind":"statement","end":"period"}}""",
+            options: Automatic(canAsk: false) with { SharedRules = sharedRules });
+
+        client.Prompts.Should().ContainSingle("SHAREDVERB was already handled by shared rules");
+        output.Should().Contain("It read every place in every program.");
+        var local = TeachParserCommand.LoadRules(_rulesPath);
+        local.Rules.Select(r => r.Id).Should().Equal("stmt-localverb");
+
+        var promoteOut = new StringWriter();
+        var parser = new TeachParser(new StringReader(string.Empty), promoteOut);
+        var names = EstateNames.From([_estate]);
+
+        parser.Promote(
+            DialectRules.Create([new DialectRule("not-programs", DialectRuleKind.NotProgram, Paths: ["est/cobol/BOTH.cbl"])]),
+            _rulesPath, sharedRules, sharedPath, "not-programs", names).Should().Be(1);
+        parser.Promote(
+            DialectRules.Create([new DialectRule("stmt-ws-a", DialectRuleKind.Statement, "WS-A", DialectRule.PeriodEnd)]),
+            _rulesPath, sharedRules, sharedPath, "stmt-ws-a", names).Should().Be(1);
+
+        parser.Promote(local, _rulesPath, sharedRules, sharedPath, "stmt-localverb", names).Should().Be(0);
+        TeachParserCommand.LoadRules(_rulesPath).IsEmpty.Should().BeTrue();
+        var promotedShared = TeachParserCommand.LoadSharedRules(sharedPath);
+        promotedShared.Rules.Select(r => r.Id).Should().Equal("stmt-localverb", "stmt-sharedverb");
+        promotedShared.Statement("LOCALVERB")!.Reason.Should().BeNull("promote strips local reasons before committing to git");
     }
 }

@@ -75,7 +75,7 @@ public static class DraftConversionPlanner
             {
                 var plan = plans[i];
                 if (plan.Status != "eligible") continue;
-                var evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, plan.Program)!;
+                var evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, plan.Program, sourceRoot)!;
                 var blocked = evidence.Definitions.Where(d => d.Kind == "CALL")
                     .Where(d => plans.Any(p => p.Status == "blocked" &&
                         Path.GetFullPath(Path.Combine(sourceRoot, p.Program)) == Path.GetFullPath(d.Path)))

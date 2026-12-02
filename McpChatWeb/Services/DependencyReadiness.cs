@@ -52,7 +52,7 @@ public sealed record DependencyReadiness(
         {
             try
             {
-                if (DependencyEvidenceGate.LoadEvidence(readiness.FactsFolder, plan.Program) is not { } evidence) continue;
+                if (DependencyEvidenceGate.LoadEvidence(readiness.FactsFolder, plan.Program, readiness.SourceFolder) is not { } evidence) continue;
                 if (!string.IsNullOrWhiteSpace(evidence.ExportPath)) paths.Add(evidence.ExportPath);
                 paths.AddRange(evidence.Definitions.Select(d => d.Path).Where(p => !string.IsNullOrWhiteSpace(p)));
             }

@@ -53,4 +53,6 @@ public sealed record CopyInclusion(
     string? ResolvedPath,
     string? SearchStage,
     IReadOnlyList<string> OtherCandidates,
-    bool Idms = false);
+    bool Idms = false,
+    string Directive = "COPY",
+    Preprocessing.LibraryFamily Family = Preprocessing.LibraryFamily.Cobol);

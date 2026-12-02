@@ -54,7 +54,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         Path.Combine(factsDirectory, SourcePathHelper.ToOsRelativePath(relativePath) + ".report",
             "dependency-evidence.json");
 
-    public static DependencyEvidence? LoadEvidence(string factsDirectory, string relativePath)
+    public static DependencyEvidence? LoadRawEvidence(string factsDirectory, string relativePath)
     {
         var path = GetEvidencePath(factsDirectory, relativePath);
         return File.Exists(path)
@@ -62,12 +62,14 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             : null;
     }
 
-    /// <summary>
-    /// Name-based selection can carry same-named copybooks the parser never resolved, such as another
-    /// estate's copy or a stale generated map. A copybook is dropped only when no selected program binds
-    /// its exact path and a selected program binds that name to a different exact path; every other
-    /// unbound copybook stays selected so the gate still rejects it. The gate verifies the bound path.
-    /// </summary>
+    public static DependencyEvidence? LoadEvidence(string factsDirectory, string relativePath, string? sourceRoot = null)
+    {
+        var raw = LoadRawEvidence(factsDirectory, relativePath);
+        return raw is null ? null : DependencyEvidencePaths.Resolve(raw, factsDirectory, relativePath, sourceRoot);
+    }
+
+    // Name-based selection can carry same-named copybooks the parser never resolved, such as another
+    // estate's copy or a stale generated map; unbound copybooks stay selected so the gate rejects them.
     public List<CobolFile> ExcludeSupersededCopybooks(
         IReadOnlyList<CobolFile> files, string sourceRoot, ICollection<string>? excluded = null)
     {
@@ -76,7 +78,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         {
             try
             {
-                if (LoadEvidence(factsDirectory, Identity(program, sourceRoot)) is { } evidence)
+                if (LoadEvidence(factsDirectory, Identity(program, sourceRoot), sourceRoot) is { } evidence)
                     bound.AddRange(evidence.Definitions.Where(definition => definition.Kind is "COPY" or "PLATFORM_INPUT"));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -120,7 +122,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             var identity = Identity(file, sourceRoot);
             try
             {
-                var evidence = LoadEvidence(factsDirectory, identity);
+                var evidence = LoadEvidence(factsDirectory, identity, sourceRoot);
                 if (evidence is null)
                 {
                     issues.Add($"{identity}: missing dependency-evidence.json; legacy High confidence is not dependency coverage.");
@@ -267,7 +269,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             Issue("unsupported dependency evidence schema or producer.");
         if (!string.Equals(evidence.RelativePath, identity, StringComparison.Ordinal)
             || !Path.IsPathFullyQualified(evidence.OriginalSourcePath)
-            || Path.GetFullPath(evidence.OriginalSourcePath) != Path.GetFullPath(sourcePath))
+            || !SameLocalFile(evidence.OriginalSourcePath, sourcePath))
             Issue("source-relative identity or original source path mismatch.");
         CheckHash(sourcePath, evidence.OriginalSourceSha256, "original source", Issue);
         if (evidence.ExportExitCode != 0) Issue("dependency exporter did not complete successfully.");
@@ -307,17 +309,27 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             Issue("original source contains generated placeholder/stub evidence.");
     }
 
+    private static bool SameLocalFile(string left, string right)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), comparison)) return true;
+        return File.Exists(left) && File.Exists(right)
+            && string.Equals(PyCompat.Resolve(left), PyCompat.Resolve(right), comparison);
+    }
+
     private void ValidateFacts(
         string identity, DependencyEvidence evidence, IReadOnlyList<(string Kind, string Name)> export,
         string sourceRoot, ProgramSourceCatalog catalog, List<string> issues)
     {
         var facts = ProgramFactsArtifactLocator.TryLoad(factsDirectory, identity, () => factsFiles.Value);
         if (facts is null) return; // A verified disk dependency export does not require a facts projection.
-        var snapshot = facts.DependencyEvidence;
+        var snapshot = facts.DependencyEvidence is null
+            ? null
+            : DependencyEvidencePaths.Resolve(facts.DependencyEvidence, factsDirectory, identity, sourceRoot);
         if (snapshot is null || snapshot.RelativePath != identity
-            || snapshot.OriginalSourcePath != evidence.OriginalSourcePath
+            || !SameLocalFile(snapshot.OriginalSourcePath, evidence.OriginalSourcePath)
             || snapshot.OriginalSourceSha256 != evidence.OriginalSourceSha256
-            || snapshot.ExportPath != evidence.ExportPath || snapshot.ExportSha256 != evidence.ExportSha256
+            || !SameLocalFile(snapshot.ExportPath, evidence.ExportPath) || snapshot.ExportSha256 != evidence.ExportSha256
             || snapshot.PlaceholderContaminated != false
             || !DefinitionKeys(snapshot).SequenceEqual(DefinitionKeys(evidence), StringComparer.OrdinalIgnoreCase))
             issues.Add($"{identity}: existing program facts are stale or lack matching dependency evidence; regenerate facts from the current verified inputs.");
@@ -884,11 +896,11 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                     || !continuation && !tree.Supporting.Any(edge => edge.Kind == "CALL"
                         && SameTarget(edge.Name, Text(program, "name") ?? ""))
                     || Text(program, "programSourcePath") is not { } programSourcePath
-                    || !Path.IsPathFullyQualified(programSourcePath)
+                    || !DependencyEvidencePaths.IsAnyPlatformAbsolute(programSourcePath)
                     || !evidence.Definitions.Any(definition => definition.Kind == (continuation ? "CICS_CONTINUATION" : "CALL")
                         && SameTarget(definition.Name, Text(program, "name") ?? "")
                         && definition.Sha256 == Text(program, "programSourceSha256")
-                        && Path.GetFileName(definition.Path) == Path.GetFileName(programSourcePath)
+                        && DependencyEvidencePaths.FileName(definition.Path) == DependencyEvidencePaths.FileName(programSourcePath)
                         && IsWithin(definition.Path, sourceRoot))
                     || !transaction.TryGetProperty("targetResolution", out var resolution)
                     || !continuation && Text(resolution, "kind") is not ("literal" or "bounded-varying-string")
@@ -922,11 +934,11 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
 
         bool Bound(JsonElement binding, string kind) =>
             !string.IsNullOrWhiteSpace(Text(binding, "sourcePath"))
-            && Path.IsPathFullyQualified(Text(binding, "sourcePath")!)
+            && DependencyEvidencePaths.IsAnyPlatformAbsolute(Text(binding, "sourcePath"))
             && evidence.Definitions.Any(definition => definition.Kind == kind
                 && definition.Name == Text(binding, "name") && definition.Sha256 == Text(binding, "sourceSha256")
                 && IsWithin(definition.Path, sourceRoot)
-                && Path.GetFileName(definition.Path) == Path.GetFileName(Text(binding, "sourcePath")));
+                && DependencyEvidencePaths.FileName(definition.Path) == DependencyEvidencePaths.FileName(Text(binding, "sourcePath")));
     }
 
     private enum ProfileSection { RuntimeContract, SqlSchema, SuppliedTdQueue }
@@ -980,9 +992,9 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                         && IsWithin(definition.Path, sourceRoot)).ToArray();
                     if (Text(binding, "kind") != "SQL_RELATION" || declarations.Length != 1
                         || string.IsNullOrWhiteSpace(Text(binding, "sourcePath"))
-                        || !Path.IsPathFullyQualified(Text(binding, "sourcePath")!)
+                        || !DependencyEvidencePaths.IsAnyPlatformAbsolute(Text(binding, "sourcePath"))
                         || declarations.Length == 1
-                        && Path.GetFileName(declarations[0].Path) != Path.GetFileName(Text(binding, "sourcePath"))
+                        && DependencyEvidencePaths.FileName(declarations[0].Path) != DependencyEvidencePaths.FileName(Text(binding, "sourcePath"))
                         || !binding.TryGetProperty("definitionSyntax", out var declarationSyntax)
                         || !NativeProducer.IsRule(declarationSyntax, "Dbs_declare_tableContext"))
                         issues.Add($"{identity}: SQL declaration {Text(binding, "name")} lacks a hash-bound source catalog.");

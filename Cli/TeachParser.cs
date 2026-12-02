@@ -24,7 +24,8 @@ public sealed record TeachRunOptions(
     TeachNotes? Notes = null,
     string? SensitiveTermsPath = EstateNames.SensitiveTermsPath,
     Helpers.AiUsageLog? UsageLog = null,
-    TeachAnswers? Answers = null);
+    TeachAnswers? Answers = null,
+    DialectRules? SharedRules = null);
 
 // Teaches Starforge the site's own COBOL words. The AI only classifies a pseudonymised excerpt; the rule itself is
 // built from what Starforge found, checked by reading the whole estate again, and saved only when the person agrees.
@@ -73,7 +74,9 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         TeachRunOptions? options = null, CancellationToken cancellationToken = default)
     {
         options ??= new TeachRunOptions();
-        var scan = TeachScan.Run(roots, rules);
+        var sharedRules = options.SharedRules ?? DialectRules.Empty;
+        var localRules = rules;
+        var scan = TeachScan.Run(roots, DialectRules.Merge(sharedRules, localRules));
         WriteSummary(scan, rulesPath);
         if (scan.Groups.Count == 0)
         {
@@ -265,10 +268,12 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                     continue;
                 }
 
+                DialectRules localCandidate;
                 DialectRules candidate;
                 try
                 {
-                    candidate = scan.Rules.With(rule);
+                    localCandidate = localRules.With(rule);
+                    candidate = DialectRules.Merge(sharedRules, localCandidate);
                 }
                 catch (InvalidDataException ex)
                 {
@@ -307,7 +312,8 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                     if (effects == "n")
                     {
                         rule = rule with { Effects = StatementEffects.None };
-                        candidate = scan.Rules.With(rule);
+                        localCandidate = localRules.With(rule);
+                        candidate = DialectRules.Merge(sharedRules, localCandidate);
                         journal?.Effects("You said it changes no data and does not decide what runs next.");
                     }
                     else
@@ -323,7 +329,8 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
                     continue;
                 }
 
-                Save(rulesPath, candidate);
+                Save(rulesPath, localCandidate);
+                localRules = localCandidate;
                 saved.Add(rule.Id);
                 // After 'remove', the rule should be asked about again rather than restored from an old answer.
                 if (answerKey is not null)
@@ -362,7 +369,7 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         return 0;
     }
 
-    public int List(DialectRules rules, string rulesPath, TeachNotes? notes = null)
+    public int List(DialectRules rules, string rulesPath, TeachNotes? notes = null, DialectRules? sharedRules = null, string? sharedRulesPath = null)
     {
         if (rules.IsEmpty)
         {
@@ -372,6 +379,15 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         {
             output.WriteLine($"{rules.Rules.Count} taught rule(s) in {rulesPath} (sha256 {rules.Sha256[..12]}):");
             foreach (var r in rules.Rules)
+            {
+                output.WriteLine($"  {r.Id,-24} {Describe(r)}{(string.IsNullOrWhiteSpace(r.Reason) ? string.Empty : " — " + r.Reason)}");
+            }
+        }
+
+        if (sharedRules is { IsEmpty: false } && !string.IsNullOrWhiteSpace(sharedRulesPath))
+        {
+            output.WriteLine($"{sharedRules.Rules.Count} shared generic rule(s) in {sharedRulesPath} (sha256 {sharedRules.Sha256[..12]}):");
+            foreach (var r in sharedRules.Rules)
             {
                 output.WriteLine($"  {r.Id,-24} {Describe(r)}{(string.IsNullOrWhiteSpace(r.Reason) ? string.Empty : " — " + r.Reason)}");
             }
@@ -399,6 +415,42 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
 
         Save(rulesPath, rules.Without(id));
         output.WriteLine($"Removed rule '{id}'. The next scan reads without it.");
+        return 0;
+    }
+
+    // Promotes a verified generic rule from git-ignored local rules into git-tracked shared rules after checking estate names.
+    public int Promote(DialectRules localRules, string localRulesPath, DialectRules sharedRules, string sharedRulesPath, string id, EstateNames names)
+    {
+        if (localRules.Rules.FirstOrDefault(r => r.Id == id) is not { } rule)
+        {
+            if (sharedRules.Rules.Any(r => r.Id == id))
+            {
+                output.WriteLine($"Rule '{id}' is already in {sharedRulesPath}.");
+                return 0;
+            }
+
+            output.WriteLine($"No rule '{id}' in {localRulesPath}.");
+            return 1;
+        }
+
+        if (rule.Kind == DialectRuleKind.NotProgram)
+        {
+            output.WriteLine($"Rule '{id}' lists estate-specific file paths, so it cannot be promoted to shared git-tracked rules.");
+            return 1;
+        }
+
+        var word = rule.Word!;
+        if (names.Contains(word) || names.Hits(id).Count > 0)
+        {
+            output.WriteLine($"Not promoted: '{word}' matches a name in your estate or {EstateNames.SensitiveTermsPath}. Keep site-specific words in {localRulesPath}.");
+            return 1;
+        }
+
+        var clean = rule with { Paths = null, Reason = null };
+        var updatedShared = DialectRules.Merge(sharedRules, DialectRules.Create([clean], sharedRulesPath), sharedRulesPath);
+        Save(sharedRulesPath, updatedShared);
+        Save(localRulesPath, localRules.Without(id));
+        output.WriteLine($"Promoted rule '{id}' to {sharedRulesPath} and removed it from {localRulesPath}.");
         return 0;
     }
 
@@ -723,9 +775,19 @@ public sealed partial class TeachParser(TextReader input, TextWriter output)
         output.WriteLine($"Starforge read {scan.Programs.Count} program(s)"
             + (scan.Excluded.Count > 0 ? $", {scan.Excluded.Count} excluded as not programs" : string.Empty)
             + (scan.Rules.IsEmpty ? ", no taught rules." : $", {scan.Rules.Rules.Count} taught rule(s) from {rulesPath}."));
+        if (scan.PreprocessorSites.Count > 0)
+        {
+            var preprocPrograms = scan.PreprocessorSites.Select(s => s.Program).Distinct(StringComparer.Ordinal).Count();
+            output.WriteLine($"Preprocessor / library directive issues: {scan.PreprocessorSites.Count} place(s) in {preprocPrograms} program(s) (not COBOL syntax — preprocess source first, not sent to teach-parser).");
+        }
+
         if (scan.Groups.Count == 0)
         {
-            output.WriteLine("It read every place in every program.");
+            if (scan.PreprocessorSites.Count == 0)
+            {
+                output.WriteLine("It read every place in every program.");
+            }
+
             return;
         }
 

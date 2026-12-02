@@ -23,7 +23,7 @@ public sealed class DependencyInputInventory(string sourceRoot)
     {
         try
         {
-            var evidence = DependencyEvidenceGate.LoadEvidence(factsRoot, program);
+            var evidence = DependencyEvidenceGate.LoadEvidence(factsRoot, program, sourceRoot);
             if (evidence is null)
                 return new([], "Input bindings are not recorded: dependency evidence is missing. This does not mean the program has no dependencies.");
             if (evidence.Definitions is null || evidence.UnresolvedDiagnostics is null

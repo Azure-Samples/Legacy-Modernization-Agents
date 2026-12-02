@@ -578,8 +578,8 @@ public static class ConversionParityPostPass
         async Task<bool> BoundCopybooksUnchangedAsync(CarriedProgram carried, string programIdentity)
         {
             var boundRefs = new List<string>();
-            var evidence = DependencyEvidenceGate.LoadEvidence(factsDir, programIdentity)
-                ?? DependencyEvidenceGate.LoadEvidence(factsDir, carried.Program);
+            var evidence = DependencyEvidenceGate.LoadEvidence(factsDir, programIdentity, sourceRoot)
+                ?? DependencyEvidenceGate.LoadEvidence(factsDir, carried.Program, sourceRoot);
             if (evidence is not null)
             {
                 foreach (var def in evidence.Definitions.Where(d => d.Kind == "COPY"))

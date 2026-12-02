@@ -7,12 +7,14 @@ namespace Starforge.Cobol.Copy;
 // Thread-safe cache of copybook readings shared across programs of one run.
 public sealed class SourceCache
 {
-    private readonly ConcurrentDictionary<(string Path, bool Debug), Lazy<LogicalSource>> _map = new();
+    private readonly ConcurrentDictionary<(string Path, bool Debug, string RulesHash), Lazy<LogicalSource>> _map = new();
 
-    public LogicalSource GetCopybook(string path, bool debuggingMode)
+    public LogicalSource GetCopybook(string path, bool debuggingMode, Dialect.DialectRules? rules = null)
         => _map.GetOrAdd(
-            (path, debuggingMode),
-            key => new Lazy<LogicalSource>(() => SourceReader.Read(SourceFile.Load(key.Path), new SourceReaderOptions(key.Debug, IsProgram: false)))).Value;
+            (path, debuggingMode, rules?.Sha256 ?? string.Empty),
+            key => new Lazy<LogicalSource>(() => SourceReader.Read(
+                SourceFile.Load(key.Path),
+                new SourceReaderOptions(key.Debug, IsProgram: false, RegisteredIncludeWords: rules?.CopyAliasWords)))).Value;
 }
 
 public sealed record CopyExpansionOptions(int MaxDepth = 50, bool DebuggingMode = false, Dialect.DialectRules? Rules = null);
@@ -28,7 +30,7 @@ internal sealed class CopyExpander
     private readonly List<string> _active = new();
     private string _programPath = string.Empty;
 
-    // Places a taught copy alias (e.g. ++INCLUDE) was expanded.
+    // Places a taught copy alias (e.g. +INCLUDE) was expanded.
     public List<Dialect.TaughtUse> TaughtUses { get; } = new();
 
     public CopyExpander(CopybookResolver resolver, SourceCache cache, TokenAccounting accounting, List<Diagnostic> diagnostics, List<CopyInclusion> inclusions, CopyExpansionOptions options)
@@ -81,7 +83,7 @@ internal sealed class CopyExpander
                     var endWord = j + 1 < words.Count && words[j + 1].Kind == TextWordKind.Period ? j + 1 : j;
                     var name = text.Substring(words[i + 3].Start, words[i + 3].Length);
                     output.Append(source, cursor, w.Start);
-                    Include(unit, output, CopyStatementKind.SqlInclude, w.Start, words[endWord].End, name, null, false, Array.Empty<ReplacingPair>());
+                    Include(unit, output, CopyStatementKind.SqlInclude, w.Start, words[endWord].End, name, null, false, Array.Empty<ReplacingPair>(), directive: "EXEC SQL INCLUDE");
                     cursor = words[endWord].End;
                     i = endWord;
                     continue;
@@ -106,11 +108,11 @@ internal sealed class CopyExpander
                 continue;
             }
 
-            if (ReplacingParser.Is(text, w, "-INC") && i + 1 < words.Count
+            if ((ReplacingParser.Is(text, w, "-INC") || ReplacingParser.Is(text, w, "++INCLUDE")) && i + 1 < words.Count
                 && words[i + 1].Kind is TextWordKind.Word or TextWordKind.Literal
                 && unit.Source.RangeOf(words[i + 1].Start, words[i + 1].End).StartLine == unit.Source.RangeOf(w.Start, w.End).StartLine)
             {
-                i = ExpandLibrarianInc(unit, source, words, i, output, ref cursor);
+                i = ExpandLibrarianOrPanvaletInclude(unit, source, words, i, output, ref cursor);
                 continue;
             }
 
@@ -175,15 +177,18 @@ internal sealed class CopyExpander
         output.Append(source, cursor, start);
         cursor = end;
         TaughtUses.Add(new Dialect.TaughtUse(alias.Id, Dialect.DialectRuleKind.CopyAlias, alias.Word!, unit.Source.RangeOf(start, end)));
-        Include(unit, output, CopyStatementKind.Copy, start, end, text.Substring(words[i + 1].Start, words[i + 1].Length), null, false, Array.Empty<ReplacingPair>());
+        Include(unit, output, CopyStatementKind.Copy, start, end, text.Substring(words[i + 1].Start, words[i + 1].Length), null, false, Array.Empty<ReplacingPair>(),
+            directive: alias.Word!, family: Preprocessing.LibraryFamily.Customer);
         return last;
     }
 
-    // CA Librarian `-INC member [.]` (col 1 or Area A/B) includes a copybook member like a plain COPY statement.
-    private int ExpandLibrarianInc(SourceUnit unit, OriginText source, List<TextWord> words, int i, OriginTextBuilder output, ref int cursor)
+    // CA Librarian `-INC member [.]` and Panvalet `++INCLUDE member [.]` (col 1 or Area A/B) include a member like COPY.
+    private int ExpandLibrarianOrPanvaletInclude(SourceUnit unit, OriginText source, List<TextWord> words, int i, OriginTextBuilder output, ref int cursor)
     {
         var text = source.Text;
         var start = words[i].Start;
+        var rawDirective = text.Substring(words[i].Start, words[i].Length).ToUpperInvariant();
+        var family = rawDirective == "++INCLUDE" ? Preprocessing.LibraryFamily.Panvalet : Preprocessing.LibraryFamily.Librarian;
         var line = unit.Source.RangeOf(start, words[i].End).StartLine;
         var last = i + 1;
         if (last + 1 < words.Count && words[last + 1].Kind == TextWordKind.Period
@@ -195,7 +200,8 @@ internal sealed class CopyExpander
         var end = words[last].End;
         output.Append(source, cursor, start);
         cursor = end;
-        Include(unit, output, CopyStatementKind.Copy, start, end, text.Substring(words[i + 1].Start, words[i + 1].Length), null, false, Array.Empty<ReplacingPair>());
+        Include(unit, output, CopyStatementKind.Copy, start, end, text.Substring(words[i + 1].Start, words[i + 1].Length), null, false, Array.Empty<ReplacingPair>(),
+            directive: rawDirective, family: family);
         return last;
     }
 
@@ -229,11 +235,13 @@ internal sealed class CopyExpander
             _diagnostics.Add(Diagnostic.Create("copy-prefix-unsupported", DiagnosticSeverity.Error,
                 $"-COPY {normalized.ToUpperInvariant()} -PRE {prefix} needs this site's prefix rule; the copybook was not expanded", range, normalized.ToUpperInvariant()));
             _accounting.Mark(unit.Id, start, end, CoverageClass.Unsupported, "copy-prefix-unsupported");
-            _inclusions.Add(new CopyInclusion(CopyStatementKind.Copy, normalized, null, false, 0, unit.Id, -1, range, CopyStatus.Malformed, found.Path, found.Stage, found.OtherCandidates));
+            _inclusions.Add(new CopyInclusion(CopyStatementKind.Copy, normalized, null, false, 0, unit.Id, -1, range, CopyStatus.Malformed, found.Path, found.Stage, found.OtherCandidates,
+                Directive: "-COPY", Family: Preprocessing.LibraryFamily.Librarian));
             return last;
         }
 
-        Include(unit, output, CopyStatementKind.Copy, start, end, name, null, false, Array.Empty<ReplacingPair>());
+        Include(unit, output, CopyStatementKind.Copy, start, end, name, null, false, Array.Empty<ReplacingPair>(),
+            directive: "-COPY", family: Preprocessing.LibraryFamily.Librarian);
         return last;
     }
 
@@ -293,7 +301,7 @@ internal sealed class CopyExpander
             _diagnostics.Add(Diagnostic.Create("copy-period-expected", DiagnosticSeverity.Warning, "COPY IDMS statement must end with a separator period", unit.Source.RangeOf(start, words[last].End), string.Empty));
         }
 
-        Include(unit, output, CopyStatementKind.Copy, start, words[last].End, member, null, false, Array.Empty<ReplacingPair>(), idms: true, prefix: header);
+        Include(unit, output, CopyStatementKind.Copy, start, words[last].End, member, null, false, Array.Empty<ReplacingPair>(), idms: true, prefix: header, directive: "COPY IDMS");
         cursor = words[last].End;
         return last;
     }
@@ -313,7 +321,7 @@ internal sealed class CopyExpander
         string body;
         try
         {
-            body = _cache.GetCopybook(resolution.Path!, _options.DebuggingMode).Text;
+            body = _cache.GetCopybook(resolution.Path!, _options.DebuggingMode, _options.Rules).Text;
         }
         catch (IOException)
         {
@@ -342,7 +350,20 @@ internal sealed class CopyExpander
         return null;
     }
 
-    private void Include(SourceUnit parent, OriginTextBuilder output, CopyStatementKind kind, int start, int end, string rawName, string? library, bool suppress, IReadOnlyList<ReplacingPair> pairs, bool idms = false, string? prefix = null)
+    private void Include(
+        SourceUnit parent,
+        OriginTextBuilder output,
+        CopyStatementKind kind,
+        int start,
+        int end,
+        string rawName,
+        string? library,
+        bool suppress,
+        IReadOnlyList<ReplacingPair> pairs,
+        bool idms = false,
+        string? prefix = null,
+        string directive = "COPY",
+        Preprocessing.LibraryFamily family = Preprocessing.LibraryFamily.Cobol)
     {
         var range = parent.Source.RangeOf(start, end);
         var name = CopybookResolver.NormalizeName(rawName);
@@ -353,7 +374,7 @@ internal sealed class CopyExpander
         {
             _diagnostics.Add(Diagnostic.Create(code, DiagnosticSeverity.Error, message, range, label));
             _accounting.Mark(parent.Id, start, end, CoverageClass.Unresolved, $"{code}:{label}");
-            _inclusions.Add(new CopyInclusion(kind, name, library, suppress, pairs.Count, parent.Id, -1, range, status, resolution.Path, resolution.Stage, resolution.OtherCandidates, idms));
+            _inclusions.Add(new CopyInclusion(kind, name, library, suppress, pairs.Count, parent.Id, -1, range, status, resolution.Path, resolution.Stage, resolution.OtherCandidates, idms, directive, family));
         }
 
         if (!resolution.Found)
@@ -378,7 +399,7 @@ internal sealed class CopyExpander
         LogicalSource childSource;
         try
         {
-            childSource = _cache.GetCopybook(resolution.Path!, _options.DebuggingMode);
+            childSource = _cache.GetCopybook(resolution.Path!, _options.DebuggingMode, _options.Rules);
         }
         catch (IOException ex)
         {
@@ -390,7 +411,7 @@ internal sealed class CopyExpander
         var child = new SourceUnit(_accounting.Units.Count, kind == CopyStatementKind.Copy ? SourceUnitKind.Copybook : SourceUnitKind.SqlInclude, childSource, parent.Id, name, library, range, parent.Depth + 1, pairs.Count > 0);
         _accounting.Register(child);
         _diagnostics.AddRange(childSource.Diagnostics);
-        _inclusions.Add(new CopyInclusion(kind, name, library, suppress, pairs.Count, parent.Id, child.Id, range, CopyStatus.Resolved, resolution.Path, resolution.Stage, resolution.OtherCandidates, idms));
+        _inclusions.Add(new CopyInclusion(kind, name, library, suppress, pairs.Count, parent.Id, child.Id, range, CopyStatus.Resolved, resolution.Path, resolution.Stage, resolution.OtherCandidates, idms, directive, family));
 
         if (prefix is not null)
         {

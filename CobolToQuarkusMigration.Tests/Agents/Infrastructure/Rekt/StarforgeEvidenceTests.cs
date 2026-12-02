@@ -466,7 +466,7 @@ public sealed class StarforgeEvidenceTests : RektEvidenceFixture
         var evidence = Gate(profile: profile);
         Problems(evidence).Should().BeEmpty();
         Objects(evidence["definitions"]).Select(item => ((string?)item["kind"], (string?)item["name"], (string?)item["path"]))
-            .Should().Contain(("CICS_TDQUEUE", "CSMT", profile));
+            .Should().Contain(("CICS_TDQUEUE", "CSMT", "profile.json"));
 
         Objects(FirstStatement(document, "WRITEQ")["resourceBindings"]).Single(item => (string?)item["kind"] == "CICS_TDQUEUE")
             ["definition"]!["supplyingGroup"] = "USERGRP";

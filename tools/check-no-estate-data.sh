@@ -54,7 +54,9 @@ fi
 terms="$(mktemp)"
 trap 'rm -f "$terms"' EXIT
 if [[ -d source ]]; then
+    # Public upstream demo folders may be referenced by name in docs/contracts (their source files remain blocked above).
     find source -type f ! -name '.*' ! -path '*/.preprocessed/*' ! -path '*/.rekt-staging/*' \
+        ! -path 'source/bank-of-z/*' ! -path 'source/carddemo/*' ! -path 'source/genapp/*' ! -path 'source/quickstart/*' \
         | sed -E 's#.*/##; s/\.[^.]+$//' | grep -E '[0-9]' | awk 'length($0) >= 4' >> "$terms" || true
 fi
 if [[ -f Config/sensitive-terms.local.txt ]]; then

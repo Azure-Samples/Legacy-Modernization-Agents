@@ -7,7 +7,7 @@ using Starforge.Cobol.Source;
 namespace Starforge.Cobol.Dialect;
 
 // statement: a site verb Starforge reads past as one opaque statement (or comment sentence when end is "comment");
-// copyAlias: a site include word that works like COPY (e.g. ++INCLUDE);
+// copyAlias: a site include word that works like COPY (e.g. +INCLUDE);
 // exec: a site EXEC <word> ... END-EXEC interface;
 // notProgram: exact estate paths that are not COBOL programs.
 public enum DialectRuleKind
@@ -63,6 +63,7 @@ public sealed partial class DialectRules
 
     private readonly Dictionary<string, DialectRule> _statements;
     private readonly Dictionary<string, DialectRule> _aliases;
+    private readonly HashSet<string> _aliasWords;
     private readonly Dictionary<string, DialectRule> _execs;
     private readonly Dictionary<string, DialectRule> _notPrograms;
 
@@ -72,6 +73,7 @@ public sealed partial class DialectRules
         Sha256 = sha256;
         _statements = rules.Where(r => r.Kind == DialectRuleKind.Statement).ToDictionary(r => r.Word!, StringComparer.OrdinalIgnoreCase);
         _aliases = rules.Where(r => r.Kind == DialectRuleKind.CopyAlias).ToDictionary(r => r.Word!, StringComparer.OrdinalIgnoreCase);
+        _aliasWords = _aliases.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         _execs = rules.Where(r => r.Kind == DialectRuleKind.Exec).ToDictionary(r => r.Word!, StringComparer.OrdinalIgnoreCase);
         _notPrograms = rules.Where(r => r.Kind == DialectRuleKind.NotProgram)
             .SelectMany(r => r.PathList.Select(p => (p, r)))
@@ -86,6 +88,8 @@ public sealed partial class DialectRules
     public string Sha256 { get; }
 
     public bool IsEmpty => Rules.Count == 0;
+
+    public IReadOnlySet<string> CopyAliasWords => _aliasWords;
 
     public DialectRule? Statement(string word) => _statements.GetValueOrDefault(word);
 
@@ -190,6 +194,41 @@ public sealed partial class DialectRules
     public DialectRules With(DialectRule rule) => Create(Rules.Append(rule));
 
     public DialectRules Without(string id) => Create(Rules.Where(r => r.Id != id));
+
+    // Layers local site rules on top of shared generic rules; local rules win on matching id, word, or excluded path.
+    public static DialectRules Merge(DialectRules shared, DialectRules local, string sourceName = "rules")
+    {
+        if (shared.IsEmpty) return local;
+        if (local.IsEmpty) return shared;
+
+        var localIds = local.Rules.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+        var localWords = local.Rules
+            .Where(r => r.Word is not null)
+            .Select(r => (r.Kind == DialectRuleKind.Exec ? "exec:" : "word:") + r.Word!.ToUpperInvariant())
+            .ToHashSet(StringComparer.Ordinal);
+        var localPaths = local.Rules.SelectMany(r => r.PathList).ToHashSet(StringComparer.Ordinal);
+
+        var kept = new List<DialectRule>();
+        foreach (var rule in shared.Rules)
+        {
+            if (localIds.Contains(rule.Id)) continue;
+            if (rule.Word is not null && localWords.Contains((rule.Kind == DialectRuleKind.Exec ? "exec:" : "word:") + rule.Word.ToUpperInvariant())) continue;
+            if (rule.Kind == DialectRuleKind.NotProgram)
+            {
+                var remaining = rule.PathList.Where(p => !localPaths.Contains(p)).ToArray();
+                if (remaining.Length == 0) continue;
+                if (remaining.Length != rule.PathList.Count)
+                {
+                    kept.Add(rule with { Paths = remaining });
+                    continue;
+                }
+            }
+
+            kept.Add(rule);
+        }
+
+        return Create(kept.Concat(local.Rules), sourceName);
+    }
 
     public string ToJson() => ToJson(Rules);
 
@@ -368,7 +407,7 @@ public sealed partial class DialectRules
                     Fail($"'{word}' is not a single include word");
                 }
 
-                if (word is "COPY" or "-COPY" or "-INC" or "INCLUDE" or "REPLACE" || Syntax.Parser.IsKnownVerb(word))
+                if (word is "COPY" or "-COPY" or "-INC" or "++INCLUDE" or "INCLUDE" or "REPLACE" || Syntax.Parser.IsKnownVerb(word))
                 {
                     Fail($"{word} is a word Starforge already reads");
                 }

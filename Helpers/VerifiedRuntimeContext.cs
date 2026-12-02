@@ -8,7 +8,7 @@ public static class VerifiedRuntimeContext
 {
     public static IReadOnlyList<RuntimeImplementationRequirement> Load(string factsDirectory, string sourceRoot, string program)
     {
-        if (DependencyEvidenceGate.LoadEvidence(factsDirectory, program) is null) return [];
+        if (DependencyEvidenceGate.LoadEvidence(factsDirectory, program, sourceRoot) is null) return [];
         var sourcePath = Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(program));
         var source = new CobolFile { FileName = Path.GetFileName(sourcePath), FilePath = sourcePath };
         return new DependencyEvidenceGate(factsDirectory).RequireVerified([source], sourceRoot).RuntimeRequirements;

@@ -105,7 +105,7 @@ public sealed partial class DependencyEvidenceGate
     {
         try
         {
-            var evidence = LoadEvidence(factsDirectory, relative);
+            var evidence = LoadRawEvidence(factsDirectory, relative);
             var exportPath = Path.Combine(factsDirectory, SourcePathHelper.ToOsRelativePath(relative) + "-deps.json");
             if (evidence?.OriginalSourceSha256 is not { } recorded
                 || !string.Equals(recorded, sourceHash, StringComparison.OrdinalIgnoreCase) || !File.Exists(exportPath))

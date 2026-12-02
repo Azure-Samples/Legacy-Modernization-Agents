@@ -14,7 +14,11 @@ public sealed record TeachProgram(
     string Program,
     IReadOnlyList<TeachSite> Sites,
     IReadOnlyList<string> MissingCopybooks,
-    IReadOnlyList<TeachUse> TaughtUses);
+    IReadOnlyList<TeachUse> TaughtUses,
+    IReadOnlyList<TeachSite>? PreprocessorSites = null)
+{
+    public IReadOnlyList<TeachSite> PreprocessorFailures => PreprocessorSites ?? Array.Empty<TeachSite>();
+}
 
 // Places that fail the same way on the same word; one rule can only ever fix one group.
 public sealed record TeachGroup(string Code, string Word, IReadOnlyList<TeachSite> Sites)
@@ -58,6 +62,12 @@ public sealed class TeachScan
         Rules = rules;
         Programs = programs;
         Excluded = excluded;
+        PreprocessorSites = programs
+            .SelectMany(p => p.PreprocessorFailures)
+            .OrderBy(s => s.Program, StringComparer.Ordinal)
+            .ThenBy(s => s.File, StringComparer.Ordinal)
+            .ThenBy(s => s.Line)
+            .ToList();
         Groups = programs
             .SelectMany(p => p.Sites)
             .GroupBy(s => (s.Code, s.Word))
@@ -77,6 +87,9 @@ public sealed class TeachScan
     public IReadOnlyList<string> Excluded { get; }
 
     public IReadOnlyList<TeachGroup> Groups { get; }
+
+    // Preprocessor and library directive failures; reported for inspection and never sent to teach-parser.
+    public IReadOnlyList<TeachSite> PreprocessorSites { get; }
 
     public static TeachScan Run(IReadOnlyList<string> roots, DialectRules rules)
     {
@@ -249,17 +262,23 @@ public sealed class TeachScan
     private static TeachProgram Summarise(string program, CompilationResult r, PathDisplay display)
     {
         var lines = r.Units.GroupBy(u => u.Source.Path).ToDictionary(g => g.Key, g => g.First().Source.Lines);
-        var sites = r.UnreadableSource()
+        // Only genuine COBOL parser failures enter Sites/Groups; preprocessor and resolution failures stay separate.
+        var sites = r.ParserFailures()
             .Select(d => (d.Code, Range: d.Range!.Value))
             .Select(d => new TeachSite(program, display.Show(d.Range.File), d.Range.StartLine, d.Range.StartColumn,
                 d.Code, WordAt(lines.GetValueOrDefault(d.Range.File), d.Range.StartLine, d.Range.StartColumn)))
+            .ToList();
+        var preprocessorSites = r.PreprocessorFailures()
+            .Select(d => (d.Code, Range: d.Range!.Value, d.Shape))
+            .Select(d => new TeachSite(program, display.Show(d.Range.File), d.Range.StartLine, d.Range.StartColumn,
+                d.Code, d.Shape.Length > 0 ? d.Shape : WordAt(lines.GetValueOrDefault(d.Range.File), d.Range.StartLine, d.Range.StartColumn)))
             .ToList();
         var missing = JsonReport.UnresolvedNames(r)
             .Where(n => n.StartsWith("missing-copybook:", StringComparison.Ordinal))
             .Select(n => n["missing-copybook:".Length..])
             .ToList();
         var uses = r.TaughtUses.Select(u => new TeachUse(u.RuleId, display.Show(u.Range.File), u.Range.StartLine)).ToList();
-        return new TeachProgram(program, sites, missing, uses);
+        return new TeachProgram(program, sites, missing, uses, preprocessorSites);
     }
 
     // The source text at a place up to the next blank, upper-cased, without a closing period: the word a rule would name.

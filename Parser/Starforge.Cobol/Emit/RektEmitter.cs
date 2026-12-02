@@ -81,7 +81,7 @@ public static class RektEmitter
                 foreach (var d in unreadable)
                 {
                     w.WriteStartObject();
-                    w.WriteString("code", "syntax error");
+                    w.WriteString("code", d.Category == Preprocessing.FailureCategory.Preprocessor ? "preprocessor error" : "syntax error");
                     w.WriteString("severity", "ERROR");
                     w.WriteString("message", $"{d.Code} at {Path.GetFileName(d.Range!.Value.File)} line {d.Range.Value.StartLine}");
                     w.WriteEndObject();

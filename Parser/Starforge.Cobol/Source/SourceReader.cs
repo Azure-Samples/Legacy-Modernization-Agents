@@ -1,10 +1,15 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using Starforge.Cobol.Coverage;
+using Starforge.Cobol.Preprocessing;
 
 namespace Starforge.Cobol.Source;
 
-public sealed record SourceReaderOptions(bool DebuggingMode = false, bool IsProgram = true, SourceFormat? Format = null);
+public sealed record SourceReaderOptions(
+    bool DebuggingMode = false,
+    bool IsProgram = true,
+    SourceFormat? Format = null,
+    IReadOnlySet<string>? RegisteredIncludeWords = null);
 
 public static partial class SourceReader
 {
@@ -112,6 +117,7 @@ public static partial class SourceReader
         private readonly List<SourceLine> _lines = new();
         private readonly List<ReaderMark> _marks = new();
         private readonly List<Diagnostic> _diagnostics = new();
+        private readonly List<LibraryDirective> _libraryDirectives = new();
         private SourceFormat _format;
         private bool _inPrologue;
         private bool _inCommentEntry;
@@ -185,7 +191,7 @@ public static partial class SourceReader
                 Diag("tab-overflow", DiagnosticSeverity.Warning, $"{_tabOverflowLines} line(s) with tabs extend past column {ProgramAreaEnd} even after expansion; the text beyond it is ignored", _firstTabOverflowLine, ProgramAreaEnd + 1);
             }
 
-            return new LogicalSource(_file, _initialFormat, _lines, _text.ToString(), _runs, _marks, _diagnostics);
+            return new LogicalSource(_file, _initialFormat, _lines, _text.ToString(), _runs, _marks, _diagnostics, _libraryDirectives);
         }
 
         private void ProcessFixed(int number, string raw, bool hadTabs)
@@ -204,14 +210,38 @@ public static partial class SourceReader
                 _firstTabOverflowLine = number;
             }
 
-            // CA Librarian -INC and Panvalet ++INCLUDE can start in columns 1-6; column 7 '-' remains string continuation.
-            if (IsColumnOneInclude(raw))
+            // Non-destructive library stage runs before COBOL sequence-area slicing so Panvalet, CA Librarian, and
+            // registered customer directives in columns 1-6 or Area A/B keep their original coordinates and semantics.
+            var continuingLiteral = _openQuote != '\0' && raw.Length >= 7 && raw[6] == '-';
+            if (!continuingLiteral
+                && LibraryDirectiveScanner.InspectLine(number, raw, fixedFormat: true, _options.RegisteredIncludeWords) is { } directive
+                && (!_inCommentEntry || directive.StartColumn <= 6 || directive.Family is LibraryFamily.Panvalet or LibraryFamily.Librarian))
             {
-                _inPrologue = false;
-                MarkOutside(number, raw, 73, int.MaxValue, ReaderArea.Identification, "identification-area");
-                AddLine(number, raw, SourceLineKind.Code, hadTabs, "column-1-include");
-                AppendCode(number, raw[..Math.Min(raw.Length, ProgramAreaEnd)], 1, false);
-                return;
+                _libraryDirectives.Add(directive);
+                if (directive.Kind == LibraryDirectiveKind.Comment)
+                {
+                    CloseOpenLiteralBeforeDirective();
+                    MarkProgram(number, raw, 1, ProgramAreaEnd, CoverageClass.Comment, "panvalet-comment");
+                    MarkOutside(number, raw, 73, int.MaxValue, ReaderArea.Identification, "identification-area");
+                    AddLine(number, raw, SourceLineKind.Comment, hadTabs, "panvalet-comment");
+                    return;
+                }
+
+                if (directive.Support != LibraryDirectiveSupport.Supported && !directive.HandledByExpander)
+                {
+                    CloseOpenLiteralBeforeDirective();
+                    ReportUnsupportedDirective(number, raw, hadTabs, directive, fixedFormat: true);
+                    return;
+                }
+
+                if (directive.StartColumn <= 6)
+                {
+                    _inPrologue = false;
+                    MarkOutside(number, raw, 73, int.MaxValue, ReaderArea.Identification, "identification-area");
+                    AddLine(number, raw, SourceLineKind.Code, hadTabs, "column-1-include");
+                    AppendCode(number, raw[..Math.Min(raw.Length, ProgramAreaEnd)], 1, false);
+                    return;
+                }
             }
 
             MarkOutside(number, raw, 1, 6, ReaderArea.Sequence, "sequence-area");
@@ -298,28 +328,47 @@ public static partial class SourceReader
             AppendCode(number, content, 8, indicator == '-');
         }
 
-        private static bool IsColumnOneInclude(string raw)
+        private void CloseOpenLiteralBeforeDirective()
         {
-            var area = raw.Length > ProgramAreaEnd ? raw[..ProgramAreaEnd] : raw;
-            var first = FirstNonBlank(area);
-            if (first is < 0 or >= 6)
+            if (_hasCode && _openQuote != '\0')
             {
-                return false;
+                Diag("unterminated-literal", DiagnosticSeverity.Error, "Alphanumeric literal is not closed and the next line is not a continuation line", _lastCodeLine, _lastCodeEndColumn);
+                _openQuote = '\0';
             }
+        }
 
-            var rest = area[first..];
-            foreach (var prefix in (ReadOnlySpan<string>)["-INC", "++INCLUDE", "-COPY"])
+        private void ReportUnsupportedDirective(int number, string raw, bool hadTabs, LibraryDirective directive, bool fixedFormat)
+        {
+            var code = directive.DiagnosticCode ?? "unsupported-library-directive";
+            var message = directive.DiagnosticMessage ?? $"Library directive {directive.RawDirective} is not supported";
+            var range = new SourceRange(_file.Path, number, directive.StartColumn, number, directive.EndColumn);
+            _diagnostics.Add(Diagnostic.Create(code, DiagnosticSeverity.Error, message, range, directive.RawDirective));
+
+            if (fixedFormat)
             {
-                if (rest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                    && rest.Length > prefix.Length
-                    && char.IsWhiteSpace(rest[prefix.Length])
-                    && FirstNonBlank(rest[(prefix.Length + 1)..]) >= 0)
+                if (directive.StartColumn <= 6)
                 {
-                    return true;
+                    MarkProgram(number, raw, 1, ProgramAreaEnd, CoverageClass.Unsupported, code);
                 }
+                else
+                {
+                    MarkOutside(number, raw, 1, 6, ReaderArea.Sequence, "sequence-area");
+                    if (raw.Length >= 7 && raw[6] != ' ')
+                    {
+                        MarkOutside(number, raw, 7, 7, ReaderArea.Indicator, "indicator-area");
+                    }
+
+                    MarkProgram(number, raw, 8, ProgramAreaEnd, CoverageClass.Unsupported, code);
+                }
+
+                MarkOutside(number, raw, 73, int.MaxValue, ReaderArea.Identification, "identification-area");
+            }
+            else
+            {
+                MarkProgram(number, raw, 1, raw.Length, CoverageClass.Unsupported, code);
             }
 
-            return false;
+            AddLine(number, raw, SourceLineKind.Directive, hadTabs, code);
         }
 
         private void ProcessFree(int number, string raw, bool hadTabs)
@@ -330,6 +379,25 @@ public static partial class SourceReader
             {
                 AddLine(number, raw, SourceLineKind.Blank, hadTabs);
                 return;
+            }
+
+            if (_openQuote == '\0'
+                && LibraryDirectiveScanner.InspectLine(number, raw, fixedFormat: false, _options.RegisteredIncludeWords) is { } directive
+                && (!_inCommentEntry || directive.StartColumn == 1 || directive.Family is LibraryFamily.Panvalet or LibraryFamily.Librarian))
+            {
+                _libraryDirectives.Add(directive);
+                if (directive.Kind == LibraryDirectiveKind.Comment)
+                {
+                    MarkProgram(number, raw, 1, raw.Length, CoverageClass.Comment, "panvalet-comment");
+                    AddLine(number, raw, SourceLineKind.Comment, hadTabs, "panvalet-comment");
+                    return;
+                }
+
+                if (directive.Support != LibraryDirectiveSupport.Supported && !directive.HandledByExpander)
+                {
+                    ReportUnsupportedDirective(number, raw, hadTabs, directive, fixedFormat: false);
+                    return;
+                }
             }
 
             if (trimmed.StartsWith("*>", StringComparison.Ordinal))

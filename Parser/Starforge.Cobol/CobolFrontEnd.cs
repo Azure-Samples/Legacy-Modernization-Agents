@@ -101,7 +101,8 @@ public sealed class CompilationResult
     {
         "unterminated-literal", "unexpected-character", "continuation-missing-quote", "exec-without-end-exec",
         "exec-malformed-block", "exec-unknown-kind", "malformed-copy-statement", "malformed-replace-statement",
-        "copy-prefix-unsupported", "parser-gap",
+        "copy-prefix-unsupported", "unsupported-library-directive", "unknown-library-directive",
+        "malformed-include-directive", "parser-gap",
     };
 
     // Source text Starforge could not read: parser error nodes and errors over unread text, one per code and place.
@@ -113,6 +114,22 @@ public sealed class CompilationResult
             .DistinctBy(d => (d.Code, d.Range!.Value.File, d.Range.Value.StartLine))
             .OrderBy(d => d.Range!.Value.File, StringComparer.Ordinal).ThenBy(d => d.Range!.Value.StartLine).ThenBy(d => d.Code, StringComparer.Ordinal)
             .ToList();
+
+    // Unsupported or malformed library/preprocessor directives; handled before COBOL parsing and ineligible for teach-parser.
+    public IReadOnlyList<Diagnostic> PreprocessorFailures()
+        => UnreadableSource().Where(d => d.Category == Preprocessing.FailureCategory.Preprocessor).ToList();
+
+    // Missing members, circular includes, depth overflows, or unreadable copybooks.
+    public IReadOnlyList<Diagnostic> ResolutionFailures()
+        => Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error && d.Category == Preprocessing.FailureCategory.Resolution).ToList();
+
+    // Genuine COBOL lexical, structural, or dialect syntax errors eligible for teach-parser.
+    public IReadOnlyList<Diagnostic> ParserFailures()
+        => UnreadableSource().Where(d => d.Category == Preprocessing.FailureCategory.Parser).ToList();
+
+    // Post-parse data layout, symbol binding, or embedded-option errors.
+    public IReadOnlyList<Diagnostic> SemanticFailures()
+        => Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error && d.Category == Preprocessing.FailureCategory.Semantic).ToList();
 
     // Characters of the given class inside PROCEDURE DIVISION bodies.
     public long CountInProcedureBodies(CoverageClass cls)
@@ -147,7 +164,7 @@ public sealed class CobolFrontEnd
     public CompilationResult Process(SourceFile file)
     {
         var debug = _options.DebuggingMode ?? SourceReader.DeclaresDebuggingMode(file);
-        var logical = SourceReader.Read(file, new SourceReaderOptions(debug, IsProgram: true, _options.Format));
+        var logical = SourceReader.Read(file, new SourceReaderOptions(debug, IsProgram: true, _options.Format, _options.Rules?.CopyAliasWords));
         var accounting = new TokenAccounting();
         var program = new SourceUnit(0, SourceUnitKind.Program, logical, -1, null, null, null, 0, false);
         accounting.Register(program);

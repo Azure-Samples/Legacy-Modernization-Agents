@@ -12,6 +12,8 @@ public enum DiagnosticSeverity
 
 public sealed record Diagnostic(string Code, DiagnosticSeverity Severity, string Message, SourceRange? Range, string Shape)
 {
+    public Preprocessing.FailureCategory Category => Preprocessing.FailureClassifier.Classify(Code);
+
     // Clustering key: same code + same normalized token shape groups failures across programs.
     public string Fingerprint => Shape.Length == 0 ? Code : Code + ":" + Shape;
 

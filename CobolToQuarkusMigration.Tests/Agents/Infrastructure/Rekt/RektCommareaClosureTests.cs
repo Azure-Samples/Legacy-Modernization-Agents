@@ -181,7 +181,8 @@ public sealed class RektDependencySearchViewTests : RektEvidenceFixture
             .ToDictionary(item => (string)item["path"]!, item => (string)item["sha256"]!)
             .Should().BeEquivalentTo(new Dictionary<string, string>
             {
-                [_callee] = Digest(_callee), [transformed] = Digest(transformed),
+                [PyCompat.RelPosix(_callee, Source)] = Digest(_callee),
+                [PyCompat.RelPosix(transformed, Source)] = Digest(transformed),
             });
         WriteReport(result);
         Current().Should().BeTrue();

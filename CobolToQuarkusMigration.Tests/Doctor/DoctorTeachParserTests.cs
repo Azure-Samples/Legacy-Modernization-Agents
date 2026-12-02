@@ -140,6 +140,38 @@ public sealed class DoctorTeachParserTests : IDisposable
             .And.NotContain("Starforge could not read some code");
     }
 
+    [Fact]
+    public void RektFull_AppliesGitTrackedSharedDialectRulesWithoutPromptingOrLocalRulesFile()
+    {
+        _doctor.AddCheckoutFile("tools/preprocess-for-rekt.sh");
+        _doctor.Env["_PROGRAM_FACTS"] = "false";
+        var sharedPath = Path.Join(_doctor.Root, "contracts", "starforge-dialect.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(sharedPath)!);
+        File.WriteAllText(sharedPath, """
+            {
+              "version": 1,
+              "rules": [
+                {
+                  "id": "stmt-sharedverb",
+                  "kind": "statement",
+                  "word": "SHAREDVERB",
+                  "end": "END-SHAREDVERB",
+                  "effects": "none"
+                }
+              ]
+            }
+            """);
+        WriteProgram("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n       PROCEDURE DIVISION.\n           SHAREDVERB ARG1 END-SHAREDVERB.\n           STOP RUN.\n");
+
+        var result = _doctor.Run("rekt-full");
+
+        result.ShouldSucceed();
+        _doctor.Calls("dotnet").Should().NotContain(c => c.Contains("teach-parser") && c.Contains("run"));
+        result.StdOut.Should().Contain("Starforge: using taught rules from contracts/starforge-dialect.json")
+            .And.MatchRegex(@"Full\S*\s+estate/PROG\.cbl")
+            .And.NotContain("Starforge could not read some code");
+    }
+
     private void WriteProgram(string source) =>
         File.WriteAllText(Path.Join(_doctor.Root, "source", "estate", "PROG.cbl"), source);
 }

@@ -358,6 +358,20 @@ public static class AssistedGapClassifier
         }
         var where = at.Success ? $"{at.Groups[1].Value}:{at.Groups[2].Value}" : ctx.Program;
         var what = at.Success ? message[..at.Index] : message;
+        if (what.StartsWith("preprocessor error:", StringComparison.OrdinalIgnoreCase)
+            || what.StartsWith("preprocessor-error:", StringComparison.OrdinalIgnoreCase)
+            || what.StartsWith("library directive:", StringComparison.OrdinalIgnoreCase)
+            || what.StartsWith("unknown directive:", StringComparison.OrdinalIgnoreCase))
+        {
+            var colon = what.IndexOf(':');
+            var detail = (colon >= 0 ? what[(colon + 1)..] : what).Trim().Replace('-', ' ');
+            return AssistedFinding.Blocks(new(BlockCategories.PreprocessorDirective,
+                $"Preprocessor directive: {detail}", where,
+                "The source uses a library or preprocessor directive whose expansion semantics Starforge does not execute.",
+                "Expand or normalize the library directive before scanning (or register a simple copyAlias rule if it is a plain include), then run ./doctor.sh rekt-parse.",
+                issue));
+        }
+
         return Unreadable(ctx, what.Replace("syntax error:", "Syntax error: ", StringComparison.Ordinal).Replace('-', ' '), where, issue);
     }
 

@@ -1,31 +1,47 @@
 # Teach the parser
 
-**Last updated**: 2026-12-01
+**Last updated**: 2026-12-02
 
-Sites add their own words to COBOL: a preprocessor include such as `++INCLUDE` or column-1
-`-INC`, a legacy statement without a closing keyword (`EXAMINE`, `EXHIBIT`, `TRANSFORM`,
-`NOTE`), or a site `EXEC <kind> … END-EXEC` interface. Starforge reads CA Librarian `-INC`
-(including columns 1–6) and `READY TRACE` / `RESET TRACE` directly, and does not guess what
-unknown site words mean. A program that holds one is marked **Partial**, and the place is listed.
+Sites add their own words to COBOL: a preprocessor include such as `+INCLUDE`, a legacy
+statement without a closing keyword (`EXAMINE`, `EXHIBIT`, `TRANSFORM`, `NOTE`), or a site
+`EXEC <kind> … END-EXEC` interface. Starforge expands CA Panvalet `++INCLUDE <member>` and
+CA Librarian `-INC <member>` (including columns 1–6) in its pre-COBOL library directive
+stage before COBOL lexing, reads `READY TRACE` / `RESET TRACE` directly, and does not guess
+what unknown site words mean. A program that holds one is marked **Partial**, and the place is listed.
 `./doctor.sh teach-parser` lets you teach Starforge such a word with your own AI
 endpoint. It runs automatically once you have agreed for an estate, and saves a rule only
 when the rule passes its check. `--review` lets you decide every step yourself. Rules stay
-on your machine; sharing anything with the Starforge team is your choice.
+on your machine by default; promoting a generic rule into git or sharing a note with the
+Starforge team is your choice.
 
 Starforge is the only parser, so teaching applies to every parse.
 
 The [flowchart in the README](../README.md#teach-the-parser-flowchart) shows the whole loop, what
 leaves your machine and where each step is recorded.
 
+## Failure categories
+
+Before running the teach loop, Starforge separates every diagnostic into four failure categories:
+
+| Category | Examples | Handled by `teach-parser`? |
+|---|---|---|
+| `preprocessor` | Unsupported or unknown library directives (`++CONTROL`, `++WRITE`, `-OPT`, `%ACTIVATE`, `++INCLUDE A,B`), malformed `COPY`/`REPLACE` | **No** — reported separately in `teach-parser report` and surfaced as `preprocessor-directive` hard blocks in assisted planning |
+| `resolution` | Missing copybook or `++INCLUDE`/`-INC` member, include cycle, depth limit | **No** — supply the missing member |
+| `parser` | Unknown dialect statement, site `EXEC` block, or COBOL syntax error | **Yes** — grouped and verified by `teach-parser` |
+| `semantic` | Unresolved data/file/SQL/CICS binding on parsed code | **No** — handled by dependency evidence and assisted assumptions |
+
+Keeping `preprocessor`, `resolution` and `semantic` diagnostics out of `teach-parser` ensures the AI loop never mutates parser rules to mask missing copybooks or unexpanded library management decks.
+
 ## Commands
 
 ```bash
-./doctor.sh teach-parser report      # list what Starforge cannot read, grouped; sends nothing
+./doctor.sh teach-parser report      # list unread parser places + separate preprocessor/resolution counts
 ./doctor.sh teach-parser             # same as "run": teach automatically (asks once per estate)
 ./doctor.sh teach-parser run --review  # decide group by group what is sent and saved
 ./doctor.sh teach-parser run --agree   # agree without a prompt (for scripts); remembered
-./doctor.sh teach-parser list        # show the taught rules and notes
-./doctor.sh teach-parser remove <id> # remove a rule; the next parse reads without it
+./doctor.sh teach-parser list        # show shared and site-local taught rules and notes
+./doctor.sh teach-parser promote <id> # promote a generic rule into git-tracked contracts/starforge-dialect.json
+./doctor.sh teach-parser remove <id> # remove a site-local rule; the next parse reads without it
 ./doctor.sh teach-parser share <id>  # write a note for the Starforge team; sends nothing
 ./doctor.sh teach-parser share <id> --github  # show the note, confirm, post it as an issue
 ./doctor.sh teach-parser forget      # withdraw your agreement; the next run asks again
@@ -221,7 +237,7 @@ every other scan result. A record that cannot be written never stops the run.
 
 | Kind | Example | What Starforge does |
 |---|---|---|
-| `copyAlias` | `++INCLUDE MEMBER` (columns 1–6 or Area A/B) | Includes the member the way `COPY` does (CA Librarian `-INC` is built in) |
+| `copyAlias` | `+INCLUDE MEMBER` (columns 1–6 or Area A/B) | Includes the member in the pre-COBOL library directive stage (CA Panvalet `++INCLUDE` and CA Librarian `-INC` are built in) |
 | `statement` | `XYZCALL … END-XYZCALL`, `end: "nextStatement"` (`EXAMINE`, `EXHIBIT`, `TRANSFORM`), `end: "period"`, or `end: "comment"` (`NOTE`) | Reads it as one site statement (`comment` always has effects `none`; others have effects `none` or `unknown`) |
 | `exec` | `EXEC SITELOG … END-EXEC` | Reads a site `EXEC <word> … END-EXEC` block in DATA or PROCEDURE DIVISION, with effects `none` or `unknown` |
 | `notProgram` | Data or definition files in the program folders | Skips those files; they are not counted as programs (and assisted planning labels them `Not a program`) |
@@ -230,10 +246,12 @@ Statements and `exec` rules kept with `effects: "unknown"` stay Partial in stric
 
 ## Where rules are kept
 
-Rules are saved in `Config/starforge-dialect.local.json`, which git ignores. Set
-`STARFORGE_RULES` to use another file. Starforge reads the file on every parse when it
-exists, and records its SHA-256 (`rulesSha256`) in the parse output, so results show
-which rules they were made with. Taught rules are never pushed anywhere.
+Starforge loads two rule tiers and merges them on every parse (`--rules` may be passed more than once):
+
+1. **Shared generic rules** in `contracts/starforge-dialect.json` (git-tracked) — vendor or mainframe dialect rules that contain no customer-specific paths or identifiers. Promote a verified local rule with `./doctor.sh teach-parser promote <id>` (`notProgram` rules and rules matching estate/sensitive names are refused).
+2. **Site-local rules** in `Config/starforge-dialect.local.json` (git-ignored; override with `STARFORGE_RULES`) — site-specific words and `notProgram` exclusions that stay on your machine, taking precedence when a rule id exists in both files.
+
+Starforge records the combined SHA-256 (`rulesSha256`) of the active rules files in the parse output, so results show which rules they were made with.
 
 Everything else teaching keeps is also local:
 

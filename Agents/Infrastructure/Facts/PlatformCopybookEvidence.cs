@@ -284,18 +284,6 @@ public sealed partial class DependencyEvidenceGate
         return result;
     }
 
-    private static string? HostSourcePath(string? native, DependencyEvidence evidence)
-    {
-        const string mount = "/source/";
-        if (native is null || !native.StartsWith(mount, StringComparison.Ordinal)) return native;
-        var relative = evidence.RelativePath.Replace('\\', '/');
-        var original = evidence.OriginalSourcePath.Replace('\\', '/');
-        if (relative.Length == 0 || !original.EndsWith("/" + relative, StringComparison.Ordinal)) return native;
-        var root = Path.GetFullPath(evidence.OriginalSourcePath[..^(relative.Length + 1)]);
-        var host = Path.GetFullPath(Path.Join(root, native[mount.Length..].Replace('/', Path.DirectorySeparatorChar)));
-        return host.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal) ? host : native;
-    }
-
     private static void ValidatePlatformCopies(string identity, DependencyEvidence evidence,
         IReadOnlyList<RuntimeImplementationRequirement> requirements, List<string> issues)
     {
@@ -311,7 +299,7 @@ public sealed partial class DependencyEvidenceGate
             var inputs = evidence.Definitions.Where(definition => definition.Kind == "PLATFORM_INPUT"
                 && definition.Name == requirement.Operation && definition.Sha256 == Text(binding, "outputSha256")).ToArray();
             if (profiles.Length != 1 || inputs.Length != 1
-                || profiles[0].Path != HostSourcePath(Text(binding, "sourcePath"), evidence)
+                || !DependencyEvidencePaths.ExportedSourceMatchesDefinition(Text(binding, "sourcePath"), profiles[0].Path, evidence)
                 || !string.Equals(inputs[0].Sha256, Convert.ToHexString(SHA256.HashData(TerminalProjection(requirement.Operation))),
                     StringComparison.OrdinalIgnoreCase))
             {

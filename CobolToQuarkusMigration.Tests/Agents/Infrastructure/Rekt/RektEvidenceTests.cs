@@ -211,7 +211,7 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
         Strings(result["unresolvedDiagnostics"]).Should().BeEmpty();
         PyJson.PyEquals(result["coverage"], AllKinds("complete")).Should().BeTrue();
         Objects(result["definitions"]).Should().Contain(item =>
-            (string?)item["kind"] == "CICS_FILE" && (string?)item["path"] == catalog);
+            (string?)item["kind"] == "CICS_FILE" && (string?)item["path"] == PyCompat.RelPosix(catalog, Source));
         WriteReport(result);
         Current().Should().BeTrue();
         result["definitions"] = new JsonArray(Objects(result["definitions"])
@@ -324,8 +324,9 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
     {
         var result = Build();
         ((string?)result["originalSourceSha256"]).Should().Be(Digest(ProgramPath));
-        ((string?)result["originalSourcePath"]).Should().Be(PyCompat.Resolve(ProgramPath));
+        ((string?)result["originalSourcePath"]).Should().Be(Relative);
         ((string?)result["relativePath"]).Should().Be(Relative);
+        ((string?)result["exportPath"]).Should().Be(Relative + "-deps.json");
         ((string?)result["exportSha256"]).Should().Be(Digest(ExportPath));
         result["definitions"]!.AsArray().Should().BeEmpty();
         var issues = Strings(result["unresolvedDiagnostics"]);
@@ -580,7 +581,7 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
         var result = Build();
         Strings(result["unresolvedDiagnostics"]).Should().Contain("partial-derived-bms-layout:REAL.cpy");
         ((string?)result["coverage"]!["COPY"]).Should().Be("partial");
-        Objects(result["definitions"]).Should().Contain(item => (string?)item["kind"] == "BMS" && (string?)item["path"] == bms);
+        Objects(result["definitions"]).Should().Contain(item => (string?)item["kind"] == "BMS" && (string?)item["path"] == "bms/REAL.bms");
     }
 
     [Fact]

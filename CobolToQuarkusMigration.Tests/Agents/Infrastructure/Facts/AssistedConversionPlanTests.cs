@@ -45,6 +45,8 @@ public sealed class AssistedConversionPlanTests : IDisposable
     [InlineData("unresolved dependency: native:starforge-unsupported:cics:FROBNICATE", BlockCategories.InvalidCics)]
     [InlineData("unresolved dependency: native:starforge-unsupported:cics:SEND:option:BOGUS", BlockCategories.InvalidCics)]
     [InlineData("unresolved dependency: native:starforge-unsupported:other:SITELOG", BlockCategories.UnreadableCode)]
+    [InlineData("unresolved dependency: parser-diagnostic:preprocessor error:unsupported-library-directive at P.cbl line 1", BlockCategories.PreprocessorDirective)]
+    [InlineData("unresolved dependency: parser-diagnostic:preprocessor error:unknown-library-directive at P.cbl line 4", BlockCategories.PreprocessorDirective)]
     [InlineData("missing dependency-evidence.json at output/rekt/P.cbl.report", BlockCategories.StaleEvidence)]
     [InlineData("original source missing or SHA256 mismatch: P.cbl", BlockCategories.StaleEvidence)]
     [InlineData("export claims a dependency kind nobody knows", BlockCategories.InconsistentEvidence)]

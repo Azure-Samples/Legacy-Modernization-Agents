@@ -289,6 +289,14 @@ public static partial class RektEvidence
         else if (exportValid)
             errors.Add("exporter-coverage-not-declared:COPY,CALL");
         result["unresolvedDiagnostics"] = ToArray(errors);
+        result["originalSourcePath"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatSourcePath(source, sourceRoot);
+        result["exportPath"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatOutputPath(exportPath, outputRoot);
+        if (result.ContainsKey("parserLogPath"))
+            result["parserLogPath"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatOutputPath(logPath, outputRoot);
+        foreach (var definition in definitions.OfType<JsonObject>())
+            if (Str(definition, "path") is { } definitionPath)
+                definition["path"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatDefinitionPath(
+                    definitionPath, sourceRoot, outputRoot);
         return result;
     }
 

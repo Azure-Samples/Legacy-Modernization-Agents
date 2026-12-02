@@ -65,10 +65,15 @@ public sealed record EstateEvidenceScope(string SourceRoot, IReadOnlyList<string
         if (identity.StartsWith("../", StringComparison.Ordinal)) return false;
         try
         {
-            return DependencyEvidenceGate.LoadEvidence(factsDirectory, identity) is { } evidence
-                && Path.IsPathFullyQualified(evidence.OriginalSourcePath)
-                && string.Equals(Path.GetFullPath(evidence.OriginalSourcePath), program,
-                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+            var raw = DependencyEvidenceGate.LoadRawEvidence(factsDirectory, identity);
+            if (raw is null) return false;
+            var evidence = DependencyEvidencePaths.Resolve(raw, factsDirectory, identity, root);
+            if (!Path.IsPathFullyQualified(evidence.OriginalSourcePath)
+                || !string.Equals(Path.GetFullPath(evidence.OriginalSourcePath), program,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                return false;
+            return (DependencyEvidencePaths.IsCurrentOsAbsolute(raw.OriginalSourcePath) && File.Exists(raw.OriginalSourcePath))
+                || DependencyEvidencePaths.Sha256Matches(program, evidence.OriginalSourceSha256);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {

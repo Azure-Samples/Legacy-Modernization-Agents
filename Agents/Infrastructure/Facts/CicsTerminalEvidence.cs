@@ -418,11 +418,11 @@ public sealed partial class DependencyEvidenceGate
                 return targets is not null && programs.Select(program => Text(program, "name")).SequenceEqual(targets)
                     && programs.All(program => Text(program, "controlEffect") == "program-definition-inquiry"
                         && program.TryGetProperty("attributes", out var attributes) && ValidProgramAttributes(attributes)
-                        && Text(program, "programSourcePath") is { } path && Path.IsPathFullyQualified(path)
+                        && Text(program, "programSourcePath") is { } path && DependencyEvidencePaths.IsAnyPlatformAbsolute(path)
                         && evidence.Definitions.Any(definition => definition.Kind == "CICS_CONTINUATION"
                             && SameTarget(definition.Name, Text(program, "name") ?? "")
                             && definition.Sha256 == Text(program, "programSourceSha256")
-                            && Path.GetFileName(definition.Path) == Path.GetFileName(path)
+                            && DependencyEvidencePaths.FileName(definition.Path) == DependencyEvidencePaths.FileName(path)
                             && IsWithin(definition.Path, sourceRoot)));
             }
 

@@ -57,6 +57,7 @@ public static class AssumptionKinds
 
 public static class BlockCategories
 {
+    public const string PreprocessorDirective = "preprocessor-directive";
     public const string UnreadableCode = "unreadable-code";
     public const string MissingCopybook = "missing-copybook";
     public const string InvalidCics = "invalid-cics";
@@ -66,6 +67,7 @@ public static class BlockCategories
 
     public static string Title(string category) => category switch
     {
+        PreprocessorDirective => "Unsupported preprocessor or library directive",
         UnreadableCode => "Code the parser could not read",
         MissingCopybook => "Missing copybook",
         InvalidCics => "Not a valid CICS command",
