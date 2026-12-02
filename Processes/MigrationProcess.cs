@@ -94,7 +94,7 @@ public class MigrationProcess
         });
 
         // CobolAnalyzerAgent uses Responses API if available, otherwise IChatClient
-        _enhancedLogger.ShowStep(1, 3, "CobolAnalyzerAgent", "Analyzing COBOL code structure and patterns");
+        _enhancedLogger.ShowStep(1, 3, "CobolAnalyzerAgent", "Analyzing COBOL code structure and patterns", recordStage: false);
         _cobolAnalyzerAgent = CobolAnalyzerAgent.Create(
             _responsesClient, _chatClient,
             loggerFactory.CreateLogger<CobolAnalyzerAgent>(),
@@ -105,7 +105,7 @@ public class MigrationProcess
         var targetLang = _settings.ApplicationSettings.TargetLanguage;
         var targetName = targetLang == TargetLanguage.CSharp ? "C#" : JavaGeneration.TargetName(_settings.ConversionSettings);
 
-        _enhancedLogger.ShowStep(2, 3, $"{targetName} converter", $"Converting COBOL to {targetName}");
+        _enhancedLogger.ShowStep(2, 3, $"{targetName} converter", $"Converting COBOL to {targetName}", recordStage: false);
         if (targetLang == TargetLanguage.CSharp)
         {
             _codeConverterAgent = CSharpConverterAgent.Create(
@@ -135,7 +135,7 @@ public class MigrationProcess
             loggerFactory.CreateLogger<ParityRepairAgent>(), _settings.AISettings.ResolveJavaConverterModelId(), _settings);
 
         // DependencyMapperAgent
-        _enhancedLogger.ShowStep(3, 3, "DependencyMapperAgent", "Mapping COBOL dependencies and generating diagrams");
+        _enhancedLogger.ShowStep(3, 3, "DependencyMapperAgent", "Mapping COBOL dependencies and generating diagrams", recordStage: false);
         _dependencyMapperAgent = DependencyMapperAgent.Create(
             _responsesClient, _chatClient,
             loggerFactory.CreateLogger<DependencyMapperAgent>(),
@@ -319,7 +319,7 @@ public class MigrationProcess
                     _enhancedLogger.ShowDashboardSummary(runId, targetName, "UNCHANGED", "Finished", 100);
                     var unchangedStatus = AssistedRunOutcome.TerminalStatus(assistedPlan);
                     await _migrationRepository.CompleteRunAsync(runId, unchangedStatus, unchanged);
-                    AiLoopEvents.Finished(runId, unchangedStatus.ToLowerInvariant(), startTime, unchanged);
+                    AiLoopEvents.Finished(runId, unchangedStatus.ToLowerInvariant(), startTime, outcome: "unchanged");
                     return;
                 }
             }

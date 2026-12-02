@@ -830,14 +830,19 @@ class AiLoopView {
   }
 
   renderLoop(stages, summary, gates = [], requests = [], native = false) {
+    const agentInitStage = /^(?:CobolAnalyzerAgent|DependencyMapperAgent|ChunkingOrchestrator|ChunkAwareConverter|BusinessLogicExtractorAgent|UnitTestAgent|.+ converter)$/i;
     const phases = native ? [...new Set(stages.map(stage => stage.name))].map(name => [name, null]) : [
-      ['Discover', /discover|initializ/i], ['Analyze', /analy|dependenc|reverse|context/i],
-      ['Convert', /convert|conversion|chunk/i], ['Test', /test/i],
+      ['Discover', /discover|initializ/i], ['Analyze', /analy|dependenc|reverse|context|business logic/i],
+      ['Convert', /convert|conversion|chunk(?!ed analysis)/i], ['Test', /test/i],
       ['Compile', /compil|build|repair/i], ['Parity', /parity|validat|reconcil/i],
       ['Report', /report|document|complet/i]
     ];
-    const phaseIndex = name => phases.findLastIndex(([label, pattern]) => native
-      ? label === name || (name || '').startsWith(label + ': ') : pattern.test(name || ''));
+    const phaseIndex = name => {
+      const text = (name || '').trim();
+      if (!native && agentInitStage.test(text)) return 0;
+      return phases.findLastIndex(([label, pattern]) => native
+        ? label === name || (name || '').startsWith(label + ': ') : pattern.test(text));
+    };
     const active = phaseIndex(summary.currentStage);
     const running = summary.status === 'running';
     const live = running && !this.error;

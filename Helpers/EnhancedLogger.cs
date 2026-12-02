@@ -180,9 +180,12 @@ public class EnhancedLogger
     /// <param name="totalSteps">Total number of steps.</param>
     /// <param name="stepName">Name of the current step.</param>
     /// <param name="description">Optional step description.</param>
-    public void ShowStep(int stepNumber, int totalSteps, string stepName, string? description = null)
+    public void ShowStep(int stepNumber, int totalSteps, string stepName, string? description = null, bool recordStage = true)
     {
-        AiLoopEvents.StageStarted(stepNumber, totalSteps, stepName);
+        if (recordStage)
+        {
+            AiLoopEvents.StageStarted(stepNumber, totalSteps, stepName);
+        }
         lock (_consoleLock)
         {
             Console.Write($"{Colors.BrightGreen}Step {stepNumber}/{totalSteps}:{Colors.Reset} ");

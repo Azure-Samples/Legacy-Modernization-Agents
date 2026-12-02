@@ -111,7 +111,7 @@ public static class AiLoopEvents
     }
 
     public static void Finished(int runId, string status, DateTime startedUtc, string? reason = null,
-        string? errorType = null)
+        string? errorType = null, string? outcome = null)
     {
         if (MetricsSink.CurrentRunId == runId && CurrentAttempt.Value is { } attempt)
         {
@@ -125,6 +125,7 @@ public static class AiLoopEvents
             DurationMs = (long)(DateTime.UtcNow - startedUtc).TotalMilliseconds,
             Reason = reason is null ? null : "run_error",
             ErrorType = errorType,
+            Outcome = outcome == "unchanged" ? "unchanged" : null,
         });
         PreparedContexts.Value?.Clear();
     }

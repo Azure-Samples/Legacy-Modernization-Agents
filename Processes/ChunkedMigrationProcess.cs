@@ -86,7 +86,7 @@ public class ChunkedMigrationProcess
         var loggerFactory = LoggerFactory.Create(builder => builder.AddConsole());
 
         // Initialize chunking orchestrator
-        _enhancedLogger.ShowStep(1, 4, "ChunkingOrchestrator", "Smart file chunking engine");
+        _enhancedLogger.ShowStep(1, 4, "ChunkingOrchestrator", "Smart file chunking engine", recordStage: false);
         
         // Use SQLite database path from settings (consistent with SqliteMigrationRepository)
         var databasePath = _settings.ApplicationSettings.MigrationDatabasePath;
@@ -100,7 +100,7 @@ public class ChunkedMigrationProcess
             targetLang);
 
         // Initialize chunk-aware converter
-        _enhancedLogger.ShowStep(2, 4, "ChunkAwareConverter", "Consistency-aware code conversion");
+        _enhancedLogger.ShowStep(2, 4, "ChunkAwareConverter", "Consistency-aware code conversion", recordStage: false);
         
         if (targetLang == TargetLanguage.CSharp)
         {
@@ -130,14 +130,14 @@ public class ChunkedMigrationProcess
             loggerFactory.CreateLogger<ParityRepairAgent>(), _settings.AISettings.ResolveJavaConverterModelId(), _settings);
 
         // Initialize standard agents
-        _enhancedLogger.ShowStep(3, 4, "CobolAnalyzerAgent", "COBOL structure analysis");
+        _enhancedLogger.ShowStep(3, 4, "CobolAnalyzerAgent", "COBOL structure analysis", recordStage: false);
         _cobolAnalyzerAgent = CobolAnalyzerAgent.Create(
             _responsesApiClient, _chatClient,
             loggerFactory.CreateLogger<CobolAnalyzerAgent>(),
             _settings.AISettings.ResolveCobolAnalyzerModelId(),
             _enhancedLogger, _chatLogger, settings: _settings);
 
-        _enhancedLogger.ShowStep(4, 4, "DependencyMapperAgent", "Cross-file dependency mapping");
+        _enhancedLogger.ShowStep(4, 4, "DependencyMapperAgent", "Cross-file dependency mapping", recordStage: false);
         _dependencyMapperAgent = DependencyMapperAgent.Create(
             _responsesApiClient, _chatClient,
             loggerFactory.CreateLogger<DependencyMapperAgent>(),
@@ -259,7 +259,7 @@ public class ChunkedMigrationProcess
                     _enhancedLogger.ShowDashboardSummary(runId, targetName, "UNCHANGED", "Finished", 100);
                     var unchangedStatus = AssistedRunOutcome.TerminalStatus(assistedPlan);
                     await _migrationRepository.CompleteRunAsync(runId, unchangedStatus, unchanged);
-                    AiLoopEvents.Finished(runId, unchangedStatus.ToLowerInvariant(), startTime, unchanged);
+                    AiLoopEvents.Finished(runId, unchangedStatus.ToLowerInvariant(), startTime, outcome: "unchanged");
                     return;
                 }
             }

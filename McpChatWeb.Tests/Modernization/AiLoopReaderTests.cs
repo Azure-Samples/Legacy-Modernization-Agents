@@ -1341,6 +1341,35 @@ public sealed class AiLoopReaderTests : IDisposable
         Assert.Equal(1, detail.Summary.OutstandingRequests);
     }
 
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("partial")]
+    public async Task UnchangedCompletedRunsDoNotSurfaceFalseRunError(string status)
+    {
+        Metrics("7",
+            Line(0, new { @event = "run_started", telemetryVersion = 2 }),
+            Line(1, new { @event = "stage", number = 1, total = 6, name = "File Discovery" }),
+            Line(2, new { @event = "stage", number = 2, total = 6, name = "Dependency Analysis" }),
+            Line(3, new { @event = "run_finished", status, outcome = "unchanged" }));
+        Metrics("8",
+            Line(0, new { @event = "run_started", telemetryVersion = 2 }),
+            Line(1, new { @event = "run_finished", status, reason = "run_error" }));
+        Metrics("9",
+            Line(0, new { @event = "run_started", telemetryVersion = 2 }),
+            Line(1, new { @event = "run_finished", status = "failed", reason = "run_error" }));
+
+        var current = (await Reader().GetRunAsync("7"))!;
+        Assert.Null(current.Summary.FailureReason);
+        Assert.Equal($"{status} (unchanged)", current.Events.Single(e => e.Kind == "run_finished").Reason);
+
+        var legacy = (await Reader().GetRunAsync("8"))!;
+        Assert.Null(legacy.Summary.FailureReason);
+        Assert.Equal(status, legacy.Events.Single(e => e.Kind == "run_finished").Reason);
+
+        var failed = (await Reader().GetRunAsync("9"))!;
+        Assert.Equal("run_error", failed.Summary.FailureReason);
+    }
+
     private static AiLoopGate Gate(AiLoopRunDetail? detail, string id)
     {
         Assert.NotNull(detail);

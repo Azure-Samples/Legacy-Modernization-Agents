@@ -643,4 +643,19 @@ public sealed class AiLoopEventsTests : IDisposable
         stage.GetProperty("name").GetString().Should().Be("Convert");
         Directory.GetFiles(Path.Combine(_root, "output", ".metrics")).Should().ContainSingle();
     }
+
+    [Fact]
+    public void UnchangedFinishDoesNotRecordRunErrorAndScrubsUnrecognizedOutcomes()
+    {
+        AiLoopEvents.Finished(424260, "completed", DateTime.UtcNow, outcome: "unchanged");
+        AiLoopEvents.Finished(424261, "completed", DateTime.UtcNow, outcome: "arbitrary private text");
+
+        var unchanged = Events(424260).Single();
+        unchanged.GetProperty("reason").ValueKind.Should().Be(JsonValueKind.Null);
+        unchanged.GetProperty("outcome").GetString().Should().Be("unchanged");
+
+        var scrubbed = Events(424261).Single();
+        scrubbed.GetProperty("reason").ValueKind.Should().Be(JsonValueKind.Null);
+        scrubbed.GetProperty("outcome").ValueKind.Should().Be(JsonValueKind.Null);
+    }
 }

@@ -743,3 +743,33 @@ test('teach-parser selection normalizes legacy teach: and hash IDs to canonical 
   assert.equal(switched, 'tokenusage');
   assert.equal(selectedTokenRun, canonicalId);
 });
+
+test('agent initialization stages and chunked reverse-engineering analysis do not mark Convert as ended', () => {
+  const { view } = fixture(() => { throw new Error('unexpected fetch'); });
+  const unchangedStages = [
+    { name: 'File Analysis', durationMs: 25 },
+    { name: 'Migration Routing', durationMs: 1 },
+    { name: 'CobolAnalyzerAgent', durationMs: 1 },
+    { name: 'Java Quarkus converter', durationMs: 1 },
+    { name: 'DependencyMapperAgent', durationMs: 1 },
+    { name: 'File Discovery', durationMs: 1 },
+    { name: 'Dependency Analysis', durationMs: 20 }
+  ];
+  const unchangedHtml = view.renderLoop(unchangedStages, { status: 'completed', currentStage: 'Dependency Analysis' });
+  assert.match(unchangedHtml, /Discover: ended/);
+  assert.match(unchangedHtml, /Analyze: ended/);
+  assert.match(unchangedHtml, /Convert: not recorded/);
+
+  const chunkedInitHtml = view.renderLoop([
+    { name: 'ChunkingOrchestrator', durationMs: 1 },
+    { name: 'ChunkAwareConverter', durationMs: 1 },
+    { name: 'Chunked Analysis', durationMs: 50 }
+  ], { status: 'completed', currentStage: 'Chunked Analysis' });
+  assert.match(chunkedInitHtml, /Analyze: ended/);
+  assert.match(chunkedInitHtml, /Convert: not recorded/);
+
+  const convertedHtml = view.renderLoop([
+    { name: 'Java Conversion', durationMs: 500 }
+  ], { status: 'completed', currentStage: 'Java Conversion' });
+  assert.match(convertedHtml, /Convert: ended/);
+});

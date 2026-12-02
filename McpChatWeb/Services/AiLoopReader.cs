@@ -339,7 +339,8 @@ public sealed partial class AiLoopReader
 
     private static string? TimelineReason(MetricEvent e)
         => e.Event == AiLoopEvents.Stage ? e.Str("name")
-            : e.Event == AiLoopEvents.RunFinished ? FailureReason(e) ?? e.Str("status")
+            : e.Event == AiLoopEvents.RunFinished
+                ? FailureReason(e) ?? (e.Str("outcome") == "unchanged" ? $"{e.Str("status")} (unchanged)" : e.Str("status"))
             : e.Event == "validation_completed" ? e.Bool("accepted") is true ? "Accepted by configured output policy, not behavioral equivalence" : "Rejected by configured output policy"
             : e.Event == AiLoopEvents.LlmCall ? Outcome(e) : e.Str("reason");
 
@@ -350,10 +351,16 @@ public sealed partial class AiLoopReader
             : e.Bool("success") is false ? "failed" : "unknown";
 
     private static string? FailureReason(MetricEvent? finished)
-        => finished?.Str("errorType") is { } error
-            ? error == "ValidationFailed" ? "Output validation rejected this conversion. Inspect recorded acceptance, compile and parity evidence."
-                : $"Run ended with {error}. Inspect the associated process log and last recorded stage."
-            : finished?.Str("reason");
+    {
+        if (finished is null) return null;
+        if (finished.Str("errorType") is { } error)
+            return error == "ValidationFailed"
+                ? "Output validation rejected this conversion. Inspect recorded acceptance, compile and parity evidence."
+                : $"Run ended with {error}. Inspect the associated process log and last recorded stage.";
+        return finished.Str("status") is "completed" or "partial" or "no_files"
+            ? null
+            : finished.Str("reason");
+    }
 
     private IReadOnlyList<AiLoopLogReference> LogReferences(List<MetricEvent> events, string runId)
     {
