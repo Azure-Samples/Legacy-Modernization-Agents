@@ -1,10 +1,21 @@
 # Ask the Report
 
-**Last updated**: 2026-10-07
+**Last updated**: 2026-12-02
 
-The portal chat can answer questions from a reverse-engineering (RE) report instead of the migration database. This page explains how that mode picks report content, how saved chats work, and the settings that control both.
+The portal chat (`POST /api/chat`) and MCP server (`dotnet run -- mcp`) operate in two modes: default **database and graph mode** and **Chat with RE Report** mode. This page explains both modes, how report sections are selected, how saved chats work, and the settings that control them.
 
-## Using it
+## Database and graph mode (default)
+
+When **Chat with RE Report** is off, each chat turn queries up to four live sources automatically:
+
+1. **Estate Mission Control readiness** (`EstateReadiness` / `output/rekt/estate-readiness.json`): `Verified`, `Converted with assumptions`, `Blocked` and `Skipped: low confidence` counts plus per-program blockers and assumptions (`get_estate_readiness`).
+2. **Estate Dependency Graph** (`EstateGraphService`): between-file architecture—programs, copybooks, CICS transactions, BMS maps, Db2 tables, VSAM datasets, JCL jobs, hubs, clusters and waves (`get_estate_graph`, `insights://estate/graph*`).
+3. **Neo4j AST, CFG & JCL Graph** (`RektNeo4j` on `:7687`): inside-file `ASTNode` syntax trees, `FOLLOWED_BY` and `JUMPS_TO` CFG edges, `DataStructure` fields and `JclNode` step/DD nodes (`get_ast_cfg_graph`, `insights://rekt/graph*`).
+4. **SQLite run history** (`Data/migration.db`): AI reverse-engineering and conversion run summaries, analyses and dependencies once at least one run has been recorded.
+
+Because readiness and both graphs come from `./doctor.sh rekt-parse` / `rekt-full`, portal chat and MCP Q&A work immediately after scanning `source/`, even when `Data/migration.db` has zero runs. Naming a program, copybook, transaction, table, dataset or JCL job in your question expands that item's exact AST/CFG details and incoming/outgoing dependency edges for that turn.
+
+## Using report mode
 
 1. Run reverse engineering so that `output/` contains a report (for example `output/reverse-engineering-details.md`).
 2. In the portal, open **Chat Context** in the left panel and turn on **Chat with RE Report**.

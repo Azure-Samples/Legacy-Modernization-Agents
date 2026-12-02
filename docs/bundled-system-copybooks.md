@@ -1,31 +1,31 @@
 # Bundled system copybooks
 
-**Last updated**: 2026-10-27
+**Last updated**: 2026-12-02
 
-`tools/system-copybooks/` supplies parser inputs when no accepted definition of
-the same name exists in the source tree. Supplied definitions take precedence.
-Unverified generated candidates and placeholders do not suppress a bundled
-definition. Original business sources and rejected candidates are not modified.
-The existing preprocessing/staging provenance chain records the selected file
-and verifies its bytes; strict dependency evidence remains required.
+`tools/system-copybooks/` supplies reference Db2 SQL copybook definitions when
+no accepted definition of the same name exists in the source tree. Supplied
+definitions always take precedence. Unverified generated candidates and
+placeholders do not suppress a bundled definition. Original business sources and
+rejected candidates are not modified. The preprocessing and staging provenance
+chain records the selected file and verifies its SHA-256 digest; strict and
+assisted dependency evidence remain required.
 
-## SQLDA
+## SQLCA and SQLDA
 
-`tools/system-copybooks/SQLDA.cpy` is the unmodified SQLDA parser definition from
-the Eclipse COBOL language server, copyright Broadcom, licensed under
-[EPL-2.0](../tools/system-copybooks/LICENSE.EPL-2.0). Its copyright and license
-notice are retained in the file, with the full license supplied beside it.
+`tools/system-copybooks/SQLCA.cpy` and `tools/system-copybooks/SQLDA.cpy` are
+clean-room reference definitions authored for this repository under its root
+[MIT License](../LICENSE) from IBM's public Db2 for z/OS documentation:
 
-- Upstream: <https://github.com/eclipse-che4z/che-che4z-lsp-for-cobol>
-- Revision: `7b7c08023c1a49ec95a9d87406944f3e1236d28b`
-- Path: `server/engine/src/main/resources/implicitCopybooks/SQLDA.cpy`
-- SHA256: `1b7cca4a8cf2428a1adfda82c898a4b18bbdf012047248398bba85571e7cd942`
+- `SQLCA`: <https://www.ibm.com/docs/en/db2-for-zos/13.0.0?topic=programs-sqlca>
+- `SQLDA`: <https://www.ibm.com/docs/en/db2-for-zos/13.0.0?topic=sqlda-included>
 
-Staging an explicit file lets the native exporter hash the same definition used
-by analysis, instead of treating an `implicit://` parser URI as a filesystem
-path. This is a declared parser-supplied definition, not an assertion that it
-matches a customer's installed Db2 version, compiler ABI or encoding. For an
-assessment of a real estate, supply its actual SDK copybooks.
+Staging explicit files lets Starforge expand `EXEC SQL INCLUDE SQLCA` and
+`EXEC SQL INCLUDE SQLDA` (or `COPY SQLCA` / `COPY SQLDA`) and hash-bind the same
+definition used during analysis. These are declared reference definitions for
+the standard Db2 SQL precompiler interface, not an assertion that they match a
+customer's site-modified copybooks, compiler ABI or encoding. For an assessment
+of a production estate that customizes them, supply the estate's actual SDK
+copybooks in `source/`.
 
 ## Bank-of-Z platform inputs
 

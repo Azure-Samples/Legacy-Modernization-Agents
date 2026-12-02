@@ -1,6 +1,6 @@
 # Architecture
 
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-02
 
 > For the overview of what runs where and the Docker containers, see [How it fits together](../README.md#how-it-fits-together) in the README. This page goes deeper into the scan, the conversion loop, storage, agents and concurrency.
 
@@ -29,27 +29,27 @@ flowchart TB
     ANALYZE --> DEPS["DependencyMapper<br/>CALL / COPY / file / SQL edges → migration Neo4j"]
     DEPS --> CONV["Java or C# converter agent<br/>(chunked for large programs)"]
     CONV --> GUARD["Output guard<br/>each answer must be complete code,<br/>not truncated or empty"]
-    GUARD --> GATE{"C#: compile gate<br/>dotnet build"}
-    GATE -->|errors| REPAIR["CompileRepairAgent<br/>fixes file by file,<br/>up to CompileGate.MaxRepairRounds,<br/>undoes rounds that make it worse,<br/>retries with the reason"]
+    GUARD --> GATE{"Compile gate<br/>dotnet build / mvn compile"}
+    GATE -->|errors| REPAIR["CompileRepairAgent (C#) /<br/>ParityRepairAgent (Java)<br/>fixes file by file,<br/>up to CompileGate.MaxRepairRounds,<br/>undoes rounds that make it worse,<br/>retries with the reason"]
     REPAIR --> GATE
     GATE -->|builds, or rounds used up| PARITY["Conversion parity check<br/>procedures · fields · calls · SQL<br/>vs the COBOL (deterministic)"]
     PARITY -->|gaps| PREPAIR["ParityRepairAgent<br/>source-backed fixes, up to PARITY_REPAIR_MAX_ROUNDS;<br/>kept only if rescoring improves"]
     PREPAIR --> PARITY
     PARITY -->|passes, or rounds used up| JOBS["Jobs from JCL, if any<br/>.NET jobs or Spring Batch"]
-    JOBS --> OUT["output/{language}/{run}/<br/>compile-status.json · conversion-parity.json<br/>jobs-manifest.json · migration report"]
+    JOBS --> OUT["output/{language}/{run}/<br/>compile-status.json · java-compile-status.json<br/>conversion-parity.json · jobs-manifest.json<br/>migration report"]
     OUT --> LOOP["Portal: 🔁 AI Loop tab<br/>model calls, retries, gates"]
 ```
 
-Java output has no compile gate yet: build it with `mvn compile` in the output folder. The parity check can stop the run (`ON_LOW_SCORE=stop`); its score is always measured again from the files on disk after repairs. See [Conversion parity](conversion-parity-validation.md) and [Using the generated output](using-generated-output.md).
+Both C# (`dotnet build` → `compile-status.json`) and Java (`mvn compile` → `java-compile-status.json`) run a multi-round compile gate when `CompileGate.Enabled` is set. Rounds that regress compiler diagnostics are rolled back and retried with the failure reason; Java repair also receives the public surface of referenced cross-package classes. The parity check can stop the run (`ON_LOW_SCORE=stop`); its score is always measured again from the files on disk after repairs. See [Conversion parity](conversion-parity-validation.md) and [Working with generated output](using-generated-output.md).
 
-## Hybrid Database Architecture
+## Hybrid Database and Graph Architecture
 
-This project uses a **dual-database approach** for optimal performance, enhanced with Regex-based deep analysis:
+The framework separates deterministic source/graph artifacts, graph databases and AI run history so each subsystem uses the store suited to its workload:
 
 ```mermaid
 flowchart TB
     subgraph INPUT["📁 Input"]
-        COBOL["COBOL Files<br/>source/*.cbl, *.cpy"]
+        COBOL["COBOL, Copybooks, BMS, DDL, JCL<br/>source/"]
     end
     
     subgraph CONFIG["🔧 Configuration"]
@@ -65,7 +65,7 @@ flowchart TB
     end
 
     subgraph PROCESS["⚙️ Processing Pipeline"]
-        REGEX["Regex / Syntax Parsing<br/>(Deep SQL/Variable Extraction)"]
+        STARFORGE["Starforge (.NET) + JCL/BMS/Evidence<br/>(Deterministic, no model)"]
         AGENTS["🤖 AI Agents<br/>(MS Agent Framework)"]
         ANALYZER["CobolAnalyzerAgent"]
         EXTRACTOR["BusinessLogicExtractor"]
@@ -73,18 +73,21 @@ flowchart TB
         MAPPER["DependencyMapper"]
     end
     
-    subgraph STORAGE["💾 Hybrid Storage"]
-        SQLITE[("SQLite<br/>Data/migration.db<br/><br/>• Run metadata<br/>• File content<br/>• Raw AI analysis<br/>• Generated code")]
-        NEO4J[("Neo4j<br/>bolt://localhost:7687<br/><br/>• Dependencies<br/>• Relationship Graph<br/>• Impact Analysis")]
+    subgraph STORAGE["💾 Storage &amp; Graphs"]
+        ESTATE_MEM[("EstateGraphService + output/rekt/<br/><br/>• Between-file architecture graph<br/>• Clusters, hubs &amp; waves<br/>• estate-readiness.json snapshot")]
+        SQLITE[("SQLite<br/>Data/migration.db<br/><br/>• Run metadata &amp; metrics<br/>• AI analyses &amp; business logic<br/>• spec_* &amp; chunk --resume state")]
+        NEO4J[("Neo4j<br/>bolt://localhost:7687<br/><br/>• ASTNode, FOLLOWED_BY, JUMPS_TO<br/>• DataStructure &amp; JclNode<br/>• Per-run DEPENDS_ON graph")]
     end
     
     subgraph OUTPUT["📦 Output"]
         CODE["Java/C# Code<br/>output/java or output/csharp"]
-        PORTAL["Web Portal<br/>localhost:5028<br/><br/>• Model Setup &amp; Discovery<br/>• Mission Control<br/>• Prompt Studio<br/>• Chat &amp; Graph"]
+        PORTAL["Web Portal &amp; MCP Server<br/>localhost:5028<br/><br/>• Estate Mission Control<br/>• AST Explorer &amp; AI Loop<br/>• Graph-aware Chat &amp; MCP tools"]
     end
     
-    COBOL --> REGEX
-    REGEX --> AGENTS
+    COBOL --> STARFORGE
+    STARFORGE --> ESTATE_MEM
+    STARFORGE --> NEO4J
+    STARFORGE --> AGENTS
     PROVIDERS --> AGENTS
     
     AGENTS --> ANALYZER
@@ -98,20 +101,18 @@ flowchart TB
     CONVERTER --> CODE
     MAPPER --> NEO4J
     
+    ESTATE_MEM --> PORTAL
     SQLITE --> PORTAL
     NEO4J --> PORTAL
 ```
 
-### Why Two Databases?
+### How Storage Splits Across Stores
 
-| Aspect | SQLite | Neo4j |
-|--------|--------|-------|
-| **Purpose** | Document storage | Relationship mapping |
-| **Strength** | Fast queries, simple setup | Graph traversal, visualization |
-| **Use Case** | "What's in this file?" | "What depends on this file?" |
-| **Query Style** | SQL SELECT | Cypher graph queries |
-
-**Together:** Fast metadata access + Powerful dependency insights 🚀
+| Store | Purpose | Contents | Query Mechanism |
+|--------|--------|----------|-----------------|
+| **EstateGraphService & `output/rekt/`** | Deterministic architecture & readiness | Between-file graph (programs, copybooks, transactions, maps, tables, datasets, jobs, hubs, clusters, waves) cached in memory; parser exports and `estate-readiness.json` on disk | In-memory C# traversal (`EstateGraphService`, `get_estate_graph`, `get_estate_readiness`) |
+| **Neo4j (`:7687`)** | Inside-file AST/CFG/JCL & run dependency graphs | `ASTNode` syntax trees, `FOLLOWED_BY` and `JUMPS_TO` CFG edges, `DataStructure` layouts, `JclNode` step/DD nodes (`rekt-full`), plus per-run `CobolFile` / `DEPENDS_ON` | Cypher (`RektNeo4j`, `Neo4jMigrationRepository`, `get_ast_cfg_graph`) |
+| **SQLite (`Data/migration.db`)** | AI migration & reverse-engineering run store | `runs`, `metrics`, `cobol_files`, `analyses`, `dependencies`, `copybook_usage`, `business_logic`, `spec_*` tables, and smart-chunking `--resume` tables (`chunk_metadata`, `signatures`, `type_mappings`, `forward_references`) | SQL (`SqliteMigrationRepository`) |
 
 ### Why Dependency Graphs Matter
 
@@ -192,8 +193,8 @@ flowchart TD
   subgraph CONVERT_PHASE["Conversion"]
       CONVERTER["JavaConverterAgent / CSharpConverterAgent<br/>chunk-aware for large programs"]
       OGUARD["Output guard (no model)"]
-      CGATE{"C# compile gate"}
-      CREPAIR["CompileRepairAgent"]
+      CGATE{"Compile gate<br/>dotnet build / mvn compile"}
+      CREPAIR["CompileRepairAgent (C#) /<br/>ParityRepairAgent (Java)"]
       PSCORE{"Parity score (no model)"}
       PREPAIR["ParityRepairAgent"]
   end

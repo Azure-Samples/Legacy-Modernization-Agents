@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
 using CobolToQuarkusMigration.Helpers;
@@ -17,22 +18,47 @@ public static class AssistedConversionPlanner
 
     public static AssistedConversionPlan Assess(
         DependencyEvidenceGate gate, string factsDirectory, IReadOnlyList<CobolFile> files, string sourceRoot,
-        AssistedThresholds? thresholds = null, AssistedConversionRecord? previous = null)
-    {
-        thresholds ??= AssistedThresholds.Default;
-        var catalog = ProgramSourceCatalog.FromStagingDirectory(sourceRoot);
-        var rules = LoadRules(sourceRoot);
-        var plans = new List<AssistedProgramPlan>();
-        foreach (var file in files.Where(f => !SourceTypeRegistry.IsCopybook(f.FileName)))
-            plans.Add(AssessProgram(gate, factsDirectory, file, sourceRoot, catalog, thresholds, rules));
+        AssistedThresholds? thresholds = null, AssistedConversionRecord? previous = null) =>
+        AssessCore(gate, factsDirectory, files, sourceRoot, thresholds, previous, null, null);
 
-        plans = PropagateCallees(plans, thresholds);
+    internal static AssistedConversionPlan AssessCore(
+        DependencyEvidenceGate gate, string factsDirectory, IReadOnlyList<CobolFile> files, string sourceRoot,
+        AssistedThresholds? thresholds, AssistedConversionRecord? previous, ProgramSourceCatalog? catalog,
+        IReadOnlyDictionary<string, DependencyInputInventoryResult>? precomputedInputs)
+    {
+        using var scope = VerificationCache.EnsureScope();
+        thresholds ??= AssistedThresholds.Default;
+        catalog ??= ProgramSourceCatalog.FromStagingDirectory(sourceRoot);
+        var rules = LoadRules(sourceRoot);
+        var nonCopybooks = files.Where(f => !SourceTypeRegistry.IsCopybook(f.FileName)).ToArray();
+        var evaluated = new AssistedProgramPlan[nonCopybooks.Length];
+        var captured = ExecutionContext.Capture();
+
+        void EvaluateOne(int index) =>
+            evaluated[index] = AssessProgram(gate, factsDirectory, nonCopybooks[index], sourceRoot, catalog, thresholds, rules);
+
+        if (nonCopybooks.Length > 1)
+        {
+            Parallel.For(0, nonCopybooks.Length, index =>
+            {
+                if (captured is not null) ExecutionContext.Run(captured, _ => EvaluateOne(index), null);
+                else EvaluateOne(index);
+            });
+        }
+        else if (nonCopybooks.Length == 1)
+        {
+            EvaluateOne(0);
+        }
+
+        var plans = PropagateCallees(evaluated.ToList(), thresholds);
         plans = Ordered(plans);
 
-        var inventory = new DependencyInputInventory(sourceRoot);
+        var inventory = precomputedInputs is null ? new DependencyInputInventory(sourceRoot) : null;
         plans = plans.Select(plan => plan with
         {
-            DependencyInputs = inventory.Read(factsDirectory, plan.Program),
+            DependencyInputs = precomputedInputs is not null && precomputedInputs.TryGetValue(plan.Program, out var existing)
+                ? existing
+                : inventory!.Read(factsDirectory, plan.Program),
             Reconversion = previous?.Reason(plan),
         }).ToList();
         return new(plans, thresholds)
@@ -334,57 +360,86 @@ public static class AssistedConversionPlanner
             if (diagnostic.StartsWith("original-operation-not-exported:", StringComparison.Ordinal))
                 context.NotExportedKinds.Add(diagnostic.Split(':')[1]);
         if (evidence is null || string.IsNullOrWhiteSpace(evidence.ExportPath) || !File.Exists(evidence.ExportPath)) return context;
-        JsonNode? root;
-        try { root = JsonNode.Parse(File.ReadAllText(evidence.ExportPath)); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return context; }
-        if (root is not JsonObject) return context;
+        JsonElement root;
+        try { root = DependencyEvidenceGate.ParseJsonRoot(evidence.ExportPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return context; }
+        if (root.ValueKind != JsonValueKind.Object) return context;
 
-        void Own(JsonNode? node)
+        void Own(JsonElement node)
         {
-            foreach (var diagnostic in Strings(node?["dependencyDiagnostics"])) context.OwnDiagnostics.Add(diagnostic);
+            foreach (var diagnostic in Strings(node, "dependencyDiagnostics")) context.OwnDiagnostics.Add(diagnostic);
             foreach (var child in Children(node).Where(c => Kind(c) is "COPY" or "PLATFORM_COPY")) Own(child);
         }
-        void Callee(JsonNode? node, string owner)
+        void Callee(JsonElement node, string owner)
         {
-            foreach (var diagnostic in Strings(node?["dependencyDiagnostics"])) context.CalleeDiagnostics.TryAdd(diagnostic, owner);
+            foreach (var diagnostic in Strings(node, "dependencyDiagnostics")) context.CalleeDiagnostics.TryAdd(diagnostic, owner);
             foreach (var child in Children(node)) Callee(child, owner);
         }
         Own(root);
         foreach (var child in Children(root).Where(c => CalleeKinds.Contains(Kind(c) ?? "")))
         {
-            var name = child?["callTarget"]?["name"]?.GetValue<string>();
+            var name = child.TryGetProperty("callTarget", out var callTarget) && callTarget.ValueKind == JsonValueKind.Object
+                && callTarget.TryGetProperty("name", out var nameProp) && nameProp.ValueKind == JsonValueKind.String
+                ? nameProp.GetString() : null;
             if (string.IsNullOrWhiteSpace(name)) continue;
             var stem = Path.GetFileNameWithoutExtension(name);
             if (!context.DirectCallees.Contains(stem, StringComparer.OrdinalIgnoreCase)) context.DirectCallees.Add(stem);
             Callee(child, stem.ToUpperInvariant());
         }
-        foreach (var statement in root["dependencyDialectStatements"] as JsonArray ?? [])
+        if (root.TryGetProperty("dependencyDialectStatements", out var dialectStatements)
+            && dialectStatements.ValueKind == JsonValueKind.Array)
         {
-            var kind = statement?["kind"]?.GetValue<string>();
-            var bound = kind switch
+            foreach (var statement in dialectStatements.EnumerateArray())
             {
-                "EXEC_CICS" => RektEvidence.NativeCicsStatementBound(statement),
-                "EXEC_SQL" => RektEvidence.NativeSqlStatementBound(statement),
-                _ => true,
-            };
-            if (bound) continue;
-            var line = statement?["line"] is JsonValue value
-                ? int.TryParse(value.ToString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 0
-                : 0;
-            context.UnboundStatements.Add((kind!, statement?["operation"]?.GetValue<string>() ?? "",
-                statement?["sourceText"]?.GetValue<string>() ?? "", line));
+                if (statement.ValueKind != JsonValueKind.Object) continue;
+                var kind = statement.TryGetProperty("kind", out var kindProp) && kindProp.ValueKind == JsonValueKind.String
+                    ? kindProp.GetString() : null;
+                var bound = kind switch
+                {
+                    "EXEC_CICS" => RektEvidence.NativeCicsStatementBound(JsonNode.Parse(statement.GetRawText())),
+                    "EXEC_SQL" => RektEvidence.NativeSqlStatementBound(JsonNode.Parse(statement.GetRawText())),
+                    _ => true,
+                };
+                if (bound) continue;
+                var line = statement.TryGetProperty("line", out var lineProp)
+                    && (lineProp.ValueKind == JsonValueKind.Number && lineProp.TryGetInt32(out var n)
+                        || int.TryParse(lineProp.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n))
+                    ? n : 0;
+                var op = statement.TryGetProperty("operation", out var opProp) && opProp.ValueKind == JsonValueKind.String
+                    ? opProp.GetString() ?? "" : "";
+                var src = statement.TryGetProperty("sourceText", out var srcProp) && srcProp.ValueKind == JsonValueKind.String
+                    ? srcProp.GetString() ?? "" : "";
+                context.UnboundStatements.Add((kind!, op, src, line));
+            }
         }
         return context;
     }
 
-    private static string? Kind(JsonNode? node) => node?["dependencyKind"]?.GetValue<string>();
+    private static string? Kind(JsonElement node) =>
+        node.ValueKind == JsonValueKind.Object && node.TryGetProperty("dependencyKind", out var prop)
+        && prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
 
-    private static IEnumerable<JsonNode?> Children(JsonNode? node) => node?["dependencies"] as JsonArray ?? [];
+    private static IEnumerable<JsonElement> Children(JsonElement node) =>
+        node.ValueKind == JsonValueKind.Object && node.TryGetProperty("dependencies", out var deps)
+        && deps.ValueKind == JsonValueKind.Array ? deps.EnumerateArray() : [];
 
-    private static IEnumerable<string> Strings(JsonNode? node) =>
-        (node as JsonArray ?? []).Select(item => item?.GetValue<string>()).Where(s => !string.IsNullOrEmpty(s))!;
+    private static IEnumerable<string> Strings(JsonElement node, string property) =>
+        node.ValueKind == JsonValueKind.Object && node.TryGetProperty(property, out var array)
+        && array.ValueKind == JsonValueKind.Array
+            ? array.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
+                .Select(item => item.GetString()).OfType<string>().Where(s => s.Length > 0)
+            : [];
 
-    private static DialectRules? LoadRules(string sourceRoot)
+    internal static IReadOnlyList<string> ExistingRulePaths(string sourceRoot)
+    {
+        var (sharedPath, localPath) = ResolveRuleCandidatePaths(sourceRoot);
+        var result = new List<string>();
+        if (!string.IsNullOrWhiteSpace(sharedPath) && File.Exists(sharedPath)) result.Add(Path.GetFullPath(sharedPath));
+        if (!string.IsNullOrWhiteSpace(localPath) && File.Exists(localPath)) result.Add(Path.GetFullPath(localPath));
+        return result;
+    }
+
+    private static (string? SharedPath, string? LocalPath) ResolveRuleCandidatePaths(string sourceRoot)
     {
         var explicitPath = Environment.GetEnvironmentVariable("STARFORGE_RULES");
         var explicitShared = Environment.GetEnvironmentVariable("STARFORGE_SHARED_RULES");
@@ -400,6 +455,12 @@ public static class AssistedConversionPlanner
             : parent is not null
                 ? Path.Combine(parent.FullName, "Config", "starforge-dialect.local.json")
                 : null;
+        return (sharedPath, localPath);
+    }
+
+    private static DialectRules? LoadRules(string sourceRoot)
+    {
+        var (sharedPath, localPath) = ResolveRuleCandidatePaths(sourceRoot);
 
         try
         {

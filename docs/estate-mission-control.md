@@ -1,4 +1,4 @@
-**Last updated**: 2026-12-01
+**Last updated**: 2026-12-02
 
 # Estate Mission Control and the AI Loop
 
@@ -75,12 +75,39 @@ collapsed until expanded. The key, program evidence cards and launch dialogs use
 the legacy portal's dark theme even when the operating system uses light mode.
 Evidence panels have status-colored borders matching the program rings. Check
 timestamps and source/evidence locations remain available in a collapsed disclosure.
-Each readiness assessment builds its source catalog and facts-file listing once and
-reuses them across program checks. The portal keeps the last whole-estate result
-(warmed at startup) so program rings colour as soon as the graph draws. Any file
-change under the source folder, the evidence root or `tools/` discards it, as does
-a 15-minute age limit; the next request then reassesses. Launch checks and
-selected-program assessments are never served from this cache.
+Each readiness assessment builds its source catalog and facts-file listing once,
+memoizes per-file SHA-256 digests, JSON exports and COMMAREA closure participant
+checks, and evaluates strict and assisted gates in a single parallel pass.
+`./doctor.sh rekt-parse` and `rekt-full` also write a portable, stamp-validated
+readiness snapshot (`output/rekt/estate-readiness.json`, with `@repo/` paths so
+no machine paths are persisted). On portal startup or cold load, Mission Control
+serves `estate-readiness.json` immediately when every source, copybook, evidence,
+contract and dialect-rule file stamp matches, and falls back to full SHA-256
+verification whenever any stamp or program list differs. The portal keeps the last
+whole-estate result in memory and discards it on any file change under the source
+folder, the evidence root, `tools/`, `contracts/` or `Config/`, or after 15
+minutes (`GET /api/runs/readiness?refresh=true` forces a live SHA-256 recheck).
+Launch checks and selected-program assessments always run live byte-level SHA-256
+verification and never trust file stamps.
+
+**Chat with your service** (`POST /api/chat`) and the MCP server share the same
+readiness snapshot, the in-memory **Estate Dependency Graph** (`EstateGraphService`),
+and the **Neo4j AST/CFG/JCL graph** (`RektNeo4j`), even before the first conversion
+run:
+- **Readiness:** `insights://estate/readiness`, `insights://estate/readiness/{program}`,
+  and `get_estate_readiness` (`program`, `estate`, `label`, `refresh`).
+- **Estate Dependency Graph (between-file architecture):** `insights://estate/graph`,
+  `insights://estate/graph/{node}`, and `get_estate_graph` (`node`, `kind`, `refresh`)
+  expose programs, copybooks, transactions, Db2 tables, VSAM datasets, BMS maps, JCL
+  jobs, clusters, waves, hubs and incoming/outgoing edges.
+- **Neo4j AST/CFG/JCL Graph (inside-file statement & control flow):** `insights://rekt/graph`,
+  `insights://rekt/graph/{program}`, and `get_ast_cfg_graph` (`program`, `runId`) expose
+  `ASTNode` counts/types, `FOLLOWED_BY` and `JUMPS_TO` CFG edges, `DataStructure` items,
+  and JCL job/step/DD nodes populated by `./doctor.sh rekt-full`. Both `RektNeo4j` and
+  `McpServer` read `NEO4J_URI`, `NEO4J_BOLT_PORT`, `NEO4J_USER` and `NEO4J_PASSWORD` from
+  process environment variables first and fall back to `Config/ai-config.local.env`, so
+  launching `McpChatWeb` or `dotnet run -- mcp` directly connects to Neo4j just like
+  `./doctor.sh portal`.
 
 The portal rebuilds the graph when the source tree changes, or when you select **Rebuild graph**.
 

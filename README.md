@@ -7,7 +7,7 @@
 Project Starforge is the new name for Legacy Modernization Agents; the repository name and URLs are unchanged.
 
 This open source migration framework was developed to demonstrate AI Agents capabilities for converting legacy code like COBOL to Java or C# .NET. Each Agent has a persona that can be edited depending on the desired outcome.
-The migration uses Microsoft Agent Framework with a multi-provider architecture supporting **Azure OpenAI** (Responses API + Chat Completions), **GitHub Copilot** (PAT or CLI-based SDK), and **direct OpenAI** to analyze COBOL code and its dependencies, then convert to either Java Quarkus or C# .NET (user's choice).
+The migration uses Microsoft Agent Framework with a multi-provider architecture supporting **Azure OpenAI** (Responses API + Chat Completions), **GitHub Copilot** (PAT or CLI-based SDK), and **direct OpenAI** to analyze COBOL code and its dependencies, then convert to either Java (Quarkus or Spring Boot) or C# .NET (user's choice).
 
 ## Portal demo
 
@@ -306,6 +306,15 @@ flowchart LR
 - **Estate Mission Control and `jcl`** need neither a model nor Docker.
 - **No Python.** The prerequisites are the .NET SDK, Docker and Bash. Every helper `doctor.sh` and `tools/*.sh` call is a command of the same .NET CLI.
 
+#### Where data and graphs live
+
+| Store | Location | What it holds | Used by |
+|---|---|---|---|
+| **Estate Dependency Graph** | In memory (`EstateGraphService`); CLI export at `output/estate/estate-graph.json` | Between-file architecture built deterministically from `source/` + `output/rekt/`: programs, copybooks, CICS transactions, BMS maps, Db2 tables, VSAM datasets, JCL jobs, hubs, Louvain clusters and carve-out waves | Estate Mission Control, `./doctor.sh estate`, Portal Chat, MCP (`get_estate_graph`) |
+| **Estate Readiness Snapshot** | `output/rekt/estate-readiness.json` (`@repo/` portable stamps) | Stamp-validated Assisted and Strict readiness (`Verified`, `Converted with assumptions`, `Blocked`, `Skipped: low confidence`) written by `rekt-parse` / `rekt-full`; falls back to full SHA-256 verification if any source, copybook, contract, rule or evidence file changes | Estate Mission Control, Portal Chat, MCP (`get_estate_readiness`) |
+| **Neo4j Graph** | Docker volume `graph_data` (`bolt://localhost:7687`) | Inside-file statement and control-flow graph (`ASTNode` parse trees, `FOLLOWED_BY` and `JUMPS_TO` CFG edges, `DataStructure` fields, `JclNode` job/step/DD nodes) plus per-run migration dependency graphs (`CobolFile`, `DEPENDS_ON`) | AST Explorer, Dependency Graph tab, conversion REKT context, Portal Chat, MCP (`get_ast_cfg_graph`) |
+| **SQLite Run Store** | `Data/migration.db` (`SqliteMigrationRepository`) | AI reverse-engineering and conversion run metadata (`runs`, `metrics`, `cobol_files`, `analyses`, `dependencies`, `copybook_usage`, `business_logic`, `spec_*` tables) and smart-chunking `--resume` state (`chunk_metadata`, `signatures`, `type_mappings`, `forward_references`) | Run selector, RE Results, `--reuse-re`, `--resume`, Portal Chat, MCP |
+
 ### Agent flowchart
 
 Seven agents call the model; everything between them is deterministic code. A conversion moves through the chart top to bottom:
@@ -478,9 +487,9 @@ MCP_WEB_PORT="5029"                                # the portal's port
 
 `doctor.sh` reads these values and passes them to `docker compose`. Neo4j and the portal must use the same ports:
 
-- The portal does not read `Config/ai-config.local.env` for these values; it takes them from its settings and environment. The Neo4j dot and the migration graph use `ApplicationSettings:Neo4j:Uri` (default `bolt://localhost:7687` in `McpChatWeb/appsettings.json` and `Config/appsettings.json`), and the dot probes the HTTP port from the `NEO4J_HTTP_PORT` environment variable (default 7474). The AST Explorer and REKT graph tabs use the `ApplicationSettings__Neo4j__Uri` or `NEO4J_URI` environment variable, otherwise `bolt://localhost:<NEO4J_BOLT_PORT>`.
-- `./doctor.sh portal` exports `NEO4J_BOLT_PORT` and `NEO4J_HTTP_PORT`, and sets `ApplicationSettings__Neo4j__Uri=bolt://localhost:<NEO4J_BOLT_PORT>` when the Bolt port is not 7687 and that variable is not already set. Start the portal this way.
-- If you start the portal another way (for example `dotnet run --project McpChatWeb`), set `ApplicationSettings__Neo4j__Uri` and `NEO4J_HTTP_PORT` yourself. Otherwise the portal looks on the default ports: the Neo4j dot turns red and the AST Explorer cannot load files. The dot's tooltip names the address it tried and how to fix it.
+- The CLI, the MCP server (`dotnet run -- mcp`) and the portal's Neo4j reader (`RektNeo4j`) resolve `ApplicationSettings__Neo4j__*`, `NEO4J_URI`, `NEO4J_BOLT_PORT`, `NEO4J_USER` and `NEO4J_PASSWORD` from environment variables first and fall back to `Config/ai-config.local.env`. The portal's Neo4j status dot also probes the HTTP port from `NEO4J_HTTP_PORT` (default 7474), and `MCP_WEB_PORT` selects the listener port (default 5028).
+- `./doctor.sh portal` exports `NEO4J_BOLT_PORT`, `NEO4J_HTTP_PORT`, `MCP_WEB_PORT` and `ApplicationSettings__Neo4j__*` automatically. Start the portal this way when running two checkouts side by side.
+- If you start the portal directly with `dotnet run --project McpChatWeb` on custom ports, export `NEO4J_HTTP_PORT` and `MCP_WEB_PORT` (or `ASPNETCORE_URLS`) so the HTTP health dot and listener match your second checkout. The dot's tooltip names the address it tried and how to fix it.
 
 How `rekt-full` and a conversion work inside, storage and the agents: see [Architecture](docs/architecture.md).
 
@@ -488,11 +497,11 @@ How `rekt-full` and a conversion work inside, storage and the agents: see [Archi
 
 ## Portal
 
-`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028. Its tabs show the dependency graph, Estate Mission Control, the AI Loop, token usage, modernization intelligence, the AST Explorer, Convert Programs, the Program Explorer and missing copybooks. The tabs that read parse results need `./doctor.sh rekt-full` first.
+`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028. Its tabs show the dependency graph, Estate Mission Control, the AI Loop, token usage, modernization intelligence, the AST Explorer, Convert Programs, the Program Explorer and missing copybooks. **Chat with your service** (`POST /api/chat`) and the **MCP server** (`dotnet run -- mcp`) query Estate Mission Control readiness, the Estate Dependency Graph (`EstateGraphService`) and the Neo4j AST/CFG/JCL graph (`RektNeo4j`) automatically—even before any AI conversion run—alongside SQLite run history and reverse-engineering reports. The tabs and chat views that read parse results need `./doctor.sh rekt-full` first.
 
-- [Portal](docs/portal.md) - every tab, the AST Explorer, Convert Programs and the demo recordings
-- [Estate Mission Control and the AI Loop](docs/estate-mission-control.md) - clusters, carve scores, waves and per-run model activity
-- [Ask the Report](docs/ask-the-report.md) - chat answers from a reverse-engineering report
+- [Portal](docs/portal.md) - every tab, the AST Explorer, Convert Programs, chat/MCP graph access and the demo recordings
+- [Estate Mission Control and the AI Loop](docs/estate-mission-control.md) - clusters, carve scores, waves, readiness caching, graph/MCP endpoints and per-run model activity
+- [Ask the Report](docs/ask-the-report.md) - portal chat in database + graph mode and reverse-engineering report mode, plus saved chats
 - [Dependency Health & Semantic Flow Explorer](docs/dependency-health-and-flow-explorer.md) - parse fidelity, topology and JCL chains
 
 ---
@@ -542,9 +551,9 @@ Values load in the order `appsettings.json` → `ai-config.local.env` → enviro
 | [Portal](docs/portal.md) | Portal tabs, Estate Mission Control screenshots, AST Explorer, Convert Programs, demo recordings |
 | [Customizing agent behavior](docs/customizing-agent-prompts.md) | Prompt templates per agent, DDD example, service-oriented Spring output |
 | [File splitting and naming](docs/file-splitting-and-naming.md) | Split strategies, naming conversion, Spring and source-isolated partial conversion |
-| [Estate Mission Control and the AI Loop](docs/estate-mission-control.md) | Deterministic clusters, carve scores and waves for converting the estate slice by slice, and a per-run view of model calls, retries, fallbacks and quality gates |
+| [Estate Mission Control and the AI Loop](docs/estate-mission-control.md) | Deterministic clusters, carve scores, waves, stamp-validated readiness snapshot, chat/MCP graph tools and per-run model activity |
 | [Dependency Health & Semantic Flow Explorer](docs/dependency-health-and-flow-explorer.md) | Deterministic parse-fidelity, topology and JCL chain surfaces for deciding conversion order; assisted (default), strict and draft dependency eligibility |
-| [Ask the Report](docs/ask-the-report.md) | Portal chat answering from a reverse-engineering report, and saved chats |
+| [Ask the Report](docs/ask-the-report.md) | Portal chat answering from SQLite, readiness, the estate and Neo4j graphs, or a selected reverse-engineering report, plus saved chats |
 | [Reverse Engineering Process Architecture](docs/REVERSE_ENGINEERING_ARCHITECTURE.md) | Reverse engineering reports, sample output, glossary, process flow and database schema |
 | [Legacy Modernization Flow](docs/legacy-modernization-flow.md) | How a run moves from COBOL through reverse engineering to generated code |
 | [Smart Chunking & Token Strategy Architecture](docs/smart-chunking-architecture.md) | Automatic chunking, full diagrams, constants reference and complexity scoring |
@@ -557,7 +566,7 @@ Values load in the order `appsettings.json` → `ai-config.local.env` → enviro
 | [JCL job facts](docs/jcl-job-facts.md) | Deterministic JCL parser: procedures, symbols, conditions, Db2 runs and dataset lineage across jobs |
 | [Jobs generated from JCL](docs/jcl-jobs.md) | Each JCL job as a .NET job (C#) or Spring Batch job (Java) that runs the converted programs under the JCL's conditions |
 | [CA IDMS programs](docs/idms-dialect.md) | What Starforge reads in IDMS programs, the dictionary copybooks you must supply, and how REKT is called for them |
-| [Bundled system copybooks](docs/bundled-system-copybooks.md) | SQLCA/SQLDA parser inputs supplied when the source has none, with provenance |
+| [Bundled system copybooks](docs/bundled-system-copybooks.md) | Clean-room MIT `SQLCA.cpy` and `SQLDA.cpy` parser inputs supplied when the source has none, with provenance |
 | [Explicit platform replacement contracts](docs/platform-replacement-contracts.md) | Replacing a platform service explicitly, without redistributing its SDK copybooks |
 | [Teach the parser](docs/teach-the-parser.md) | Teaching Starforge site words with your own AI endpoint; rules stay local |
 | [Demo guide](docs/demo-guide.md) | The bundled quickstart estate, and how to copy IBM Bank-of-Z and AWS CardDemo for a demo |
@@ -590,4 +599,4 @@ Collaboration between Microsoft's Global Black Belt team and [Bankdata](https://
 
 ## License
 
-MIT License - Copyright (c) Microsoft Corporation. See [LICENSE](LICENSE).
+MIT License - Copyright (c) Microsoft Corporation. See [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

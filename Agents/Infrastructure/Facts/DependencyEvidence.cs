@@ -57,6 +57,10 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
     public static DependencyEvidence? LoadRawEvidence(string factsDirectory, string relativePath)
     {
         var path = GetEvidencePath(factsDirectory, relativePath);
+        if (VerificationCache.Current is { } cache)
+            return cache.GetOrAddRawEvidence(path, static p => File.Exists(p)
+                ? JsonSerializer.Deserialize<DependencyEvidence>(File.ReadAllText(p))
+                : null);
         return File.Exists(path)
             ? JsonSerializer.Deserialize<DependencyEvidence>(File.ReadAllText(path))
             : null;
@@ -64,6 +68,12 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
 
     public static DependencyEvidence? LoadEvidence(string factsDirectory, string relativePath, string? sourceRoot = null)
     {
+        if (VerificationCache.Current is { } cache)
+            return cache.GetOrAddResolvedEvidence(factsDirectory, relativePath, sourceRoot, () =>
+            {
+                var cachedRaw = LoadRawEvidence(factsDirectory, relativePath);
+                return cachedRaw is null ? null : DependencyEvidencePaths.Resolve(cachedRaw, factsDirectory, relativePath, sourceRoot);
+            });
         var raw = LoadRawEvidence(factsDirectory, relativePath);
         return raw is null ? null : DependencyEvidencePaths.Resolve(raw, factsDirectory, relativePath, sourceRoot);
     }
@@ -112,6 +122,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         IReadOnlyList<CobolFile> files, string sourceRoot, DependencyMap? reusedMap, ProgramSourceCatalog catalog,
         Func<string, bool>? accept = null, ICollection<string>? accepted = null)
     {
+        using var scope = VerificationCache.EnsureScope();
         accept ??= AssistedConversionScope.Accepts;
         var issues = new List<string>();
         bool Rejected(int from) => issues.Skip(from).Any(issue => accept is null || !accept(issue));
@@ -377,23 +388,41 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         Values(evidence.Definitions.Select(definition =>
             $"{definition.Kind}\0{definition.Name}\0{definition.Path}\0{definition.Sha256}"));
 
+    internal static string ComputeSha256Hex(string path) =>
+        VerificationCache.Current is { } cache
+            ? cache.FileHashAndPlaceholder(path).Hash
+            : Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+
+    internal static byte[] ReadBytesCached(string path) =>
+        VerificationCache.Current is { } cache
+            ? cache.ReadAllBytes(path)
+            : File.ReadAllBytes(path);
+
+    internal static JsonElement ParseJsonRoot(string path)
+    {
+        if (VerificationCache.Current is { } cache) return cache.ParseJsonRoot(path);
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        return document.RootElement.Clone();
+    }
+
     private static void CheckHash(string path, string? expected, string label, Action<string> issue)
     {
         if (expected is null || expected.Length != 64 || !expected.All(Uri.IsHexDigit) || !File.Exists(path)
-            || !string.Equals(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))),
-                expected, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(ComputeSha256Hex(path), expected, StringComparison.OrdinalIgnoreCase))
             issue($"{label} missing or SHA256 mismatch (stale/unbound evidence): {path}");
     }
 
-    internal static bool IsPlaceholder(string path)
-    {
-        var text = File.ReadAllText(path);
-        return text.Contains("AUTO-GENERATED STUB", StringComparison.OrdinalIgnoreCase)
+    internal static bool IsPlaceholder(string path) =>
+        VerificationCache.Current is { } cache
+            ? cache.FileHashAndPlaceholder(path).Placeholder
+            : ContainsPlaceholderText(File.ReadAllText(path), path);
+
+    internal static bool ContainsPlaceholderText(string text, string path) =>
+        text.Contains("AUTO-GENERATED STUB", StringComparison.OrdinalIgnoreCase)
             || Regex.IsMatch(text, @"^\s*(?:\d{6}\s*)?(?:01|77)\s+[\w-]+-STUB\b",
                 RegexOptions.IgnoreCase | RegexOptions.Multiline)
             || text.Contains(".stubcache", StringComparison.OrdinalIgnoreCase)
             || path.Contains(".stubcache", StringComparison.OrdinalIgnoreCase);
-    }
 
     private static bool IsWithin(string path, string root)
     {
@@ -429,7 +458,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         IReadOnlyList<RuntimeImplementationRequirement> runtimeRequirements, List<string> issues)
     {
         // A positive source match can disprove an export. A negative match never proves coverage.
-        var lines = File.ReadAllLines(sourcePath);
+        var lines = VerificationCache.Current is { } cache ? cache.ReadAllLinesUtf8(sourcePath) : File.ReadAllLines(sourcePath);
         var tokens = ContradictionTokens(lines);
         if (lines.Any(line => line.Length > 7 && line.Take(6).All(character => character is ' ' or >= '0' and <= '9')
                 && line[6] is 'D' or 'd' && line[7] == ' ')
@@ -634,21 +663,21 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
 
     private static ExportTree ReadExportTree(string path, string identity, bool requireIdentity, List<string>? diagnosticSink = null)
     {
-        using var document = JsonDocument.Parse(File.ReadAllText(path));
-        if (requireIdentity && (!document.RootElement.TryGetProperty("callTarget", out var rootTarget)
+        var rootElement = ParseJsonRoot(path);
+        if (requireIdentity && (!rootElement.TryGetProperty("callTarget", out var rootTarget)
             || !rootTarget.TryGetProperty("name", out var rootName)
             || rootName.ValueKind != JsonValueKind.String
             || !(string.Equals(rootName.GetString(), Path.GetFileName(identity), StringComparison.OrdinalIgnoreCase)
                 || string.Equals(rootName.GetString(), identity, StringComparison.Ordinal))))
             throw new InvalidDataException($"{identity}: dependency export source identity mismatch.");
-        if (requireIdentity && NativeProducer.Of(document.RootElement) != NativeProducer.Current)
+        if (requireIdentity && NativeProducer.Of(rootElement) != NativeProducer.Current)
             throw new InvalidDataException($"{identity}: dependency export producer does not match the evidence producer " +
                 $"{NativeProducer.Current}.");
         var direct = new List<(string Kind, string Name)>();
         var supporting = new List<(string Kind, string Name)>();
         var runtimeRequirements = new List<RuntimeImplementationRequirement>();
         var derivedInputs = new List<JsonElement>();
-        Visit(document.RootElement, depth: 0, identity);
+        Visit(rootElement, depth: 0, identity);
         return new ExportTree(direct.Distinct().ToList(), supporting.Distinct().ToList(),
             runtimeRequirements, derivedInputs);
 
@@ -814,8 +843,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 issues.Add($"{identity}: BMS {source.Name} lacks one grounded symbolic layout and COPY.");
                 continue;
             }
-            using var document = JsonDocument.Parse(File.ReadAllText(layouts[0].Path));
-            var proof = document.RootElement;
+            var proof = ParseJsonRoot(layouts[0].Path);
             if (proof.ValueKind != JsonValueKind.Object
                 || !proof.TryGetProperty("schemaVersion", out var version) || version.ValueKind != JsonValueKind.Number
                 || !version.TryGetInt32(out var number) || number != 1
@@ -1011,8 +1039,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 issues.Add($"{identity}: {kind} {name} lacks a hash-bound explicit target profile.");
                 return;
             }
-            using var document = JsonDocument.Parse(File.ReadAllText(definitions[0].Path));
-            var profile = document.RootElement;
+            var profile = ParseJsonRoot(definitions[0].Path);
             var valid = profile.TryGetProperty("schemaVersion", out var version)
                 && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var number) && number == 1
                 && Text(profile, "profileKind") == Text(binding, "profileKind")

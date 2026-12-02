@@ -1,6 +1,6 @@
 # Getting started
 
-**Last updated**: 2026-11-30
+**Last updated**: 2026-12-02
 
 Reference for the [Quick Start](../README.md#quick-start) in the README: prerequisites, Windows, AI providers and sign-in, manual setup, the folder layout and what a run generates.
 
@@ -112,7 +112,7 @@ cp Config/ai-config.env.example Config/ai-config.local.env
 
 # 3. Start Neo4j (the password is configured in ai-config.local.env)
 export NEO4J_PASSWORD="$(sed -n 's/^NEO4J_PASSWORD=//p' Config/ai-config.local.env | tr -d '"')"
-docker-compose up -d neo4j
+docker compose up -d neo4j
 
 # 4. Build
 dotnet build
@@ -137,12 +137,12 @@ Legacy-Modernization-Agents/
 ├── samples/quickstart/        # MIT demo estate: cp -R samples/quickstart source/quickstart
 │
 ├── output/                    # ⬅️ GENERATED CODE APPEARS HERE
-│   ├── java/                  # Java Quarkus output (+ <root>/jobs/ from JCL)
+│   ├── java/                  # Java Quarkus or Spring Boot output (+ <root>/jobs/ from JCL)
 │   │   └── com/example/generated/
 │   ├── csharp/                # C# .NET output
 │   │   ├── Generated/
 │   │   └── Jobs/              # jobs generated from JCL
-│   └── rekt/                  # REKT and JCL analysis facts
+│   └── rekt/                  # Starforge AST/evidence exports, estate-readiness.json & JCL facts
 │
 ├── Agents/                    # AI agent implementations
 ├── Config/                    # Configuration files

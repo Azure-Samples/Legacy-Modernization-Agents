@@ -1,3 +1,4 @@
+using CobolToQuarkusMigration.Estate;
 using Neo4j.Driver;
 
 namespace McpChatWeb.Services;
@@ -7,12 +8,12 @@ namespace McpChatWeb.Services;
 // instance so stopping a test host never disposes a driver another host is still using.
 public sealed class RektNeo4j : IAsyncDisposable
 {
-    public const string DefaultUser = "neo4j";
+    public const string DefaultUser = LocalNeo4jSettings.DefaultUser;
 
     public static RektNeo4j Disabled { get; } = new(isConfigured: false);
 
     public static string DefaultUri =>
-        $"bolt://localhost:{FirstSet("NEO4J_BOLT_PORT") ?? "7687"}";
+        $"bolt://localhost:{(Environment.GetEnvironmentVariable("NEO4J_BOLT_PORT") is { Length: > 0 } p ? p : "7687")}";
 
     private readonly object _gate = new();
     private IDriver? _driver;
@@ -21,17 +22,7 @@ public sealed class RektNeo4j : IAsyncDisposable
 
     private RektNeo4j(bool isConfigured) => IsConfigured = isConfigured;
 
-    public static string Uri =>
-        FirstSet("ApplicationSettings__Neo4j__Uri", "NEO4J_URI") ?? DefaultUri;
-
-    private static string User =>
-        FirstSet("ApplicationSettings__Neo4j__Username", "NEO4J_USER") ?? DefaultUser;
-
-    private static string? Password =>
-        FirstSet("ApplicationSettings__Neo4j__Password", "NEO4J_PASSWORD");
-
-    private static string? FirstSet(params string[] names) =>
-        names.Select(Environment.GetEnvironmentVariable).FirstOrDefault(v => !string.IsNullOrEmpty(v));
+    public static string Uri => LocalNeo4jSettings.Resolve(RepositoryRoot.Resolve()).Uri;
 
     // A password is not required: a local graph may run with auth disabled, which is a normal
     // development setup. Isolated test hosts inject Disabled so unit tests never dial localhost.
@@ -53,13 +44,13 @@ public sealed class RektNeo4j : IAsyncDisposable
             {
                 if (_driver is not null) return _driver;
 
-                var password = Password;
-                var auth = string.IsNullOrEmpty(password)
+                var resolved = LocalNeo4jSettings.Resolve(RepositoryRoot.Resolve());
+                var auth = string.IsNullOrEmpty(resolved.Password)
                     ? AuthTokens.None
-                    : AuthTokens.Basic(User, password);
+                    : AuthTokens.Basic(resolved.User, resolved.Password);
 
                 _driver = GraphDatabase.Driver(
-                    Uri,
+                    resolved.Uri,
                     auth,
                     o => o
                         .WithMaxConnectionPoolSize(50)

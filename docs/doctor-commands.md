@@ -1,6 +1,6 @@
 # doctor.sh command reference
 
-**Last updated**: 2026-12-01
+**Last updated**: 2026-12-02
 
 **Always use `./doctor.sh run` to run migrations, not `dotnet run` directly.**
 
@@ -45,7 +45,7 @@ Which containers exist, their ports and volumes: see [Docker containers](../READ
 | `./doctor.sh reverse-eng` | Extracts business logic only (no conversion) |
 | `./doctor.sh run` | Full migration of everything in `source/` |
 
-Estate Mission Control builds from `source/` alone. The portal's chat and report pages need at least one run (`./doctor.sh reverse-eng`, `convert-only` or `run`).
+Estate Mission Control builds from `source/` alone. Portal chat works immediately after `rekt-parse` or `rekt-full` (using readiness, the estate dependency graph and Neo4j), and adds SQLite run data once a run exists; report pages need at least one `reverse-eng`, `convert-only` or `run`.
 
 **JCL jobs:** put the `.jcl` files (and their `.proc`, `.prc`, `.inc` members) in `source/`, then:
 
@@ -94,7 +94,7 @@ Persisted RE results are visible in the portal — each run card has a **🔬 RE
 
 Run `./doctor.sh rekt-full` once after you put the sources in `source/`, and again whenever they change, **before** a full or partial conversion. It calls no model and needs no sign-in.
 
-It parses every program with REKT, records how much of each program the parser recovered (its *parse fidelity*), lists the copybooks that are referenced but not in the source (`output/rekt/missing-copybooks.txt`), parses the JCL, and loads the result into the REKT Neo4j graph. The conversion, the Estate Mission Control, the AST Explorer and Convert Programs all read from it. Without it, every program shows as *not parsed*, the AST Explorer is empty, and the conversion works from the raw source alone.
+It parses every program with Starforge, records how much of each program the parser recovered (its *parse fidelity*), writes the portable readiness snapshot (`output/rekt/estate-readiness.json`), lists the copybooks that are referenced but not in the source (`output/rekt/missing-copybooks.txt`), parses the JCL, and loads the result into the Neo4j graph. The conversion, Estate Mission Control, AST Explorer, Convert Programs and Portal Chat all read from it. Without it, every program shows as *not parsed*, the AST Explorer is empty, and the conversion works from the raw source alone.
 
 ```bash
 ./doctor.sh rekt-full                 # parse + load into Neo4j (rekt-parse and rekt-ingest run the two halves)

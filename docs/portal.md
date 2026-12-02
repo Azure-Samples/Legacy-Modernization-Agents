@@ -1,6 +1,6 @@
 # Portal
 
-**Last updated**: 2026-12-01
+**Last updated**: 2026-12-02
 
 `./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028 by default. Port precedence is explicit `MCP_WEB_PORT` first, then `ASPNETCORE_URLS` / `ASPNETCORE_HTTP_PORTS`, then `http://localhost:5028`. Related deep dives: [Estate Mission Control and the AI Loop](estate-mission-control.md), [Ask the Report](ask-the-report.md), [Dependency Health and Semantic Flow Explorer](dependency-health-and-flow-explorer.md).
 
@@ -32,8 +32,12 @@ Open **🛰 Estate Mission Control**. The panel expands to full width. Screensho
 - **Rebuild graph** rescans the source. Use it after adding files to `source/`.
 
 The graph renders without waiting for the full dependency-readiness assessment.
-**Refresh readiness** updates evidence statuses and details without rebuilding or
-relaying out the graph. Pending checks are not displayed as passed.
+`./doctor.sh rekt-parse` and `rekt-full` write a portable, stamp-validated readiness
+snapshot (`output/rekt/estate-readiness.json`), so cold loads return readiness in
+milliseconds when all source, copybook, contract, dialect-rule and evidence file
+stamps match, and automatically fall back to full SHA-256 verification whenever any
+file changes. **Refresh readiness** forces a live SHA-256 recheck without rebuilding
+or relaying out the graph. Pending checks are not displayed as passed.
 
 **Input availability** in the overview and program details distinguishes present
 hash-matching bindings, shared source paths, configured inputs outside the source
@@ -108,7 +112,7 @@ The **📊 Token usage** tab shows how many tokens the AI provider reported, so 
 
 API: `GET /api/token-usage?window=24h|7d|30d|90d|all&runId=<id>&tzOffsetMinutes=<minutes east of UTC>` (default `7d`). The window limits the totals and tables; the chart always covers its own range.
 
-The Docker portal mounts only `Data`, `Logs` and `Config`, so it does not see `output/.metrics`; run the portal with `./doctor.sh portal` to see token usage (the AI Loop has the same limit).
+Both `./doctor.sh portal` and the optional `portal` container in `docker-compose.yml` (which bind-mounts `./source` and `./output`) read `output/.metrics`.
 
 ## AST Explorer
 
@@ -191,12 +195,15 @@ Add `--dry-run` to see what would be converted without calling a model. Running 
 │                 │                           │                     │
 │  MCP Resources  │  Ask about your COBOL:   │  Interactive        │
 │  • Run summary  │  "What does CUSTOMER.cbl │  dependency graph   │
-│  • File lists   │   do?"                   │                     │
-│  • Dependencies │                           │  • Zoom/pan         │
-│  • Analyses     │  AI responses with        │  • Filter by type   │
-│                 │  SQLite + Neo4j data      │  • Click nodes      │
+│  • Readiness    │   call, and how many AST  │                     │
+│  • Estate graph │   nodes does it have?"   │  • Zoom/pan         │
+│  • AST/CFG/JCL  │                           │  • Filter by type   │
+│  • Analyses     │  SQLite + Readiness +     │  • Click nodes      │
+│                 │  Estate Graph + Neo4j     │                     │
 └─────────────────┴───────────────────────────┴─────────────────────┘
 ```
+
+**Chat and MCP access (`POST /api/chat` and `dotnet run -- mcp`):** default chat combines SQLite run history (when runs exist), Estate Mission Control readiness (`get_estate_readiness`), the in-memory Estate Dependency Graph (`get_estate_graph`), and the live Neo4j AST/CFG/JCL graph (`get_ast_cfg_graph`). Chat works immediately after `./doctor.sh rekt-full` even before any AI conversion run; toggle **Chat with RE Report** to scope answers strictly to a reverse-engineering report ([Ask the Report](ask-the-report.md)).
 
 **Portal URL:** http://localhost:5028
 

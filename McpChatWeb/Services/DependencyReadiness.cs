@@ -1,6 +1,4 @@
 using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
-using CobolToQuarkusMigration.Helpers;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace McpChatWeb.Services;
 
@@ -43,76 +41,38 @@ public sealed record DependencyReadiness(
         + "Review the per-program blockers, supply the real inputs and regenerate matching parser evidence and facts. "
         + "Parsed structure alone does not establish dependency readiness.";
 
+    public EstateReadiness ToEstateReadiness() =>
+        new(Programs, SourceFolder, FactsFolder, CheckedAt, SelectionError)
+        {
+            SourceFolderId = SourceFolderId,
+            Assisted = Assisted,
+            AssistedSelectionError = AssistedSelectionError,
+        };
+
+    public static DependencyReadiness FromEstateReadiness(EstateReadiness core) =>
+        new(core.Programs, core.SourceFolder, core.FactsFolder, core.CheckedAt, core.SelectionError)
+        {
+            SourceFolderId = core.SourceFolderId,
+            Assisted = core.Assisted,
+            AssistedSelectionError = core.AssistedSelectionError,
+        };
+
     // Every file the assessment hash-checks through recorded evidence: the bound export and each
     // resolved definition (profiles and runtime contracts included), wherever they live.
-    public static IEnumerable<string> ReferencedInputs(DependencyReadiness readiness)
-    {
-        var paths = new List<string>();
-        foreach (var plan in readiness.Programs)
-        {
-            try
-            {
-                if (DependencyEvidenceGate.LoadEvidence(readiness.FactsFolder, plan.Program, readiness.SourceFolder) is not { } evidence) continue;
-                if (!string.IsNullOrWhiteSpace(evidence.ExportPath)) paths.Add(evidence.ExportPath);
-                paths.AddRange(evidence.Definitions.Select(d => d.Path).Where(p => !string.IsNullOrWhiteSpace(p)));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-                or System.Text.Json.JsonException or ArgumentException or NotSupportedException) { }
-        }
-        return paths;
-    }
+    public static IEnumerable<string> ReferencedInputs(DependencyReadiness readiness) =>
+        EstateReadiness.ReferencedInputs(
+            readiness.SourceFolder,
+            readiness.FactsFolder,
+            readiness.Programs.Select(p => p.Program));
+
+    public static async Task<DependencyReadiness> LoadOrAssessAsync(
+        string repoRoot, string sourceRoot, string factsRoot,
+        CancellationToken ct = default, bool forceRefresh = false) =>
+        FromEstateReadiness(await EstateReadinessSnapshot.LoadOrAssessAsync(
+            repoRoot, sourceRoot, factsRoot, ct, forceRefresh));
 
     public static async Task<DependencyReadiness> AssessAsync(
         string sourceRoot, string factsRoot, IReadOnlyList<string>? selectors = null,
-        CancellationToken ct = default)
-    {
-        var scope = EstateEvidenceScope.Resolve(sourceRoot, factsRoot, selectors);
-        if (scope.Widened) sourceRoot = scope.SourceRoot;
-        var files = (await new FileHelper(NullLogger<FileHelper>.Instance)
-                .ScanDirectoryForCobolFilesAsync(sourceRoot))
-            .Where(file => !file.IsCopybook).ToList();
-        ct.ThrowIfCancellationRequested();
-        if (scope.Widened || selectors is { Count: > 0 })
-        {
-            files = ProgramSelection.Apply(files, scope.Widened ? scope.Selection : selectors, out var unmatched);
-            if (unmatched.Count > 0)
-                throw new ArgumentException($"Selected programs are not present: {string.Join(", ", unmatched)}.");
-        }
-        var gate = new DependencyEvidenceGate(factsRoot);
-        var plans = DraftConversionPlanner.Assess(gate, factsRoot, files, sourceRoot,
-            propagateSelectedCallees: selectors is not null).Programs;
-        string? error = null;
-        if (selectors is not null)
-        {
-            var eligible = plans.Where(p => p.Status == "eligible").Select(p => p.Program)
-                .ToHashSet(StringComparer.Ordinal);
-            var selected = files.Where(file => eligible.Contains(DependencyEvidenceGate.Identity(file, sourceRoot))).ToList();
-            if (selected.Count > 0)
-            {
-                try { gate.RequireVerified(selected, sourceRoot); }
-                catch (InvalidDataException ex) { error = ex.Message; }
-            }
-        }
-        var conversion = new CobolToQuarkusMigration.Models.ConversionSettings();
-        var assisted = AssistedConversionPlanner.Assess(gate, factsRoot, files, sourceRoot,
-            new AssistedThresholds(conversion.AssumptionLimit, conversion.AssumptionShare));
-        string? assistedError = null;
-        if (selectors is not null)
-        {
-            var converting = assisted.Converting.Select(p => p.Program).ToHashSet(StringComparer.Ordinal);
-            var selected = files.Where(file => converting.Contains(DependencyEvidenceGate.Identity(file, sourceRoot))).ToList();
-            if (selected.Count > 0)
-            {
-                AssistedConversionScope.Set(assisted);
-                try { gate.RequireVerified(selected, sourceRoot); }
-                catch (InvalidDataException ex) { assistedError = ex.Message; }
-                finally { AssistedConversionScope.Clear(); }
-            }
-        }
-        return new(plans, sourceRoot, factsRoot, DateTime.UtcNow, error)
-        {
-            Assisted = assisted,
-            AssistedSelectionError = assistedError,
-        };
-    }
+        CancellationToken ct = default) =>
+        FromEstateReadiness(await EstateReadiness.AssessAsync(sourceRoot, factsRoot, selectors, ct));
 }

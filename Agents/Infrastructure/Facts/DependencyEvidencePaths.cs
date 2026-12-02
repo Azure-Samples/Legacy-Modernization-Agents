@@ -392,7 +392,7 @@ public static class DependencyEvidencePaths
         if (string.IsNullOrWhiteSpace(expectedSha256) || !File.Exists(path)) return false;
         try
         {
-            var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+            var actual = DependencyEvidenceGate.ComputeSha256Hex(path);
             return string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

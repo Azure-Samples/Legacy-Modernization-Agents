@@ -107,7 +107,22 @@ public sealed class DependencyReadinessCache : IDisposable
             _watchers.Add(watcher);
         }
 
-        private void Invalidate(object sender, FileSystemEventArgs e) => Invalidate();
+        private void Invalidate(object sender, FileSystemEventArgs e)
+        {
+            // Ignore writes to the derived readiness snapshot itself so saving it does not discard the cache.
+            if (IsDerivedSnapshotFile(e.Name)) return;
+            if (e is RenamedEventArgs renamed && IsDerivedSnapshotFile(renamed.OldName) && IsDerivedSnapshotFile(e.Name))
+                return;
+            Invalidate();
+        }
+
+        private static bool IsDerivedSnapshotFile(string? relativeName)
+        {
+            if (string.IsNullOrEmpty(relativeName)) return false;
+            var fileName = Path.GetFileName(relativeName);
+            return string.Equals(fileName, CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessSnapshot.FileName, StringComparison.OrdinalIgnoreCase)
+                || fileName.StartsWith(CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessSnapshot.FileName + ".", StringComparison.OrdinalIgnoreCase);
+        }
 
         public void Invalidate() => Interlocked.Increment(ref _generation);
 

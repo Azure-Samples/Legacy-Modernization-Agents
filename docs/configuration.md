@@ -1,6 +1,6 @@
 # Configuration reference
 
-**Last updated**: 2026-11-18
+**Last updated**: 2026-12-02
 
 How settings are loaded, where secrets and non-secret settings live, the required provider settings, Neo4j, and how to size parallelism to the model quota.
 
@@ -98,12 +98,14 @@ _CODE_MODEL="gpt-5.1-codex-mini"     # For Code Conversion
 > releases at build time.
 > See [Building behind a download block](building-behind-an-npm-registry-block.md).
 
-## Neo4j (Dependency Graphs)
+## Neo4j (Dependency and AST/CFG/JCL Graphs)
 
-`./doctor.sh setup` writes `NEO4J_PASSWORD` to `Config/ai-config.local.env`.
+`./doctor.sh setup` writes `NEO4J_PASSWORD` (and optional `NEO4J_BOLT_PORT`, `NEO4J_HTTP_PORT` and `NEO4J_CONTAINER` overrides) to `Config/ai-config.local.env`.
 The template value is for local development only and must be changed for production.
-Run `./doctor.sh rekt-full` or export the value before invoking Compose directly.
-Neo4j HTTP and Bolt ports bind to localhost only.
+Run `./doctor.sh rekt-full` or export `NEO4J_PASSWORD` before invoking `docker compose` directly.
+Neo4j HTTP and Bolt ports bind to `127.0.0.1` only.
+
+The CLI (`Program.cs`), the portal (`RektNeo4j`), and the MCP server (`dotnet run -- mcp`) resolve `ApplicationSettings__Neo4j__*`, `NEO4J_URI`, `NEO4J_BOLT_PORT`, `NEO4J_USER` and `NEO4J_PASSWORD` from process environment variables first and fall back to `Config/ai-config.local.env` automatically.
 
 ## Azure OpenAI quota and parallel jobs
 

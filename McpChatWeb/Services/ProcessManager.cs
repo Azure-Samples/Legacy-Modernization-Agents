@@ -140,6 +140,7 @@ public class ProcessManager : IDisposable
 {
     private readonly ConcurrentDictionary<string, ManagedRun> _runs = new();
     private readonly string _repoRoot;
+    internal string RepoRoot => _repoRoot;
     private readonly string _dotnetExecutable;
     private readonly string? _cliAssembly;
     private DependencyReadinessCache? _readinessCache;
@@ -163,19 +164,48 @@ public class ProcessManager : IDisposable
         return WithSourceFolderId(readiness, sourceRoot);
     }
 
-    // Whole-estate readiness for display only; launches call AssessDependenciesAsync for a fresh check.
-    // refresh discards the cached assessment, so an explicit refresh always re-reads every input.
+    // Whole-estate readiness for display and chat; launches call AssessDependenciesAsync for a fresh SHA-256 check.
+    // refresh discards both the in-memory cache and disk snapshot so every input is re-read and re-hashed.
     public async Task<DependencyReadiness> GetEstateReadinessAsync(
         string? sourceFolder = null, CancellationToken ct = default, bool refresh = false)
     {
         var sourceRoot = ResolveSourceRoot(sourceFolder);
         var factsRoot = ResolveFactsRoot(null);
-        _readinessCache ??= new DependencyReadinessCache([Path.Combine(_repoRoot, "tools")]);
-        if (refresh) _readinessCache.Invalidate(sourceRoot, factsRoot);
+        _readinessCache ??= new DependencyReadinessCache([
+            Path.Combine(_repoRoot, "tools"),
+            Path.Combine(_repoRoot, "contracts"),
+            Path.Combine(_repoRoot, "Config"),
+        ]);
+        if (refresh)
+        {
+            _readinessCache.Invalidate(sourceRoot, factsRoot);
+            var fresh = await _readinessCache.GetAsync(sourceRoot, factsRoot,
+                token => DependencyReadiness.LoadOrAssessAsync(_repoRoot, sourceRoot, factsRoot, token, forceRefresh: true), ct,
+                DependencyReadiness.ReferencedInputs);
+            return WithSourceFolderId(fresh, sourceRoot);
+        }
         var readiness = await _readinessCache.GetAsync(sourceRoot, factsRoot,
-            token => DependencyReadiness.AssessAsync(sourceRoot, factsRoot, null, token), ct,
+            token => DependencyReadiness.LoadOrAssessAsync(_repoRoot, sourceRoot, factsRoot, token, forceRefresh: false), ct,
             DependencyReadiness.ReferencedInputs);
         return WithSourceFolderId(readiness, sourceRoot);
+    }
+
+    public async Task<CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadiness?> TryGetEstateReadinessAsync(
+        string? sourceFolder = null, CancellationToken ct = default)
+    {
+        var factsRoot = ResolveFactsRoot(null);
+        if (!CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessSnapshot.HasEvidence(factsRoot))
+            return null;
+        try
+        {
+            var sourceRoot = ResolveSourceRoot(sourceFolder);
+            if (!Directory.Exists(sourceRoot)) return null;
+            return (await GetEstateReadinessAsync(sourceFolder, ct)).ToEstateReadiness();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     private DependencyReadiness WithSourceFolderId(DependencyReadiness readiness, string sourceRoot) =>

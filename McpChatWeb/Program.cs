@@ -350,7 +350,7 @@ const string NoMigrationRunsChatAnswer =
 	"There are no migration runs yet, so there is nothing to answer from. "
 	+ "Start one with `./doctor.sh run` (full migration) or `./doctor.sh reverse-eng` (analysis only), then ask again.";
 
-app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, CancellationToken cancellationToken) =>
+app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, McpChatWeb.Services.ProcessManager processManager, McpChatWeb.Services.RektEstateReader rektReader, McpChatWeb.Services.EstateGraphService estateGraphService, McpChatWeb.Services.RektNeo4j rektNeo4j, CancellationToken cancellationToken) =>
 {
 	if (string.IsNullOrWhiteSpace(request.Prompt))
 	{
@@ -982,12 +982,71 @@ You can still access the data directly:
 			}
 		}
 
-		// Augment the prompt with SQLite context
+		// Include verified Estate Mission Control readiness whenever parser evidence exists under output/rekt,
+		// so Chat with your service can explain Verified / With assumptions / Blocked / Skipped programs before or after runs.
+		if (await processManager.TryGetEstateReadinessAsync(rektReader.SourceFolderName, cancellationToken) is { } readiness)
+		{
+			var readinessContext = CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessChatFormatter.FormatContext(readiness, request.Prompt);
+			if (!string.IsNullOrWhiteSpace(readinessContext))
+			{
+				if (contextData.Length > 0 && !contextData.EndsWith('\n')) contextData += "\n";
+				contextData += readinessContext;
+			}
+		}
+
+		// Include the Estate Dependency Graph (programs, copybooks, transactions, Db2 tables, VSAM, JCL, clusters & hubs)
+		// and the Neo4j AST/CFG/JCL graph so Chat sees the same graph structures as the portal's graph tabs.
+		try
+		{
+			CobolToQuarkusMigration.Estate.EstateGraph? estateGraph = null;
+			if (string.Equals(Path.GetFullPath(rektReader.RepoRoot), Path.GetFullPath(processManager.RepoRoot), StringComparison.OrdinalIgnoreCase))
+			{
+				(estateGraph, _) = await estateGraphService.GetGraphAsync(cancellationToken);
+			}
+			else
+			{
+				var scopedSource = Path.Combine(processManager.RepoRoot, rektReader.SourceFolderName ?? "source");
+				var scopedFacts = Path.Combine(processManager.RepoRoot, "output", "rekt");
+				if (Directory.Exists(scopedSource) || Directory.Exists(scopedFacts))
+					estateGraph = CobolToQuarkusMigration.Estate.EstateGraphBuilder.Build(scopedSource, scopedFacts);
+			}
+
+			if (estateGraph is not null && estateGraph.Nodes.Count > 0)
+			{
+				var estateGraphContext = CobolToQuarkusMigration.Estate.EstateGraphChatFormatter.FormatContext(estateGraph, request.Prompt);
+				if (!string.IsNullOrWhiteSpace(estateGraphContext))
+				{
+					if (contextData.Length > 0 && !contextData.EndsWith('\n')) contextData += "\n";
+					contextData += estateGraphContext;
+				}
+			}
+		}
+		catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+		{
+			throw;
+		}
+		catch (Exception graphEx)
+		{
+			Console.WriteLine($"⚠️ Estate graph chat context skipped: {graphEx.Message}");
+		}
+
+		if (rektNeo4j.IsConfigured)
+		{
+			var neo4jContext = await CobolToQuarkusMigration.Estate.Neo4jGraphChatReader.QueryContextAsync(
+				rektNeo4j.Driver, McpChatWeb.Services.RektNeo4j.Uri, request.Prompt, cancellationToken);
+			if (!string.IsNullOrWhiteSpace(neo4jContext))
+			{
+				if (contextData.Length > 0 && !contextData.EndsWith('\n')) contextData += "\n";
+				contextData += neo4jContext;
+			}
+		}
+
+		// Augment the prompt with SQLite, readiness, and graph context
 		var augmentedPrompt = request.Prompt;
 		if (!string.IsNullOrEmpty(contextData))
 		{
-			augmentedPrompt = $"CONTEXT FROM DATABASE (reference only):\n{contextData}\n\n{ReportChat.AnswerOnlyRule}\n\n{ReportChat.FormatHistory(request.History, reportOptions)}USER QUESTION: {request.Prompt}";
-			Console.WriteLine($"💡 Augmented prompt with SQLite context ({contextData.Length} chars)");
+			augmentedPrompt = $"CONTEXT FROM DATABASE AND GRAPHS (SQLite runs, Estate Mission Control readiness, Estate Dependency Graph, and Neo4j AST/CFG/JCL Graph — reference only):\n{contextData}\n\n{ReportChat.AnswerOnlyRule}\n\n{ReportChat.FormatHistory(request.History, reportOptions)}USER QUESTION: {request.Prompt}";
+			Console.WriteLine($"💡 Augmented prompt with database + graph context ({contextData.Length} chars)");
 		}
 
 		var normalResponse = await client.SendChatAsync(augmentedPrompt, new ChatSendOptions(MaxOutputTokens: reportOptions.MaxAnswerTokens), cancellationToken);

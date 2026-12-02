@@ -4631,6 +4631,13 @@ run_rekt_parse_impl() {
     rm -rf "$staging_base"
     rm -f "$shadowed_copybooks_file" ${rekt_filter_file:+"$rekt_filter_file"}
 
+    if (( succeeded > 0 )); then
+        lma_cli rekt-evidence readiness-snapshot \
+            --repo-root "$REPO_ROOT" \
+            --source-root "$REPO_ROOT/source" \
+            --output-root "$REPO_ROOT/output/rekt" || true
+    fi
+
     rekt_stage "JCL scan"
     scan_rekt_jcl || { rm -f "$rekt_programs_file"; return 1; }
     rekt_stage_end

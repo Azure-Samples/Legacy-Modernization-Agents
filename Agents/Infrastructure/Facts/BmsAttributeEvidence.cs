@@ -297,8 +297,8 @@ public sealed partial class DependencyEvidenceGate
         foreach (var path in evidence.Definitions.Where(item => item.Kind is "BMS_LAYOUT" or "CICS_MAP_LAYOUT")
                      .Select(item => item.Path).Distinct())
         {
-            using var layout = JsonDocument.Parse(File.ReadAllText(path));
-            foreach (var map in layout.RootElement.GetProperty("maps").EnumerateArray())
+            var layoutRoot = ParseJsonRoot(path);
+            foreach (var map in layoutRoot.GetProperty("maps").EnumerateArray())
                 foreach (var item in map.GetProperty("fields").EnumerateArray())
                     foreach (var suffix in new[] { "A", "C", "H" })
                         allFields.Add(Text(item, "name") + suffix);
@@ -314,8 +314,7 @@ public sealed partial class DependencyEvidenceGate
                 && layouts[0] == outputs[0] + ".bms-layout.json";
             if (valid)
             {
-                using var document = JsonDocument.Parse(File.ReadAllText(layouts[0]));
-                var proof = document.RootElement;
+                var proof = ParseJsonRoot(layouts[0]);
                 valid = Text(proof, "producer") == "bms-symbolic-map/layout-v1" && Text(proof, "status") == "complete"
                     && Text(proof, "outputSha256") == Text(field, "outputSha256")
                     && Text(field, "layoutPath") == Text(field, "outputPath") + ".bms-layout.json";

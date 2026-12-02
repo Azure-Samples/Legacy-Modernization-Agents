@@ -98,6 +98,35 @@ public sealed class MigrationDatabaseEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task ChatEndpoint_WithEstateReadinessBeforeAnyRun_IncludesVerifiedAndBlockedDetails()
+    {
+        await CreateDatabaseAsync();
+
+        using var factory = new WebAppFactory();
+        var sourceRoot = Path.Combine(factory.ManagedRunRoot, "source");
+        Directory.CreateDirectory(sourceRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(sourceRoot, "OK.cbl"),
+            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. OK.\n       PROCEDURE DIVISION.\n           STOP RUN.\n");
+        await File.WriteAllTextAsync(
+            Path.Combine(sourceRoot, "MISSING.cbl"),
+            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. MISSING.\n       PROCEDURE DIVISION.\n           STOP RUN.\n");
+        CobolToQuarkusMigration.Tests.Helpers.DependencyEvidenceFixture.Write(factory.ManagedRunRoot, sourceRoot, "OK.cbl");
+
+        using var portal = PortalOn(factory);
+        var response = await portal.CreateClient().PostAsJsonAsync(
+            "/api/chat",
+            new ChatRequest("Why is MISSING.cbl blocked?"));
+
+        response.EnsureSuccessStatusCode();
+        var payload = await response.Content.ReadFromJsonAsync<ChatResponse>();
+        Assert.Contains("ESTATE CONVERSION READINESS", payload!.Response);
+        Assert.Contains("1 Verified", payload.Response);
+        Assert.Contains("1 Blocked", payload.Response);
+        Assert.Contains("MISSING.cbl", payload.Response);
+    }
+
+    [Fact]
     public async Task ChatEndpoint_WhenMcpServerHasNoRuns_SaysSoInsteadOfAnAiError()
     {
         if (OperatingSystem.IsWindows())

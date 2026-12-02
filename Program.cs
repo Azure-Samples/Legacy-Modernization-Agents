@@ -448,17 +448,26 @@ internal static class Program
             var repository = new HybridMigrationRepository(sqliteRepository, neo4jRepository, hybridLogger);
             await repository.InitializeAsync();
 
+            var repoRoot = ResolveMcpRepoRoot(databasePath);
+            var factsRoot = Path.Combine(repoRoot, "output", "rekt");
             var targetRunId = runId;
             if (!targetRunId.HasValue)
             {
                 var latest = await repository.GetLatestRunAsync();
                 if (latest is null)
                 {
-                    Console.Error.WriteLine("No migration runs available in the database. Run the migration process first: ./doctor.sh reverse-eng or ./doctor.sh run (rekt-full fills the REKT graph only).");
-                    return;
+                    // Allow MCP chat and readiness tools before any conversion run once rekt-parse/rekt-full has produced evidence.
+                    if (!CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessSnapshot.HasEvidence(factsRoot))
+                    {
+                        Console.Error.WriteLine("No migration runs available in the database. Run the migration process first: ./doctor.sh reverse-eng or ./doctor.sh run (rekt-full fills the REKT graph only).");
+                        return;
+                    }
+                    targetRunId = 0;
                 }
-
-                targetRunId = latest.RunId;
+                else
+                {
+                    targetRunId = latest.RunId;
+                }
             }
 
             // Create EnhancedLogger early so it can track ALL API calls
@@ -501,7 +510,7 @@ internal static class Program
             }
 
             var serverLogger = loggerFactory.CreateLogger<McpServer>();
-            var server = new McpServer(repository, targetRunId.Value, serverLogger, settings.AISettings, chatClient, responsesApiClient);
+            var server = new McpServer(repository, targetRunId.Value, serverLogger, settings.AISettings, chatClient, responsesApiClient, repoRoot, allowAutoNeo4j: true);
             var cts = new CancellationTokenSource();
 
             Console.CancelKeyPress += (sender, args) =>
@@ -517,6 +526,19 @@ internal static class Program
             loggerFactory.CreateLogger(nameof(Program)).LogError(ex, "Error running MCP server");
             Environment.Exit(1);
         }
+    }
+
+    private static string ResolveMcpRepoRoot(string databasePath)
+    {
+        if (Environment.GetEnvironmentVariable("REPO_ROOT") is { Length: > 0 } envRoot)
+            return Path.GetFullPath(envRoot);
+        var dbDir = Path.GetDirectoryName(Path.GetFullPath(databasePath));
+        if (dbDir is not null && string.Equals(Path.GetFileName(dbDir), "Data", StringComparison.OrdinalIgnoreCase))
+        {
+            var parent = Path.GetDirectoryName(dbDir);
+            if (!string.IsNullOrEmpty(parent)) return parent;
+        }
+        return Directory.GetCurrentDirectory();
     }
 
     private static void ConfigureSmartChunking(AppSettings settings, string chatDeployment, ILogger logger)
@@ -1297,15 +1319,19 @@ internal static class Program
             applicationSettings.JavaOutputFolder = javaOutput;
         }
 
-        // doctor.sh exports these from Config/ai-config.local.env; the portal binds the same names
-        // through ASP.NET configuration, so both processes reach the same graph.
+        // doctor.sh exports ApplicationSettings__Neo4j__*; direct dotnet run and load-config.sh set NEO4J_*.
         if (applicationSettings.Neo4j is { } neo4j)
         {
             if (Environment.GetEnvironmentVariable("ApplicationSettings__Neo4j__Uri") is { Length: > 0 } neo4jUri)
             {
                 neo4j.Uri = neo4jUri;
             }
-            if (Environment.GetEnvironmentVariable("ApplicationSettings__Neo4j__Password") is { Length: > 0 } neo4jPassword)
+            else if (Environment.GetEnvironmentVariable("NEO4J_BOLT_PORT") is { Length: > 0 } neo4jBoltPort)
+            {
+                neo4j.Uri = $"bolt://localhost:{neo4jBoltPort}";
+            }
+            if ((Environment.GetEnvironmentVariable("ApplicationSettings__Neo4j__Password")
+                ?? Environment.GetEnvironmentVariable("NEO4J_PASSWORD")) is { Length: > 0 } neo4jPassword)
             {
                 neo4j.Password = neo4jPassword;
             }

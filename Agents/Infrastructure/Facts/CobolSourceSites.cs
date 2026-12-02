@@ -53,7 +53,8 @@ public sealed class CobolSourceSites
     public static CobolSourceSites Read(string path, IEnumerable<string>? copybooks = null)
     {
         if (!File.Exists(path)) return Empty(Path.GetFileName(path));
-        var code = CodeLines(File.ReadAllLines(path, Encoding.Latin1));
+        var rawLines = VerificationCache.Current is { } cache ? cache.ReadAllLinesLatin1(path) : File.ReadAllLines(path, Encoding.Latin1);
+        var code = CodeLines(rawLines);
         var sites = new List<CobolSite>();
         var procedureStart = code.FindIndex(line => Procedure.IsMatch(line));
         var procedureLines = procedureStart < 0 ? 0
@@ -102,7 +103,30 @@ public sealed class CobolSourceSites
         }
         AddData(procedureStart < 0 ? code : code.Take(procedureStart));
         foreach (var copybook in copybooks ?? [])
-            if (File.Exists(copybook)) AddData(CodeLines(File.ReadAllLines(copybook, Encoding.Latin1)));
+        {
+            if (!File.Exists(copybook)) continue;
+            if (VerificationCache.Current is { } copyCache)
+            {
+                var copyData = copyCache.GetOrAddCopybookData(copybook, p =>
+                {
+                    var parsed = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var line in CodeLines(copyCache.ReadAllLinesLatin1(p)))
+                    {
+                        var entry = DataEntry.Match(line);
+                        if (!entry.Success || entry.Groups[1].Value.Equals("FILLER", StringComparison.OrdinalIgnoreCase)) continue;
+                        var pic = Pic.Match(entry.Groups[2].Value);
+                        parsed.TryAdd(entry.Groups[1].Value,
+                            pic.Success ? ("PIC " + pic.Groups[1].Value.TrimEnd('.') + pic.Groups[2].Value.TrimEnd('.')).Trim() : null);
+                    }
+                    return parsed;
+                });
+                foreach (var pair in copyData) data.TryAdd(pair.Key, pair.Value);
+            }
+            else
+            {
+                AddData(CodeLines(File.ReadAllLines(copybook, Encoding.Latin1)));
+            }
+        }
 
         var procLines = procedureStart < 0 ? []
             : code.Select((line, index) => (Line: index + 1, Text: line))

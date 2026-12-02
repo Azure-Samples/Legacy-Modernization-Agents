@@ -520,8 +520,7 @@ public sealed partial class DependencyEvidenceGate
                     if (matches.Length != 1) return false;
                     selected.Add(matches[0]);
                 }
-                using var document = JsonDocument.Parse(File.ReadAllText(selected[1].Path));
-                var proof = document.RootElement;
+                var proof = ParseJsonRoot(selected[1].Path);
                 return Text(proof, "producer") == "bms-symbolic-map/layout-v1" && Text(proof, "status") == "complete"
                     && proof.TryGetProperty("schemaVersion", out var version) && version.ValueKind == JsonValueKind.Number
                     && version.TryGetInt32(out var number) && number == 1

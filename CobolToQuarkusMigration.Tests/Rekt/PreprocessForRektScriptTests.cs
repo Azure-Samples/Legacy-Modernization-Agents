@@ -245,6 +245,48 @@ public sealed class PreprocessForRektScriptTests : IDisposable
     }
 
     [Fact]
+    public void BundledSqlcaAndSqlda_StageUnderMitAndParseCleanlyUnderStarforge()
+    {
+        var program = Write("dyn-sql.cbl", Lines(
+            "       IDENTIFICATION DIVISION.",
+            "       PROGRAM-ID. DYNSQL.",
+            "       DATA DIVISION.",
+            "       WORKING-STORAGE SECTION.",
+            "           EXEC SQL INCLUDE SQLCA END-EXEC.",
+            "           EXEC SQL INCLUDE SQLDA END-EXEC.",
+            "       PROCEDURE DIVISION.",
+            "           MOVE 10 TO SQLN.",
+            "           MOVE SQLCODE TO SQLD.",
+            "           GOBACK."));
+
+        RunPreprocessor();
+
+        foreach (var copybook in new[] { "SQLCA.cpy", "SQLDA.cpy" })
+        {
+            var bundled = Path.Join(DoctorFixture.RepoRoot, "tools", "system-copybooks", copybook);
+            var staged = Path.Join(_source, ".preprocessed", copybook);
+            File.ReadAllBytes(staged).Should().Equal(File.ReadAllBytes(bundled));
+            var text = Read(bundled);
+            text.Should().Contain("MIT License").And.NotContain("EPL-2.0");
+        }
+        File.Exists(Path.Join(DoctorFixture.RepoRoot, "tools", "system-copybooks", "LICENSE.EPL-2.0")).Should().BeFalse();
+
+        var stagedProgram = File.Exists(Path.Join(_source, ".preprocessed", "dyn-sql.cbl"))
+            ? Path.Join(_source, ".preprocessed", "dyn-sql.cbl")
+            : program;
+        var result = new Starforge.Cobol.CobolFrontEnd(
+            new Starforge.Cobol.FrontEndOptions([Path.Join(_source, ".preprocessed"), _source]))
+            .Process(stagedProgram);
+
+        result.Diagnostics.Should().BeEmpty();
+        result.UnreadableSource().Should().BeEmpty();
+        result.Inclusions.Select(i => (i.Name, i.Status)).Should().BeEquivalentTo([
+            ("SQLCA", Starforge.Cobol.Copy.CopyStatus.Resolved),
+            ("SQLDA", Starforge.Cobol.Copy.CopyStatus.Resolved)
+        ]);
+    }
+
+    [Fact]
     public void SuppliedDefinition_TakesPrecedenceOverBundledDefinition()
     {
         var definition = Write("copy/SQLCA.cpy", "       01 SQLCA.\n           05 CUSTOM-SQLCODE PIC S9(9).\n");

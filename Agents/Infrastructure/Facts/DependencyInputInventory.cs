@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -13,11 +14,12 @@ public sealed record DependencyInputInventoryResult(
 
 public sealed class DependencyInputInventory(string sourceRoot)
 {
-    private readonly Dictionary<string, (string Hash, bool Placeholder)> _contents = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string Hash, bool Placeholder)> _contents = new(StringComparer.Ordinal);
     private readonly Lazy<ILookup<string, string>> _candidates = new(() =>
         SourceTypeRegistry.EnumerateCopybookFiles(sourceRoot)
             .Concat(SourceTypeRegistry.EnumerateProgramFiles(sourceRoot))
-            .ToLookup(path => System.IO.Path.GetFileNameWithoutExtension(path), StringComparer.OrdinalIgnoreCase));
+            .ToLookup(path => System.IO.Path.GetFileNameWithoutExtension(path), StringComparer.OrdinalIgnoreCase),
+        LazyThreadSafetyMode.ExecutionAndPublication);
 
     public DependencyInputInventoryResult Read(string factsRoot, string program)
     {
@@ -70,12 +72,11 @@ public sealed class DependencyInputInventory(string sourceRoot)
         try
         {
             if (!File.Exists(path)) return Item("missing", "The recorded input path is no longer present.");
-            if (!_contents.TryGetValue(path, out var content))
-            {
-                content = (Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))),
-                    DependencyEvidenceGate.IsPlaceholder(path));
-                _contents[path] = content;
-            }
+            var content = VerificationCache.Current is { } cache
+                ? cache.FileHashAndPlaceholder(path)
+                : _contents.GetOrAdd(path, static p => (
+                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(p))),
+                    DependencyEvidenceGate.IsPlaceholder(p)));
             if (content.Placeholder)
                 return Item("rejected", "A placeholder/stub is present, not a usable dependency definition.");
             if (string.IsNullOrEmpty(definition.Sha256))

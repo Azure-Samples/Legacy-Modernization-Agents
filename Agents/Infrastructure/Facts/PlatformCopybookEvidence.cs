@@ -191,7 +191,7 @@ public sealed partial class DependencyEvidenceGate
                 continue;
             }
             if (definitions.Count != 1 || !File.Exists(definitions[0].Path)
-                || !string.Equals(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(definitions[0].Path))),
+                || !string.Equals(ComputeSha256Hex(definitions[0].Path),
                     definitions[0].Sha256, StringComparison.OrdinalIgnoreCase))
                 return null;
             var end = index + 1;
@@ -306,8 +306,7 @@ public sealed partial class DependencyEvidenceGate
                 issues.Add($"{identity}: platform replacement {requirement.Operation} lacks hash-bound profile/projection inputs.");
                 continue;
             }
-            using var document = JsonDocument.Parse(File.ReadAllText(profiles[0].Path));
-            var profile = document.RootElement;
+            var profile = ParseJsonRoot(profiles[0].Path);
             if (!Keys(profile, "schemaVersion", "profileKind", "profileName", "copybooks")
                 || !profile.TryGetProperty("schemaVersion", out var version) || !version.TryGetInt32(out var schema) || schema != 1
                 || Text(profile, "profileKind") != "platform-replacement"
@@ -322,7 +321,7 @@ public sealed partial class DependencyEvidenceGate
                 })
                 || !contracts.TryGetProperty(requirement.Operation, out var recipe)
                 || !JsonElement.DeepEquals(recipe, binding.GetProperty("definition"))
-                || !File.ReadAllBytes(inputs[0].Path).SequenceEqual(TerminalProjection(requirement.Operation)))
+                || !ReadBytesCached(inputs[0].Path).SequenceEqual(TerminalProjection(requirement.Operation)))
                 issues.Add($"{identity}: platform replacement {requirement.Operation} differs from its explicit symbolic recipe.");
 
             var source = requirement.Program == identity ? evidence.OriginalSourcePath

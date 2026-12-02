@@ -15,8 +15,8 @@ public sealed partial class DependencyEvidenceGate
         string identity, DependencyEvidence evidence, string exportPath, string sourceRoot, List<string> issues)
     {
         var closures = evidence.Definitions.Where(definition => definition.Kind == "COMMAREA_CLOSURE").ToList();
-        using var export = JsonDocument.Parse(File.ReadAllText(exportPath));
-        var proofs = ClosedWorldProofs(export.RootElement).ToList();
+        var export = ParseJsonRoot(exportPath);
+        var proofs = ClosedWorldProofs(export).ToList();
         if (closures.Count == 0)
         {
             if (proofs.Count > 0)
@@ -29,7 +29,7 @@ public sealed partial class DependencyEvidenceGate
             issues.Add($"{identity}: COMMAREA closure definition is not bound to this program's estate.");
             return;
         }
-        var problem = ClosureProblem(closures[0], estate, sourceRoot, identity, export.RootElement, proofs);
+        var problem = ClosureProblem(closures[0], estate, sourceRoot, identity, export, proofs);
         if (problem is not null)
             issues.Add($"{identity}: COMMAREA closure is stale against current estate inputs: {problem}.");
     }
@@ -37,8 +37,33 @@ public sealed partial class DependencyEvidenceGate
     private string? ClosureProblem(DependencyDefinition definition, string estate, string sourceRoot,
         string identity, JsonElement export, IReadOnlyList<JsonElement> proofs)
     {
-        using var document = JsonDocument.Parse(File.ReadAllText(definition.Path));
-        var closure = document.RootElement;
+        var closure = ParseJsonRoot(definition.Path);
+        var participantProblem = VerificationCache.Current is { } cache
+            ? cache.GetOrAddClosureParticipantsProblem(definition.Path, estate, sourceRoot,
+                () => ValidateClosureParticipants(closure, estate, sourceRoot))
+            : ValidateClosureParticipants(closure, estate, sourceRoot);
+        if (participantProblem is not null) return participantProblem;
+
+        if (proofs.Count == 0) return null;
+        var programSha = Text(export, "sourceSha256");
+        if (programSha is null || !closure.TryGetProperty("programs", out var programs)
+            || programs.ValueKind != JsonValueKind.Object
+            || !programs.TryGetProperty(programSha, out var program) || Text(program, "relativePath") != identity
+            || !program.TryGetProperty("slots", out var slots) || slots.ValueKind != JsonValueKind.Object)
+            return "closure does not describe this program";
+        foreach (var proof in proofs)
+        {
+            if (!string.Equals(Text(proof, "closureSha256"), definition.Sha256, StringComparison.OrdinalIgnoreCase)
+                || Text(proof, "programSourceSha256") != programSha
+                || Text(proof, "operand") is not { } operand || !slots.TryGetProperty(operand, out var universe)
+                || !proof.TryGetProperty("universe", out var proved) || !JsonElement.DeepEquals(universe, proved))
+                return $"slot proof {Text(proof, "operand")} differs from the closure";
+        }
+        return null;
+    }
+
+    private string? ValidateClosureParticipants(JsonElement closure, string estate, string sourceRoot)
+    {
         if (closure.ValueKind != JsonValueKind.Object
             || !closure.TryGetProperty("schema", out var schema) || schema.ValueKind != JsonValueKind.Number
             || schema.GetInt32() != 1 || Text(closure, "estate") != estate
@@ -71,32 +96,25 @@ public sealed partial class DependencyEvidenceGate
         foreach (var participant in participants.EnumerateArray())
         {
             var relative = Text(participant, "relativePath")!;
-            var sourceHash = Sha256(File.ReadAllBytes(current[relative]));
+            var sourceHash = ComputeSha256Hex(current[relative]).ToLowerInvariant();
             if (!string.Equals(Text(participant, "sourceSha256"), sourceHash, StringComparison.OrdinalIgnoreCase))
                 return $"participant {relative} source hash changed";
             var inventory = CurrentInventory(relative, sourceHash);
             var mode = Text(participant, "mode");
-            if (mode == "lexical" ? inventory is not null
-                : mode != "inventory" || inventory is null
-                  || !string.Equals(Text(participant, "inventorySha256"), Sha256(Encoding.UTF8.GetBytes(PyJson.Dumps(PyJson.Parse(inventory.Value.GetRawText()), sortKeys: true))),
-                      StringComparison.OrdinalIgnoreCase))
+            if (mode == "lexical")
+            {
+                if (inventory is not null) return $"participant {relative} inventory differs";
+                continue;
+            }
+            if (mode != "inventory" || inventory is null)
                 return $"participant {relative} inventory differs";
-        }
-
-        if (proofs.Count == 0) return null;
-        var programSha = Text(export, "sourceSha256");
-        if (programSha is null || !closure.TryGetProperty("programs", out var programs)
-            || programs.ValueKind != JsonValueKind.Object
-            || !programs.TryGetProperty(programSha, out var program) || Text(program, "relativePath") != identity
-            || !program.TryGetProperty("slots", out var slots) || slots.ValueKind != JsonValueKind.Object)
-            return "closure does not describe this program";
-        foreach (var proof in proofs)
-        {
-            if (!string.Equals(Text(proof, "closureSha256"), definition.Sha256, StringComparison.OrdinalIgnoreCase)
-                || Text(proof, "programSourceSha256") != programSha
-                || Text(proof, "operand") is not { } operand || !slots.TryGetProperty(operand, out var universe)
-                || !proof.TryGetProperty("universe", out var proved) || !JsonElement.DeepEquals(universe, proved))
-                return $"slot proof {Text(proof, "operand")} differs from the closure";
+            string ComputeInventorySha() =>
+                Sha256(Encoding.UTF8.GetBytes(PyJson.Dumps(PyJson.Parse(inventory.Value.GetRawText()), sortKeys: true)));
+            var inventorySha = VerificationCache.Current is { } cache
+                ? cache.GetOrAddInventoryHash($"{Path.GetFullPath(factsDirectory)}\0{relative}\0{sourceHash}", ComputeInventorySha)
+                : ComputeInventorySha();
+            if (!string.Equals(Text(participant, "inventorySha256"), inventorySha, StringComparison.OrdinalIgnoreCase))
+                return $"participant {relative} inventory differs";
         }
         return null;
     }
@@ -110,9 +128,9 @@ public sealed partial class DependencyEvidenceGate
             if (evidence?.OriginalSourceSha256 is not { } recorded
                 || !string.Equals(recorded, sourceHash, StringComparison.OrdinalIgnoreCase) || !File.Exists(exportPath))
                 return null;
-            using var export = JsonDocument.Parse(File.ReadAllText(exportPath));
-            return export.RootElement.ValueKind == JsonValueKind.Object
-                && export.RootElement.TryGetProperty("commareaInventory", out var inventory)
+            var exportRoot = ParseJsonRoot(exportPath);
+            return exportRoot.ValueKind == JsonValueKind.Object
+                && exportRoot.TryGetProperty("commareaInventory", out var inventory)
                 && inventory.ValueKind == JsonValueKind.Object
                 ? inventory.Clone() : null;
         }
