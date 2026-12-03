@@ -122,13 +122,39 @@ class ProgramPickerView {
       (p.relativePath || '').toLowerCase().includes(q));
   }
 
+  isProgramConvertible(plan) {
+    if (!plan) return false;
+    if (plan.assisted)
+      return plan.assisted.label === 'verified' || plan.assisted.label === 'assumptions';
+    return plan.status === 'eligible';
+  }
+
+  selectionAllowsConversion(identities) {
+    if (!this.readiness || this.readiness.selectionError || !identities.length) return false;
+    const plans = identities.map(id => this.dependencyPlans.get(id));
+    if (plans.some(plan => !plan)) return false;
+    const assistedMode = Boolean(this.readiness.assisted) || plans.some(plan => Boolean(plan.assisted));
+    return assistedMode
+      ? plans.some(plan => this.isProgramConvertible(plan))
+      : plans.every(plan => plan.status === 'eligible');
+  }
+
   render() {
     const root = this.root;
     if (!root) return;
 
     const visible = this.visiblePrograms();
-    const selectedCount = this.selected.size;
-    const blockedCount = [...this.selected].filter(id => this.dependencyPlans.get(id)?.status !== 'eligible').length;
+    const selectedIds = [...this.selected];
+    const selectedCount = selectedIds.length;
+    const nonConvertibleCount = selectedIds.filter(id => !this.isProgramConvertible(this.dependencyPlans.get(id))).length;
+    const canConvert = this.selectionAllowsConversion(selectedIds);
+    const selectionWarning = selectedCount === 0
+      ? ''
+      : !canConvert
+        ? '<span class="dep-state dep-state-missing" role="status">Every selected program is blocked or skipped (or not yet assessed). Conversion will not start.</span>'
+        : nonConvertibleCount > 0
+          ? `<span class="dep-state dep-state-skipped" role="status">${nonConvertibleCount} selected program(s) are blocked or skipped and will be omitted from assisted conversion.</span>`
+          : '';
 
     root.innerHTML = `
       <div class="pp-wrap" data-portal-theme="dark">
@@ -187,7 +213,7 @@ class ProgramPickerView {
             ${selectedCount === 0
               ? 'Nothing selected.'
               : `<strong>${selectedCount}</strong> program${selectedCount === 1 ? '' : 's'} selected`}
-            ${blockedCount ? `<span class="dep-state dep-state-missing" role="status">${blockedCount} selected program(s) lack passing dependency evidence. Conversion will not start.</span>` : ''}
+            ${selectionWarning}
           </div>
           <label class="pp-closure">
             <input type="checkbox" id="pp-include-closure" ${this.includeClosure ? 'checked' : ''} />
@@ -197,7 +223,7 @@ class ProgramPickerView {
             <option value="java" ${this.language === 'java' ? 'selected' : ''}>Java</option>
             <option value="csharp" ${this.language === 'csharp' ? 'selected' : ''}>C#</option>
           </select>
-          <button id="pp-convert" class="pp-convert" ${selectedCount === 0 || blockedCount ? 'disabled' : ''}>
+          <button id="pp-convert" class="pp-convert" ${!canConvert ? 'disabled' : ''}>
             Review conversion command
           </button>
         </div>
@@ -309,7 +335,20 @@ class ProgramPickerView {
   // A selection assessment covers only the requested programs; keep every other program's plan.
   mergeAssessment(assessment) {
     for (const plan of assessment.programs || []) this.dependencyPlans.set(plan.program, plan);
-    this.readiness = { ...assessment, programs: [...this.dependencyPlans.values()] };
+    const programs = [...this.dependencyPlans.values()];
+    const assisted = assessment.assisted || this.readiness?.assisted
+      ? {
+          ...(this.readiness?.assisted || {}),
+          ...(assessment.assisted || {}),
+          programs: programs.map(p => p.assisted).filter(Boolean)
+        }
+      : undefined;
+    this.readiness = {
+      ...(this.readiness || {}),
+      ...assessment,
+      programs,
+      ...(assisted ? { assisted } : {})
+    };
   }
 
   // The selection check is sent with the repository-relative source folder the readiness API
@@ -372,7 +411,7 @@ class ProgramPickerView {
     }
     if (revision !== this.commandRevision) return;
     const selectedPlans = identities.map(id => this.dependencyPlans.get(id));
-    if (!window.ConversionReadiness.allows(this.readiness)) {
+    if (!this.selectionAllowsConversion(identities)) {
       target.innerHTML = `<p class="dep-state dep-state-missing" role="status">${this.escape(this.readiness?.assistedSelectionError
         || 'Conversion will not start: every selected program is blocked or skipped. Each one lists what, where, why and the fix.')}</p>`
         + window.ConversionReadiness.details(this.readiness
@@ -473,8 +512,7 @@ class ProgramPickerView {
         document.getElementById('pp-command').innerHTML = `<p role="alert">${this.escape(error.message)}</p>`;
       } finally {
         this.reviewing = false;
-        convert.disabled = this.selected.size === 0
-          || [...this.selected].some(id => this.dependencyPlans.get(id)?.status !== 'eligible');
+        convert.disabled = !this.selectionAllowsConversion([...this.selected]);
       }
     });
     document.getElementById('pp-refresh-readiness')?.addEventListener('click', async () => {

@@ -114,6 +114,26 @@ public sealed class PartialTreePlanTests : IDisposable
         Assert.DoesNotContain(plan.Warnings, w => w.Contains("COPY "));
     }
 
+    [Fact]
+    public void EnumerateCopybookFiles_KeepsDclgenInSeparateEstateWhenAnotherEstateHasSameStemCpy()
+    {
+        var multiRoot = Path.Combine(_root, "multi-source");
+        Directory.CreateDirectory(Path.Combine(multiRoot, "estate-a", "dcl"));
+        Directory.CreateDirectory(Path.Combine(multiRoot, "estate-b"));
+        File.WriteAllText(Path.Combine(multiRoot, "estate-a", "A.cbl"), "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-a", "ROW.cpy"), "       01 ROW-A PIC X.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-a", "dcl", "ROW.dcl"), "       01 ROW-A-DCL PIC X.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-b", "B.cbl"), "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. B.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-b", "ROW.dcl"), "       01 ROW-B PIC X.\n");
+
+        var discovered = SourceTypeRegistry.EnumerateCopybookFiles(multiRoot)
+            .Select(path => Path.GetRelativePath(multiRoot, path).Replace('\\', '/'))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(["estate-a/ROW.cpy", "estate-b/ROW.dcl"], discovered);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

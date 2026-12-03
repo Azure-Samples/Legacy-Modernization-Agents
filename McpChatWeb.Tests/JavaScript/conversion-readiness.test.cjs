@@ -365,3 +365,31 @@ test('run summary says how many programs were unchanged and skipped', () => {
   const listed = api.runSummary({ ...changed, needsReconversion: ['app/LEAF.cbl', 'app/CALLER.cbl'] });
   assert.match(listed, /Needs re-conversion:<\/strong> app\/LEAF\.cbl — Source changed\.<\/p>/);
 });
+
+test('ProgramPickerView uses selection-specific assisted eligibility for button state and command preview', async () => {
+  const f = fixture(() => reply(assistedReport()));
+  vm.runInContext(readFileSync(join(__dirname, '../../McpChatWeb/wwwroot/program-picker.js'), 'utf8'), f.context);
+  const report = await f.api.read();
+  const view = new f.window.ProgramPickerView('root');
+  view.readiness = report;
+  for (const plan of report.programs) view.dependencyPlans.set(plan.program, plan);
+  const commandBox = { innerHTML: '' };
+  f.document.getElementById = id => id === 'pp-command' ? commandBox : null;
+
+  view.selected = new Set(['app/CALLER.cbl']);
+  assert.equal(view.selectionAllowsConversion([...view.selected]), true, 'assumptions-only selection converts');
+  await view.renderCommand();
+  assert.match(commandBox.innerHTML, /doctor\.sh/);
+
+  view.selected = new Set(['app/CALLER.cbl', 'app/HEAVY.cbl']);
+  assert.equal(view.selectionAllowsConversion([...view.selected]), true, 'mixed selection with skipped program converts');
+  await view.renderCommand();
+  assert.match(commandBox.innerHTML, /doctor\.sh/);
+
+  view.selected = new Set(['app/BROKEN.cbl', 'app/HEAVY.cbl']);
+  assert.equal(view.selectionAllowsConversion([...view.selected]), false, 'blocked/skipped-only selection is rejected even when estate assistedAllowed is true');
+  await view.renderCommand();
+  assert.doesNotMatch(commandBox.innerHTML, /pp-command-box/);
+  assert.match(commandBox.innerHTML, /every selected program is blocked or skipped/);
+});
+

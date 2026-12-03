@@ -6550,19 +6550,27 @@ app.MapDelete("/api/source/files/{fileName}", (string fileName) =>
 				repoRoot = Path.GetFullPath("..");
 		}
 
-		var sanitized = Path.GetFileName(fileName);
-		var targetPath = Path.GetFullPath(Path.Combine(repoRoot, "source", sanitized));
-		var sourceDir = Path.GetFullPath(Path.Combine(repoRoot, "source"));
-
-		if (!targetPath.StartsWith(sourceDir + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-			&& targetPath != sourceDir)
+		if (string.IsNullOrWhiteSpace(fileName)
+			|| fileName is "." or ".."
+			|| fileName.IndexOfAny(['/', '\\']) >= 0
+			|| fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
 			return Results.BadRequest("Invalid path");
 
-		if (!File.Exists(targetPath))
+		var sanitized = Path.GetFileName(fileName);
+		if (!string.Equals(sanitized, fileName, StringComparison.Ordinal))
+			return Results.BadRequest("Invalid path");
+
+		var sourceDir = Path.GetFullPath(Path.Combine(repoRoot, "source"));
+		if (!Directory.Exists(sourceDir))
 			return Results.NotFound("File not found");
 
-		File.Delete(targetPath);
-		return Results.Ok(new { deleted = sanitized });
+		var matchedPath = Directory.EnumerateFiles(sourceDir)
+			.FirstOrDefault(candidate => string.Equals(Path.GetFileName(candidate), sanitized, StringComparison.Ordinal));
+		if (matchedPath is null)
+			return Results.NotFound("File not found");
+
+		File.Delete(matchedPath);
+		return Results.Ok(new { deleted = Path.GetFileName(matchedPath) });
 	}
 	catch (Exception ex)
 	{

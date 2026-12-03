@@ -261,7 +261,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
     [Fact]
     public void Doctor_UsesExplicitPrebuiltCliForFactExtractionAndPruning()
     {
-        var assembly = Path.Join(Root, "build output/CobolToQuarkusMigration.dll");
+        var assembly = Path.Join(Root, "build output", "CobolToQuarkusMigration.dll");
 
         RunDoctor(factsCli: assembly);
 
@@ -269,7 +269,11 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         var facts = dotnetCalls.Where(call => call.Contains("program-facts")).ToList();
         facts.Should().HaveCount(2, "{0}", string.Join(" | ", dotnetCalls.Select(call => string.Join(' ', call))));
         facts.Select(call => call[2]).Should().BeEquivalentTo("extract", "prune-orphans");
-        facts.Should().OnlyContain(call => call[0] == assembly && call[1] == "program-facts");
+        facts.Should().AllSatisfy(call =>
+        {
+            DoctorFixture.ShouldBeSamePath(call[0], assembly);
+            call[1].Should().Be("program-facts");
+        });
     }
 
     [Fact]
@@ -512,7 +516,7 @@ public sealed class DoctorRektDependencyExportTests : IDisposable
         current["originalSourcePath"]!.GetValue<string>().Should().Be(Relative);
         current["exportPath"]!.GetValue<string>().Should().Be(Relative + "-deps.json");
         foreach (var export in exports)
-            DoctorFixture.After(export, "--program").Should().Contain($"/.dependency-input/{Relative}/");
+            DoctorFixture.After(export, "--program").Replace('\\', '/').Should().Contain($"/.dependency-input/{Relative}/");
         return (current, exports);
     }
 

@@ -125,12 +125,17 @@ public static class CopybookMemberContract
             .ToList();
         // A condition's values are part of the copybook: without them neither the owner nor a user can
         // implement the boolean, and a strict model refuses rather than guess them.
-        var conditions = members.Where(m => m.Condition is not null).ToList();
-        if (conditions.Count > 0)
+        var conditionLines = new List<string>();
+        foreach (var member in members)
+        {
+            if (member.Condition is not { } condition) continue;
+            conditionLines.Add(indent + "  " + Cased(member.Name) + ": "
+                + (condition.Owner is { } owner ? Cased(owner) : "the record") + " VALUE " + condition.Values);
+        }
+        if (conditionLines.Count > 0)
         {
             lines.Add(indent + "88 conditions (true when the member holds one of the values; SET … TO TRUE stores the first):");
-            lines.AddRange(conditions.Select(m => indent + "  " + Cased(m.Name) + ": "
-                + (m.Condition!.Value.Owner is { } owner ? Cased(owner) : "the record") + " VALUE " + m.Condition.Value.Values));
+            lines.AddRange(conditionLines);
         }
         return string.Join(Environment.NewLine, lines);
     }

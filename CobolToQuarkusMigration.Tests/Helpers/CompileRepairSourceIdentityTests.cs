@@ -142,7 +142,7 @@ public sealed class CompileRepairSourceIdentityTests : IDisposable
         // One error group fits; both together do not.
         var settings = new AppSettings { AISettings = new AISettings
         {
-            ContextWindowSize = (int)Math.Ceiling((whole - ContextWindowBudget.EstimateTokens(alpha) / 2) / (1 - ContextWindowBudget.SafetyMargin)),
+            ContextWindowSize = (int)Math.Ceiling((whole - ContextWindowBudget.EstimateTokens(alpha) / 2.0) / (1 - ContextWindowBudget.SafetyMargin)),
         } };
         using var client = new RecordingClient { Response = source };
         var agent = CompileRepairAgent.Create(null, client, NullLogger.Instance, "batch-" + Guid.NewGuid().ToString("N"), settings: settings);

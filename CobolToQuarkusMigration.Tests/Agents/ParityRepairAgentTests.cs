@@ -347,7 +347,7 @@ public sealed class ParityRepairAgentTests : IDisposable
         var settings = new AppSettings { AISettings = new AISettings
         {
             ModelId = "compile-model",
-            ContextWindowSize = (int)Math.Ceiling((whole - bodyTokens / 2) / (1 - ContextWindowBudget.SafetyMargin)),
+            ContextWindowSize = (int)Math.Ceiling((whole - bodyTokens / 2.0) / (1 - ContextWindowBudget.SafetyMargin)),
         } };
         using var client = new ScriptedClient(JsonSerializer.Serialize(new Dictionary<string, string>
             { [path] = "public void alpha() {\n    total = 1;\n}" }));
@@ -397,7 +397,7 @@ public sealed class ParityRepairAgentTests : IDisposable
         using var probe = new ScriptedClient("{}");
         await ParityRepairAgent.Create(null, probe, NullLogger.Instance, "probe-model", new AppSettings()).RepairAsync(request);
         var whole = ContextWindowBudget.EstimateTokens(probe.SystemPrompts.Single(), probe.UserPrompts.Single());
-        return (int)Math.Ceiling((whole - paragraphTokens / 2) / (1 - ContextWindowBudget.SafetyMargin));
+        return (int)Math.Ceiling((whole - paragraphTokens / 2.0) / (1 - ContextWindowBudget.SafetyMargin));
     }
 
     // Two missing paragraphs, each a large share of the prompt, in an otherwise small program.

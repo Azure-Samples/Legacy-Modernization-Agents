@@ -239,7 +239,7 @@ public static class PartialTreePlan
             var matches = SourceTypeRegistry.PreferCpyOverDcl(Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
                 .Where(p => SourceTypeRegistry.IsCopybook(p)
                     && Path.GetFileNameWithoutExtension(p).Equals(name, StringComparison.OrdinalIgnoreCase)
-                    && !Path.GetRelativePath(root, p).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.'))))
+                    && !Path.GetRelativePath(root, p).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.'))), root)
                 .ToArray();
             if (matches.Length != 1 || active.Contains(matches[0]))
             {

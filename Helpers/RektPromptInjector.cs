@@ -36,6 +36,7 @@ public static class RektPromptInjector
         {
             if (verifiedDraftContext)
                 throw new InvalidDataException("Required draft COPY context cannot be loaded without a verified repository root.");
+            AppendAssistedAssumptions(sb, fileName, targetLanguage, logger);
             logger?.LogWarning("[RektPromptInjector] Could not find repo root (no REPO_ROOT, no doctor.sh above {Base} or the working directory)", repoRoot);
             return;
         }
@@ -296,15 +297,6 @@ public static class RektPromptInjector
                     fileName, ex.Message);
             }
 
-            // Assisted runs: the program's explicit assumptions and boundary methods. Not optional,
-            // so a failure stops this conversion instead of letting the model guess the behaviour.
-            var assumptionBlock = AssistedConversionScope.PromptBlock(fileName, targetLanguage);
-            if (assumptionBlock.Length > 0)
-            {
-                sb.Append(assumptionBlock);
-                logger?.LogInformation("[RektPromptInjector] Injected assisted assumptions for {File}", fileName);
-            }
-
             // JCL runs programs, so a copybook sharing a program's name must not be handed its
             // batch contract.
             if (JclBatchProgramsHolder.Enabled && !SourceTypeRegistry.IsCopybook(Path.GetFileName(fileName)))
@@ -335,6 +327,25 @@ public static class RektPromptInjector
             // throws here produces nothing at all. No failure in assembling context is worth
             // ending a run that would otherwise succeed, so the type is not narrowed.
             logger?.LogDebug("[RektPromptInjector] Could not locate repo root for {File}: {Msg}", fileName, ex.Message);
+        }
+
+        // Assisted runs: the program's explicit assumptions and boundary methods. Kept outside the
+        // additive-context catch so optional context failures cannot skip it and assumption errors
+        // stop this conversion instead of letting the model guess the behaviour.
+        AppendAssistedAssumptions(sb, runtimeProgram ?? fileName, targetLanguage, logger);
+    }
+
+    private static void AppendAssistedAssumptions(
+        StringBuilder sb,
+        string programIdentity,
+        string targetLanguage,
+        ILogger? logger)
+    {
+        var assumptionBlock = AssistedConversionScope.PromptBlock(programIdentity, targetLanguage);
+        if (assumptionBlock.Length > 0)
+        {
+            sb.Append(assumptionBlock);
+            logger?.LogInformation("[RektPromptInjector] Injected assisted assumptions for {File}", programIdentity);
         }
     }
     /// <summary>

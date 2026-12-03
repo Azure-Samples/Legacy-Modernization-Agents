@@ -204,7 +204,7 @@ public sealed class GraphIngestion(IGraphTarget target, TextWriter log)
             .ToList();
         var programs = sources.Where(path => Suffix(path) is ".cbl" or ".cob").Order(StringComparer.Ordinal);
         var copybooks = CobolToQuarkusMigration.Helpers.SourceTypeRegistry.PreferCpyOverDcl(
-            sources.Where(path => Suffix(path) is ".cpy" or ".dcl")).Order(StringComparer.Ordinal);
+            sources.Where(path => Suffix(path) is ".cpy" or ".dcl"), sourceDir).Order(StringComparer.Ordinal);
 
         var fileNodes = new List<Dictionary<string, object?>>();
         foreach (var file in programs.Concat(copybooks))

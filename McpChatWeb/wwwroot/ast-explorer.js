@@ -378,7 +378,7 @@ class ASTExplorer {
     } catch (e) {
       if (revision !== this.viewRevision) return;
       console.error('Structure load error:', e);
-      graphEl.innerHTML = `<div class="ast-error">Error: ${e.message}</div>`;
+      graphEl.innerHTML = `<div class="ast-error">Error: ${this._escHtml(e?.message || String(e))}</div>`;
     }
   }
 
@@ -570,7 +570,7 @@ class ASTExplorer {
       this._renderSource(data, startLine, endLine, label);
     } catch (e) {
       if (revision !== this.viewRevision) return;
-      sourceEl.innerHTML = `<div class="source-error">Error loading source: ${e.message}</div>`;
+      sourceEl.innerHTML = `<div class="source-error">Error loading source: ${this._escHtml(e?.message || String(e))}</div>`;
     }
   }
 
@@ -607,7 +607,7 @@ class ASTExplorer {
       this._renderSource(data, foundLine, foundLine, label || baseName);
     } catch (e) {
       if (revision !== this.viewRevision) return;
-      sourceEl.innerHTML = `<div class="source-error">Error: ${e.message}</div>`;
+      sourceEl.innerHTML = `<div class="source-error">Error: ${this._escHtml(e?.message || String(e))}</div>`;
     }
   }
 
@@ -713,7 +713,7 @@ class ASTExplorer {
       inspectorEl.innerHTML = html;
     } catch (e) {
       if (revision !== this.viewRevision) return;
-      inspectorEl.innerHTML = `<div class="inspector-error">Error: ${e.message}</div>`;
+      inspectorEl.innerHTML = `<div class="inspector-error">Error: ${this._escHtml(e?.message || String(e))}</div>`;
     }
   }
 
@@ -759,7 +759,7 @@ class ASTExplorer {
       if (!resp.ok) { container.innerHTML = `<div class="ast-empty">No ${mode.toUpperCase()} data for ${this._escHtml(fileName)}</div>`; return; }
       const ct = resp.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
-        container.innerHTML = `<div class="ast-empty">Endpoint ${endpoint} returned non-JSON (${ct || 'unknown'}).</div>`;
+        container.innerHTML = `<div class="ast-empty">Endpoint ${this._escHtml(endpoint)} returned non-JSON (${this._escHtml(ct || 'unknown')}).</div>`;
         return;
       }
       const graphData = await resp.json();
@@ -767,7 +767,7 @@ class ASTExplorer {
       this.renderVisNetwork(graphData, container);
     } catch (e) {
       if (revision === this.viewRevision)
-        container.innerHTML = `<div class="ast-error">Error: ${e.message}</div>`;
+        container.innerHTML = `<div class="ast-error">Error: ${this._escHtml(e?.message || String(e))}</div>`;
     }
   }
 
@@ -938,7 +938,12 @@ class ASTExplorer {
     return text.length > 60 ? text.substring(0, 57) + '...' : text || node.nodeType;
   }
 
-  _escHtml(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  _escHtml(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
   // Output lands inside a single-quoted JS string inside an HTML attribute, so it needs both
   // escapings. Backslash must come first: doing it later would re-escape the escapes added
   // below, and leaving it out lets a name ending in a backslash close the string early.

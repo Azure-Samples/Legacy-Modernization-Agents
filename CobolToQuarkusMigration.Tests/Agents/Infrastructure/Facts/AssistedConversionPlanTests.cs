@@ -426,7 +426,7 @@ public sealed class AssistedConversionPlanTests : IDisposable
     }
 
     [Fact]
-    public void PromptAndScaffoldNameTheBoundaryMethodsAndTheAssumptionTag()
+    public async Task PromptAndScaffoldNameTheBoundaryMethodsAndTheAssumptionTag()
     {
         var start = Assume(AssumptionKinds.PlatformOperation, "cics:START", 9) with
         {
@@ -459,6 +459,18 @@ public sealed class AssistedConversionPlanTests : IDisposable
             csharp.ToString().Should().Contain("public interface IAPlatformBoundary")
                 .And.Contain("// ASSUMPTION: behaviour unknown:").And.Contain("int CicsStart(params object[] operands);");
             AssistedConversionScope.Accepts!("anything").Should().BeFalse();
+
+            var injected = new StringBuilder();
+            await RektPromptInjector.InjectAsync(
+                injected,
+                targetLanguage: "InvalidLanguageThatFailsNamespacePolicy",
+                fileName: "A.cbl",
+                agentName: "JavaConverter",
+                runId: null,
+                sourceDirectory: SourceRoot,
+                repositoryRoot: _root);
+            injected.ToString().Should().Contain("call IAPlatformBoundary")
+                .And.Contain("LOG is not converted in this run (blocked). Call it through ILogService.");
         }
         finally
         {

@@ -495,7 +495,9 @@ public sealed partial class AiLoopReader
         }
         catch (IOException ex)
         {
-            _logger.LogWarning("Could not read metrics {Path}: {Message}", path, ex.Message);
+            var safePath = path.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
+            var safeMessage = ex.Message.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
+            _logger.LogWarning("Could not read metrics {Path}: {Message}", safePath, safeMessage);
         }
         return new(list, unreadable, invalidTimestamps);
     }

@@ -110,9 +110,10 @@ public static class EstateEndpoints
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
                                        or InvalidDataException or ArgumentException or Neo4jException or ObjectDisposedException)
             {
+                var safeScanRunId = scanRunId.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
                 (loggerFactory?.CreateLogger("SnapshotDraftAssessment")
                     ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance)
-                    .LogWarning(ex, "Cannot bind selected REKT snapshot {ScanRunId} for draft assessment", scanRunId);
+                    .LogWarning(ex, "Cannot bind selected REKT snapshot {ScanRunId} for draft assessment", safeScanRunId);
                 return Unavailable($"Selected-snapshot evidence binding failed: {ex.Message}");
             }
         }

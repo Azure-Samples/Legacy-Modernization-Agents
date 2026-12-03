@@ -184,7 +184,6 @@ internal sealed partial class Parser
             ExpectPeriod("SECTION header");
         }
 
-        var files = new List<FileDescription>();
         var errors = new List<ErrorNode>();
         var execs = new List<ExecStatement>();
         var roots = new List<EntryBuilder>();

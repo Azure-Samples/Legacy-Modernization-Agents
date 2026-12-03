@@ -106,10 +106,10 @@ public sealed partial class DependencyEvidenceGate
                 if (inventory is not null) return $"participant {relative} inventory differs";
                 continue;
             }
-            if (mode != "inventory" || inventory is null)
+            if (mode != "inventory" || inventory is not { } inventoryValue)
                 return $"participant {relative} inventory differs";
             string ComputeInventorySha() =>
-                Sha256(Encoding.UTF8.GetBytes(PyJson.Dumps(PyJson.Parse(inventory.Value.GetRawText()), sortKeys: true)));
+                Sha256(Encoding.UTF8.GetBytes(PyJson.Dumps(PyJson.Parse(inventoryValue.GetRawText()), sortKeys: true)));
             var inventorySha = VerificationCache.Current is { } cache
                 ? cache.GetOrAddInventoryHash($"{Path.GetFullPath(factsDirectory)}\0{relative}\0{sourceHash}", ComputeInventorySha)
                 : ComputeInventorySha();
