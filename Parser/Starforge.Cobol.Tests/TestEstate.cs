@@ -15,14 +15,14 @@ internal sealed class TestEstate : IDisposable
 
     public string Write(string relativePath, params string[] lines)
     {
-        var full = Path.Combine(Root, relativePath);
+        var full = Path.GetFullPath(Path.Combine(Root, relativePath));
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         File.WriteAllText(full, string.Join("\n", lines) + "\n");
         return full;
     }
 
     public CompilationResult Process(string relativePath, bool? debuggingMode = null)
-        => new CobolFrontEnd(new FrontEndOptions(new[] { Root }, debuggingMode)).Process(Path.Combine(Root, relativePath));
+        => new CobolFrontEnd(new FrontEndOptions(new[] { Root }, debuggingMode)).Process(Path.GetFullPath(Path.Combine(Root, relativePath)));
 
     public CompilationResult Program(params string[] lines)
     {
