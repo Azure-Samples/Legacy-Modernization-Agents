@@ -1,6 +1,6 @@
 # Portal
 
-**Last updated**: 2026-12-02
+**Last updated**: 2026-12-03
 
 `./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028 by default. Port precedence is explicit `MCP_WEB_PORT` first, then `ASPNETCORE_URLS` / `ASPNETCORE_HTTP_PORTS`, then `http://localhost:5028`. Related deep dives: [Estate Mission Control and the AI Loop](estate-mission-control.md), [Ask the Report](ask-the-report.md), [Dependency Health and Semantic Flow Explorer](dependency-health-and-flow-explorer.md).
 
@@ -209,7 +209,7 @@ Add `--dry-run` to see what would be converted without calling a model. Running 
 
 ## Portal demo
 
-The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what the agents did, and what the parser saw. The three demos below use the public Bank-of-Z sample.
+The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what the agents did, and what the parser saw. The Bank-of-Z demos use the public Bank-of-Z sample, and the Teach-the-parser demo uses a small synthetic COBOL estate (`SYNINC1`, `SYNINC2`, `SYNLOG1`).
 
 ### Estate Mission Control: Bank-of-Z
 
@@ -254,6 +254,19 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 > - **Why it matters:** check for parse gaps before you convert. A statement missing from the AST was not parsed, so structure-based evidence (call graphs, readiness checks, structural context) cannot account for it. The conversion prompt still carries the source text, so a gap is a verification risk rather than proof the model never saw the line.
 >
 > See [AST Explorer](#ast-explorer).
+
+### Teach the parser: rekt-full to portal
+
+![Teach the parser end-to-end walkthrough from rekt-full to the portal](images/teach-the-parser-demo.gif)
+
+> [!NOTE]
+> **What you are seeing:** an end-to-end walkthrough on a synthetic COBOL estate (`SYNINC1`, `SYNINC2`, `SYNLOG1`) containing site-specific dialect syntax (`SITELOG`, library includes).
+>
+> - **`./doctor.sh rekt-full`:** Starforge detects unread site words, builds a masked seven-line excerpt (`W1`, `W2`, `'...'` with comments and literals stripped), asks once for estate/endpoint consent, queries your configured AI model, and verifies each candidate rule across the entire estate (`Fixes 2 of 2 place(s). Nothing else changed.`) before saving it to `Config/starforge-dialect.local.json`, re-parsing to `Full` and loading Neo4j.
+> - **🔁 AI Loop (`Parser` filter):** inspects the recorded **Teach parser** session (masked excerpt sent, AI classification, estate-wide verification result and token count) beside the **Starforge parser** scan.
+> - **🛰 Estate Mission Control & 🌳 AST Explorer:** shows `SYNINC1` and `SYNINC2` calling `SYNLOG1` with assisted readiness (`// ASSUMPTION:` boundary tagged for unknown site verb runtime behavior) and inspects the newly parsed `STMT SITELOG` node in the Raw AST view.
+>
+> See [Teach the parser](teach-the-parser.md).
 
 ### Converted Bank-of-Z: 80s terminal and side-by-side code
 

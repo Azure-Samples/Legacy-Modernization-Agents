@@ -1,6 +1,8 @@
 # Teach the parser
 
-**Last updated**: 2026-12-02
+**Last updated**: 2026-12-03
+
+![Teach the parser: ./doctor.sh rekt-full, dialect teaching, AI Loop, Estate Mission Control and AST Explorer](images/teach-the-parser-demo.gif)
 
 Sites add their own words to COBOL: a preprocessor include such as `+INCLUDE`, a legacy
 statement without a closing keyword (`EXAMINE`, `EXHIBIT`, `TRANSFORM`, `NOTE`), or a site

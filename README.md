@@ -28,6 +28,10 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 >
 > See [AST Explorer](docs/portal.md#ast-explorer).
 
+![Teach the parser: ./doctor.sh rekt-full, dialect teaching, AI Loop, Estate Mission Control and AST Explorer](docs/images/teach-the-parser-demo.gif)
+
+*Teach the parser (`./doctor.sh rekt-full` → `teach-parser` → `./doctor.sh portal`): when an estate contains site-specific COBOL syntax, Starforge masks site names (`W1`, `W2`, …), asks your configured AI endpoint, verifies the candidate rule across the whole estate, re-parses to `Full`, loads Neo4j, and records the full audit trail in the AI Loop, Estate Mission Control and AST Explorer.*
+
 ![Converted Bank-of-Z running in a 3270-style terminal, then COBOL and Java side by side](docs/images/bank-of-z-80s-terminal-and-code.gif)
 
 *The Bank-of-Z COBOL/CICS programs converted to Java Spring Boot and running, mapped 1:1 so each COBOL step can be traced to its Java equivalent.*
@@ -67,16 +71,26 @@ On Windows, `doctor.sh` runs in Git Bash or WSL2; see [Windows](docs/getting-sta
 ### Step by step
 
 ```mermaid
-flowchart LR
-    A["./doctor.sh setup<br/>Azure OpenAI or GitHub Copilot"] --> B["Copy COBOL, copybooks,<br/>BMS, JCL into source/"]
-    B --> C["./doctor.sh rekt-full<br/>parse + load graph<br/><i>no model</i>"]
-    C --> D["./doctor.sh portal<br/>explore the code"]
-    D --> E["Pick programs<br/>Estate Mission Control /<br/>Convert Programs"]
-    E --> R["./doctor.sh reverse-eng<br/>business logic report"]
-    R --> F["Optional: edit<br/>Agents/Prompts/*.md"]
-    F --> G["./doctor.sh convert-only<br/>or ./doctor.sh run"]
-    G --> H["output/csharp or output/java<br/>review in the AI Loop"]
+flowchart TD
+    A["1. ./doctor.sh setup<br/>Azure OpenAI or GitHub Copilot"]:::core --> B["2. Copy COBOL, copybooks,<br/>BMS, JCL into source/"]:::core
+    B --> C["3. ./doctor.sh rekt-full<br/>parse + load graph · no model"]:::core
+    C -->|"all programs read"| D["4. ./doctor.sh portal<br/>explore estate & readiness"]:::core
+    C -.->|"if site syntax unread"| T["3b. Optional: ./doctor.sh teach-parser<br/>teach site COBOL words + re-parse"]:::opt
+    T -.-> D
+    D --> E["5. Pick programs<br/>Estate Mission Control / Convert Programs"]:::core
+    E --> F["7. Highly recommended: tune prompts<br/>Prompt Studio in portal or Agents/Prompts/*.md"]:::rec
+    E -.->|"standalone report"| R["6. Optional: ./doctor.sh reverse-eng<br/>business logic report"]:::opt
+    R -.-> F
+    F --> G["8. ./doctor.sh convert-only or ./doctor.sh run<br/>recommended: run with Copilot CLI"]:::core
+    G --> H(["output/csharp or output/java<br/>review in the AI Loop"]):::done
+
+    classDef core fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#0f172a
+    classDef rec fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#0f172a
+    classDef opt fill:#fef3c7,stroke:#d97706,stroke-width:2px,stroke-dasharray: 5 3,color:#0f172a
+    classDef done fill:#f1f5f9,stroke:#475569,stroke-width:2px,color:#0f172a
 ```
+
+**Flow color key:** 🟦 **Blue (solid)** — Core required flow · 🟩 **Green (solid)** — Highly recommended before converting · 🟨 **Amber (dashed)** — Optional (run when needed).
 
 Run every command from the repository root. **Always use `./doctor.sh`, not `dotnet run`**: it checks prerequisites and starts the containers each step needs.
 
@@ -139,6 +153,16 @@ No settings are needed to understand an estate. Each estate's CICS definitions (
 
 Unchanged programs are skipped as `(cached)`, so a rerun after a small change takes minutes. Add any missing copybooks to `source/` and run `rekt-full` again before converting. See [Parse first: rekt-full](docs/doctor-commands.md#parse-first-rekt-full).
 
+#### 3b. Optional: teach site-specific COBOL syntax (`./doctor.sh teach-parser`)
+
+```bash
+./doctor.sh teach-parser report       # preview unread site-specific words (sends nothing)
+./doctor.sh teach-parser              # teach rules automatically after one-time estate consent
+./doctor.sh teach-parser --review     # review and approve each proposed rule step by step
+```
+
+Skip this step if `rekt-full` already read your programs as `Full` (the bundled `quickstart`, Bank-of-Z and CardDemo samples need no taught rules). If your estate uses site-specific macros, library includes or custom precompiler verbs that leave programs `Partial`, `rekt-full` offers to run `teach-parser` before loading Neo4j—or you can run `./doctor.sh teach-parser` at any time. Starforge masks site identifiers (`W1`, `W2`, …), asks your configured AI endpoint, verifies each candidate rule across the entire estate, saves passing rules locally in `Config/starforge-dialect.local.json`, and re-parses. See the [demo recording above](#portal-demo) and [Teach the parser](docs/teach-the-parser.md).
+
 #### 4. Explore the code in the portal
 
 ```bash
@@ -153,14 +177,14 @@ Unchanged programs are skipped as `(cached)`, so a rerun after a small change ta
 - **Convert Programs**: tick programs and copy the generated `convert-only` command.
 - **Terminal**: `./doctor.sh estate` prints the wave plan; `./doctor.sh estate C01` prints one cluster and its command.
 
-#### 6. Reverse engineer the business logic
+#### 6. Optional: reverse engineer the business logic
 
 ```bash
 ./doctor.sh reverse-eng                              # every program in source/
 ./doctor.sh reverse-eng --program ORDMAIN.cbl,ORDDATE.cbl   # only the selected programs
 ```
 
-**This is the step that explains the estate.** `CobolAnalyzerAgent` and `BusinessLogicExtractorAgent` read each program and write `output/reverse-engineering-details.md`: the business purpose, use cases, business rules and a glossary, with technical details per program. Nothing is converted. The results are also saved to `Data/migration.db`, so you can:
+**This optional standalone step explains the estate before you convert** (`./doctor.sh run` runs it automatically as part of a full migration). `CobolAnalyzerAgent` and `BusinessLogicExtractorAgent` read each program and write `output/reverse-engineering-details.md`: the business purpose, use cases, business rules and a glossary, with technical details per program. Nothing is converted. The results are also saved to `Data/migration.db`, so you can:
 
 - read them in the portal (each run card has **🔬 RE Results**) and ask questions with **Ask the Report**;
 - reuse them in a later conversion: `./doctor.sh convert-only` asks whether to load the saved results from the last reverse-engineering run over the same source folder (answer **Y**).
@@ -169,9 +193,15 @@ Before any model call, the run reads the Starforge parser evidence in `output/re
 
 Reusing them is off by default, because converters given only a summary tend to skip paragraphs; the COBOL source and the REKT facts always take precedence over the report. See [Reverse engineering reports](docs/REVERSE_ENGINEERING_ARCHITECTURE.md#reverse-engineering-reports) and [Business logic persistence](docs/doctor-commands.md#business-logic-persistence-and---reuse-re).
 
-#### 7. Optional: tune the agent prompts
+#### 7. Tune the agent prompts (highly recommended)
 
-Each agent's instructions are a Markdown file in `Agents/Prompts/`. Edit them to change the output, for example to add Domain-Driven Design patterns or a naming convention, or use **Prompt Studio** in the portal to generate, AI-enhance and score them.
+> [!IMPORTANT]
+> **Editing the prompts before converting is highly recommended.** Default prompts produce clean baseline Java or C#, but tuning them to your target architecture—package/namespace structure, Domain-Driven Design conventions, naming rules, logging, persistence and error handling—substantially improves first-pass output and reduces manual rework.
+
+Each agent's instructions live in `Agents/Prompts/*.md`. You can customize them in two ways:
+
+- **Prompt Studio in the portal (`./doctor.sh portal`)**: open **Prompt Studio** to inspect, edit, AI-enhance and quality-score each agent prompt interactively before launching a run.
+- **Direct Markdown edits**: edit `Agents/Prompts/*.md` in your editor or with GitHub Copilot.
 
 | Agent | Prompt file |
 |---|---|
@@ -184,6 +214,9 @@ Each agent's instructions are a Markdown file in `Agents/Prompts/`. Edit them to
 Keep the `## SECTION:` headings and placeholders such as `{{CodebaseProfile}}`; they are filled in at run time. See [Customizing agent behavior](docs/customizing-agent-prompts.md).
 
 #### 8. Convert
+
+> [!TIP]
+> **Recommended: run `./doctor.sh convert-only` or `./doctor.sh run` through GitHub Copilot CLI (`copilot`).** Launching conversion inside an interactive Copilot CLI session gives you live supervision and control—if a preflight check blocks a program, a provider rate-limits or times out, or a compile/parity gate flags a gap, Copilot can inspect `assisted-conversion-plan.md`, `compile-status.json`, `conversion-parity.json` and `Logs/`, explain what happened, and help adjust prompts or rerun targeted slices without losing context.
 
 ```bash
 # The whole estate in source/
@@ -227,17 +260,25 @@ Copybooks are always carried in by the programs that COPY them. Output goes to `
 
 ## doctor.sh commands
 
-Which command to run first:
+Which command to run first (**blue** = core, **green** = highly recommended, **amber dashed** = optional):
 
 ```mermaid
 flowchart TD
-    S["./doctor.sh setup<br/>AI provider and passwords"] --> SRC["Copy COBOL, copybooks, JCL<br/>into source/"]
-    SRC --> REKT["./doctor.sh rekt-full<br/>parse and load the graph · no model"]
-    REKT --> P["./doctor.sh portal<br/>explore, pick programs"]
-    P --> RE["./doctor.sh reverse-eng<br/>business logic report"]
-    RE --> C["./doctor.sh convert-only<br/>convert, optionally reusing the report"]
-    REKT -.->|"all in one"| RUN["./doctor.sh run<br/>reverse-eng + convert + portal"]
-    REKT -.->|"no model"| EST["./doctor.sh estate / jcl"]
+    S["./doctor.sh setup<br/>AI provider and passwords"]:::core --> SRC["Copy COBOL, copybooks, JCL<br/>into source/"]:::core
+    SRC --> REKT["./doctor.sh rekt-full<br/>parse and load the graph · no model"]:::core
+    REKT --> P["./doctor.sh portal<br/>explore, pick programs"]:::core
+    REKT -.->|"unread site words"| TP["Optional: ./doctor.sh teach-parser<br/>teach site COBOL words + re-parse"]:::opt
+    TP -.-> P
+    P --> PS["Highly recommended: Prompt Studio<br/>or edit Agents/Prompts/*.md"]:::rec
+    P -.->|"standalone report"| RE["Optional: ./doctor.sh reverse-eng<br/>business logic report"]:::opt
+    RE -.-> PS
+    PS --> C["./doctor.sh convert-only<br/>tip: run with Copilot CLI"]:::core
+    PS -->|"all in one"| RUN["./doctor.sh run<br/>reverse-eng + convert + portal<br/>tip: run with Copilot CLI"]:::core
+    REKT -.->|"no model"| EST["Optional: ./doctor.sh estate / jcl"]:::opt
+
+    classDef core fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#0f172a
+    classDef rec fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#0f172a
+    classDef opt fill:#fef3c7,stroke:#d97706,stroke-width:2px,stroke-dasharray: 5 3,color:#0f172a
 ```
 
 | Command | What it does | Calls a model? |
@@ -245,12 +286,13 @@ flowchart TD
 | `./doctor.sh` | Health check: verifies prerequisites and configuration | No |
 | `./doctor.sh setup` | Interactive setup wizard: AI provider, credentials, models and local services | No (only lists models) |
 | `./doctor.sh rekt-full` | Parses COBOL with Starforge, extracts JCL facts and loads both into Neo4j. Run before converting | No |
-| `./doctor.sh portal` | Launches the web portal only (http://localhost:5028) | Only for chat |
+| `./doctor.sh teach-parser` | *(Optional)* Teaches Starforge site-specific COBOL words/macros using masked excerpts and estate-wide verification (`report`, `--review`, `list`, `remove`, `share`) | Only `teach-parser` / `run` |
+| `./doctor.sh portal` | Launches the web portal only (http://localhost:5028), including Estate Mission Control and **Prompt Studio** | Only for chat / Prompt Studio |
 | `./doctor.sh estate [C01]` | Slices and migration waves from the source alone; with a cluster ID, its `convert-only` command | No |
 | `./doctor.sh jcl` | Jobs from the JCL alone: what each job still needs | No |
-| **`./doctor.sh reverse-eng`** | **Reverse engineering**: business purpose, use cases, rules and glossary per program in `output/reverse-engineering-details.md`, saved to the database for the portal and for reuse in conversion; launches the portal. Accepts `--program` | Yes |
-| `./doctor.sh convert-only` | Conversion only (`--program`, `--job`, `--include-callees`, `--dry-run`, `--java-framework Spring`) | Yes |
-| `./doctor.sh run` | Full migration: reverse engineering → convert → launch portal | Yes |
+| **`./doctor.sh reverse-eng`** | *(Optional)* **Reverse engineering**: business purpose, use cases, rules and glossary per program in `output/reverse-engineering-details.md`, saved to the database for the portal and for reuse in conversion; launches the portal. Accepts `--program` | Yes |
+| `./doctor.sh convert-only` | Conversion only (`--program`, `--job`, `--include-callees`, `--dry-run`, `--java-framework Spring`). Recommended to run via Copilot CLI | Yes |
+| `./doctor.sh run` | Full migration: reverse engineering → convert → launch portal. Recommended to run via Copilot CLI | Yes |
 
 See [doctor.sh command reference](docs/doctor-commands.md) for every option: interactive prompts, speed profiles, parallel parsing, several estates in one `source/`, JCL, partial conversion and `--reuse-re`.
 
@@ -371,7 +413,7 @@ See [Architecture](docs/architecture.md) for agent inputs and outputs, storage a
 
 ### Teach the parser flowchart
 
-Starforge does not guess what a site's own COBOL words mean (`++INCLUDE`, a precompiler statement). Programs that use one stay **Partial**. Teach the parser asks **your own AI endpoint** what such a word is, but Starforge writes the rule itself, checks it against the whole estate and keeps it only if it passes. The AI never edits the parser or your code, and rules stay on your machine.
+Starforge does not guess what a site's own COBOL words mean (for example a custom `SITELOG` verb or site `EXEC` block). Programs that use one stay **Partial**. Teach the parser asks **your own AI endpoint** what such a word is, then Starforge writes the rule itself, checks it against the whole estate and keeps it only if it passes ([watch the recording](#portal-demo)). The AI never edits the parser or your code, and rules stay on your machine.
 
 ```mermaid
 flowchart TD
@@ -456,22 +498,29 @@ Commands, what is sent and returned, the check, cost, undo and troubleshooting: 
 
 ### Docker containers
 
-`docker-compose.yml` defines two services. Only Neo4j is needed; the portal normally runs on the host. The model, the parser and the CLI never run in a container.
+Docker is required **only for Neo4j** (`cobol-migration-neo4j`), which stores the Starforge AST/CFG/JCL graph and per-run dependency graphs. Starforge (`Parser/`), `./doctor.sh`, the migration agents and `./doctor.sh portal` all run natively on your host machine by default—there is no parser, Java or Python container.
 
-| Container (default name) | Purpose | Ports (host → container) | Volumes / mounts | Started by |
-|---|---|---|---|---|
-| `cobol-migration-neo4j` (service `neo4j`, image `neo4j:5.15.0` with APOC and Graph Data Science) | The single graph database. Holds the REKT graph (parse trees, control flow, data layout, JCL facts) written by `graph-ingest`, and the dependency graph (CALL, COPY, file and SQL edges) written during a conversion. The portal's graph tabs, the AST Explorer and the conversion's REKT context read from it. | `127.0.0.1:7474` → `7474` (HTTP, Neo4j Browser), `127.0.0.1:7687` → `7687` (Bolt) | Volumes `graph_data` → `/data`, `graph_logs` → `/logs`, `graph_import` → `/var/lib/neo4j/import` | `./doctor.sh rekt-full` and `rekt-ingest` (start it and wait until it is healthy), or `docker compose up -d neo4j` (see below). `./doctor.sh setup` only pulls the image. |
-| `cobol-migration-portal` (service `portal`) | Optional containerized portal, built from the root `Dockerfile` (.NET 10 CLI + `McpChatWeb`). It reaches Neo4j as `bolt://neo4j:7687` on the compose network. | `5028` → `5028` | Binds `Data/`, `Logs/`, `Config/`, `source/` and `output/` under `/app` (they must exist); `REPO_ROOT=/app` points the portal and the CLI at them | `docker compose up -d portal` only. |
+`docker-compose.yml` defines two services (plus `.devcontainer/` for optional VS Code Dev Container development):
 
-- **Portal without a container:** `./doctor.sh portal` runs the portal on the host at http://localhost:5028. This is the default way to run it.
-- **Volume names:** Docker prefixes volumes with the compose project name, which is the checkout folder name, for example `<folder>_graph_data`.
+| Container / environment | Role | Required? | Ports (host → container) | Volumes / mounts | How it is started |
+|---|---|---|---|---|---|
+| **`cobol-migration-neo4j`** (`neo4j:5.15.0` + APOC + Graph Data Science) | **Graph database.** Stores both the Starforge AST/CFG/data/JCL graph written by `./doctor.sh rekt-full` (`graph-ingest`) and the per-run migration dependency graph written during conversion, isolated by run-scoped UIDs. Read by the AST Explorer, Dependency Graph tab, Portal Chat, MCP (`get_ast_cfg_graph`) and conversion REKT context. | **Yes** for `rekt-full`, AST Explorer and Neo4j graph views (Estate Mission Control, `rekt-parse`, `estate` and `jcl` work without it) | `127.0.0.1:7474` → `7474` (HTTP Browser), `127.0.0.1:7687` → `7687` (Bolt) | Named volumes `graph_data` → `/data`, `graph_logs` → `/logs`, `graph_import` → `/var/lib/neo4j/import`; `tmpfs` at `/var/lib/neo4j/run` | Automatically by `./doctor.sh rekt-full` / `rekt-ingest`, or manually via `docker compose up -d neo4j`. `./doctor.sh setup` pre-pulls the image. |
+| **`cobol-migration-portal`** (built from root `Dockerfile`: `aspnet:10.0` + `/app/web` + `/app/cli`) | **Optional containerized web portal + MCP host.** Serves `McpChatWeb` (`Estate Mission Control`, `AST Explorer`, `AI Loop`, `Token usage`, `Prompt Studio`, `Chat with your service`, `Ask the Report`) and the embedded MCP server without installing the .NET runtime on a shared VM or demo host, reaching Neo4j at `bolt://neo4j:7687`. | **Optional** (`./doctor.sh portal` runs the exact same portal natively on the host by default) | `5028` → `5028` | Bind-mounts `Data/`, `Logs/`, `Config/`, `source/`, `output/`, `Agents/Prompts/` and `contracts/` under `/app` (`REPO_ROOT=/app`); ships `tools/system-copybooks/` inside the image | `docker compose up -d portal` (after `./doctor.sh setup` creates `Data/`, `Logs/` and `Config/`). |
+| **`.devcontainer/`** (separate from `docker-compose.yml`) | **Optional VS Code Dev Container.** Full workstation container with .NET 10 SDK, Java + Maven, Node.js, Azure CLI, GitHub CLI and Docker-in-Docker. | **Optional** | Forwarded by VS Code | Mounts the repository workspace | VS Code **Reopen in Container** (see [.devcontainer/README.md](.devcontainer/README.md)). |
+
+- **Host vs `portal` container:** `./doctor.sh portal` on the host is the default workflow because host runs have direct access to your `.NET 10 SDK` (`dotnet build` compile gate), `Java + Maven` (`mvn compile` gate) and interactive `az login` / `copilot login` credentials. The `cobol-migration-portal` image uses the lightweight `mcr.microsoft.com/dotnet/aspnet:10.0` runtime (no SDK or JDK/Maven), making it well suited for hosting the read/explore/Prompt Studio/Chat/MCP portal over already-scanned `source/` and `output/` folders or API-key-authenticated runs.
+- **Volume names:** Docker prefixes volumes with the compose project name (the checkout folder name, for example `<folder>_graph_data`).
 - **Password:** `NEO4J_PASSWORD` in `Config/ai-config.local.env` is required. Neo4j stores the password in `graph_data` on first start and ignores later changes; `./doctor.sh` reports a mismatch.
-- **Starting Neo4j yourself:** `docker compose` does not read `Config/ai-config.local.env`, so load it first: `set -a; source Config/ai-config.local.env; set +a; docker compose up -d neo4j`. `doctor.sh` does this for you.
-- **Who needs Neo4j running:** `run`, `convert-only` and `reverse-eng` use Neo4j when it is reachable but do not start it; without it they continue with SQLite only. Without it the portal shows the Neo4j dot red, and the AST Explorer cannot load files because it reads them from Neo4j.
-- **Package feed for the portal image:** the image build restores from nuget.org. If your network blocks it or you must use a company feed or proxy, put a `NuGet.Config` with that feed in the checkout root; the build then restores only from its feeds. The file is git-ignored, so the feed address stays on your machine.
-- **Status:** `./doctor.sh rekt-status` shows Neo4j, graph and parse output status; `docker compose ps` lists the containers.
-- **No parser, Java or Python container.** COBOL is parsed by Starforge (`Parser/`), a .NET project that runs on the host. The old `cobol-rekt` container from earlier versions is no longer used; if a stopped one is still listed by `docker ps -a`, remove it with `docker rm <name>`.
-- **Dev container:** `.devcontainer/` is a separate VS Code development environment (.NET 10, Node, Azure CLI, GitHub CLI, Docker-in-Docker) that runs the services above inside it. See [.devcontainer/README.md](.devcontainer/README.md).
+- **Starting containers directly with `docker compose`:** `docker compose` does not auto-load `Config/ai-config.local.env` for variable substitution, so source it first:
+  ```bash
+  set -a; source Config/ai-config.local.env; set +a
+  docker compose up -d neo4j          # start only Neo4j (standard host workflow)
+  docker compose up -d portal         # start Neo4j + containerized portal on :5028
+  ```
+  `./doctor.sh` handles this automatically whenever a command needs Neo4j.
+- **Who needs Neo4j running:** `run`, `convert-only` and `reverse-eng` use Neo4j when it is reachable but do not start it; without it they continue with SQLite and file-backed parser evidence. Without Neo4j the portal shows the Neo4j status dot red and the AST Explorer cannot load AST/CFG nodes.
+- **Corporate NuGet feed for `Dockerfile` builds:** `Dockerfile` restores from `nuget.org` unless a git-ignored `NuGet.Config` exists in the repository root, in which case `dotnet restore --configfile NuGet.Config` uses only your configured feed/proxy.
+- **Status & legacy container cleanup:** `./doctor.sh rekt-status` checks Neo4j, graph node counts and parse outputs; `docker compose ps` lists active containers. If an older checkout left a stopped `cobol-rekt` container in `docker ps -a`, remove it with `docker rm <name>`.
 
 #### Running a second checkout side by side
 
