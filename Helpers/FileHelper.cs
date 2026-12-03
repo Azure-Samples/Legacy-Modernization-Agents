@@ -43,11 +43,12 @@ public class FileHelper
     /// <returns>A list of COBOL files.</returns>
     public async Task<List<CobolFile>> ScanDirectoryForCobolFilesAsync(string directory)
     {
-        _logger.LogInformation("Scanning directory for COBOL files: {Directory}", directory);
+        var safeDirectory = SanitizeForLog(directory);
+        _logger.LogInformation("Scanning directory for COBOL files: {Directory}", safeDirectory);
 
         if (!Directory.Exists(directory))
         {
-            _logger.LogError("Directory not found: {Directory}", directory);
+            _logger.LogError("Directory not found: {Directory}", safeDirectory);
             throw new DirectoryNotFoundException($"Directory not found: {directory}");
         }
 
@@ -103,7 +104,9 @@ public class FileHelper
             foreach (var name in unmatched)
             {
                 _logger.LogWarning(
-                    "Selected program '{Program}' matched no source file under {Directory}", name, directory);
+                    "Selected program '{Program}' matched no source file under {Directory}",
+                    SanitizeForLog(name),
+                    safeDirectory);
             }
 
             _logger.LogInformation(
@@ -113,6 +116,9 @@ public class FileHelper
 
         return cobolFiles;
     }
+
+    private static string SanitizeForLog(string? value) =>
+        (value ?? string.Empty).Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
 
     /// <summary>
     /// Saves a Java file to disk with cross-platform compatibility.

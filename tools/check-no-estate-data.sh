@@ -30,9 +30,10 @@ case "${1:-}" in
     *) echo "Unknown option: $1" >&2; exit 2 ;;
 esac
 
-# The shipped system copybooks are public by design; source/ ships empty.
-ALLOWED_SOURCE='^tools/system-copybooks/[^/]+\.cpy$'
-MAINFRAME_EXT='\.(cbl|cpy|cob|cobol|jcl|prc|bms|csd|ims|dbd|psb|mfs)$'
+# The shipped system copybooks are public by design, and samples/quickstart is the project's
+# own MIT demo estate; source/ ships empty.
+ALLOWED_SOURCE='^(tools/system-copybooks/[^/]+\.cpy|samples/quickstart/(cbl|cpy|jcl)/[^/]+\.(cbl|cpy|jcl))$'
+MAINFRAME_EXT='\.(cbl|cpy|dcl|cob|cobol|jcl|prc|bms|csd|ims|dbd|psb|mfs)$'
 
 if [[ "$MODE" == "staged" ]]; then
     files="$(git diff --cached --name-only --diff-filter=ACMR)"
@@ -53,7 +54,9 @@ fi
 terms="$(mktemp)"
 trap 'rm -f "$terms"' EXIT
 if [[ -d source ]]; then
+    # Public upstream demo folders may be referenced by name in docs/contracts (their source files remain blocked above).
     find source -type f ! -name '.*' ! -path '*/.preprocessed/*' ! -path '*/.rekt-staging/*' \
+        ! -path 'source/bank-of-z/*' ! -path 'source/carddemo/*' ! -path 'source/genapp/*' ! -path 'source/quickstart/*' \
         | sed -E 's#.*/##; s/\.[^.]+$//' | grep -E '[0-9]' | awk 'length($0) >= 4' >> "$terms" || true
 fi
 if [[ -f Config/sensitive-terms.local.txt ]]; then

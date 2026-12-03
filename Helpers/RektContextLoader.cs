@@ -36,7 +36,7 @@ public sealed class RektContextLoader
         var ctx = new RektContext
         {
             Program = normalizedProgramPath,
-            IsCopybook = basename.EndsWith(".cpy", StringComparison.OrdinalIgnoreCase),
+            IsCopybook = SourceTypeRegistry.IsCopybook(basename),
         };
 
         var srcPath = Path.Combine(_repoRoot, sourceFolder, SourcePathHelper.ToOsRelativePath(normalizedProgramPath));
@@ -61,7 +61,7 @@ public sealed class RektContextLoader
         var pdsRx = new System.Text.RegularExpressions.Regex(@"\.SRC\(([A-Z0-9$@#]+)\)$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         // Generic copybook extensions we should never treat as programs
-        var copybookExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".cpy", ".cpb" };
+        var copybookExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".cpy", ".cpb", ".dcl" };
 
         var results = new List<string>();
         foreach (var p in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
@@ -118,13 +118,7 @@ public sealed class RektContextLoader
     {
         var dir = Path.Combine(_repoRoot, sourceFolder);
         if (!Directory.Exists(dir)) return new();
-        return Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
-            .Where(p =>
-            {
-                if (SourceTypeRegistry.IsScratchPath(Path.GetRelativePath(dir, p))) return false;
-                var ext = Path.GetExtension(p);
-                return ext.Equals(".cpy", StringComparison.OrdinalIgnoreCase);
-            })
+        return SourceTypeRegistry.EnumerateCopybookFiles(dir)
             .Select(Path.GetFileName)
             .Where(n => n is not null)
             .Cast<string>()
@@ -473,7 +467,7 @@ public sealed class RektContextLoader
 
     private string? FindRektFile(string programRelativePath, string basename, string stem, string prefix)
     {
-        var isCopybook = Path.GetExtension(basename).Equals(".cpy", StringComparison.OrdinalIgnoreCase);
+        var isCopybook = SourceTypeRegistry.IsCopybook(basename);
         // A flat artifact is addressed by basename alone, so it cannot say which of two programs
         // sharing that basename it describes. When the caller names a directory it is asking
         // about one specific program, and answering from the flat layout gives billing/CUSTOMER
@@ -574,7 +568,7 @@ public sealed class RektContextLoader
 
         foreach (var reportDir in named.Where(name =>
                      (!normalizedRelativePath.Contains('/') || name == normalizedRelativePath + ".report")
-                     && (!Path.GetExtension(basename).Equals(".cpy", StringComparison.OrdinalIgnoreCase)
+                     && (!SourceTypeRegistry.IsCopybook(basename)
                          || name.EndsWith(basename + ".report", StringComparison.OrdinalIgnoreCase))))
         {
             yield return reportDir;
@@ -595,7 +589,7 @@ public sealed class RektContextLoader
         var alreadyTried = new HashSet<string>(named, StringComparer.OrdinalIgnoreCase);
 
         foreach (var pattern in new[] { $"{basename}.report", $"{stem}.cbl.report", $"{stem}.report" }
-                     .Where(pattern => !Path.GetExtension(basename).Equals(".cpy", StringComparison.OrdinalIgnoreCase)
+                     .Where(pattern => !SourceTypeRegistry.IsCopybook(basename)
                          || pattern == $"{basename}.report")
                      .Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -627,7 +621,7 @@ public sealed class RektContextLoader
         string stem)
     {
         var normalizedRelativePath = SourcePathHelper.NormalizeRelativePath(programRelativePath);
-        var isCopybook = Path.GetExtension(basename).Equals(".cpy", StringComparison.OrdinalIgnoreCase);
+        var isCopybook = SourceTypeRegistry.IsCopybook(basename);
         foreach (var candidate in new[]
                  {
                      Path.Combine(_rektDir, SourcePathHelper.ToOsRelativePath($"{normalizedRelativePath}-deps.json")),

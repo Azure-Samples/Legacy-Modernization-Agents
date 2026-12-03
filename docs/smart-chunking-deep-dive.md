@@ -107,6 +107,8 @@ public class ChunkingSettings
 }
 ```
 
+A file under these thresholds is still chunked when its whole-program prompt exceeds the converter model's context budget (`Helpers/ContextWindowBudget.cs`). The budget is `ContextWindowSize` (setting or model family default), read as the model's input limit, minus a 10% margin. The orchestrator checks the source estimate, and the converters check the assembled prompt before sending it. See [Context budget routing](smart-chunking-architecture.md#context-budget-routing).
+
 ---
 
 ## Phase 1: Reverse Engineering (Analysis)

@@ -12,14 +12,15 @@ public sealed record EstateConvertRequest(
     string? Provider = null,
     string? ModelId = null,
     string? Name = null,
-    string DependencyMode = "strict");
+    string DependencyMode = "assisted");
 
 public static class EstateEndpoints
 {
     public static void MapEstateEndpoints(this WebApplication app)
     {
         var group = app.MapGroup("/api/estate").WithTags("Estate Mission Control");
-        group.MapGet("/draft-plan", AssessDraftPlanAsync)
+        group.MapGet("/draft-plan", (RektEstateReader reader, RektNeo4j graph, ILoggerFactory loggerFactory, CancellationToken ct, string? scanRunId) =>
+                AssessDraftPlanAsync(reader, ct, scanRunId, loggerFactory, graph))
             .WithSummary("Read-only draft eligibility from current local hash-bound evidence; no model calls or graph writes.");
 
         group.MapGet("/summary", async (EstateGraphService service, CancellationToken ct) =>
@@ -68,9 +69,10 @@ public static class EstateEndpoints
     }
 
     internal static async Task<IResult> AssessDraftPlanAsync(
-        RektEstateReader reader, CancellationToken ct, string? scanRunId = null, ILoggerFactory? loggerFactory = null)
+        RektEstateReader reader, CancellationToken ct, string? scanRunId = null, ILoggerFactory? loggerFactory = null, RektNeo4j? graph = null)
     {
         ct.ThrowIfCancellationRequested();
+        graph ??= RektNeo4j.Disabled;
         SnapshotEvidenceBinding? binding = null;
         if (!string.IsNullOrEmpty(scanRunId))
         {
@@ -84,11 +86,11 @@ public static class EstateEndpoints
             });
             if (!long.TryParse(scanRunId, out var id) || id < 1)
                 return Unavailable("A positive numeric named graph snapshot ID is required; latest/all cannot identify exact evidence.");
-            if (!RektNeo4j.IsConfigured)
+            if (!graph.IsConfigured)
                 return Unavailable("The REKT graph connection is not configured, so its recorded ingestion binding cannot be read.");
             try
             {
-                await using var session = RektNeo4j.Shared.AsyncSession();
+                await using var session = graph.Driver.AsyncSession();
                 var cursor = await session.RunAsync(
                     "MATCH (s:RektScan {id:$id}) RETURN s.manifestPath AS manifest, " +
                     "s.sourceDirectory AS source, s.outputDirectory AS output, s.ingestionStatus AS status",
@@ -106,11 +108,12 @@ public static class EstateEndpoints
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
-                                       or InvalidDataException or ArgumentException or Neo4jException)
+                                       or InvalidDataException or ArgumentException or Neo4jException or ObjectDisposedException)
             {
+                var safeScanRunId = scanRunId.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
                 (loggerFactory?.CreateLogger("SnapshotDraftAssessment")
                     ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance)
-                    .LogWarning(ex, "Cannot bind selected REKT snapshot {ScanRunId} for draft assessment", scanRunId);
+                    .LogWarning(ex, "Cannot bind selected REKT snapshot {ScanRunId} for draft assessment", safeScanRunId);
                 return Unavailable($"Selected-snapshot evidence binding failed: {ex.Message}");
             }
         }
@@ -192,7 +195,7 @@ public static class EstateEndpoints
             return Rejected("The slice has no programs to convert.", 400);
         if (request.DependencyMode != "partial" && slice.Readiness?.Allows(request.DependencyMode) != true)
         {
-            var message = slice.Readiness?.BlockedMessage ?? "Dependency readiness is unavailable; no conversion started.";
+            var message = slice.Readiness?.BlockedMessageFor(request.DependencyMode) ?? "Dependency readiness is unavailable; no conversion started.";
             var rejected = pm.RecordRejectedLaunch(request.Name ?? "Estate dependency preflight",
                 message, request.TargetLanguage, request.SpeedProfile);
             return Results.Conflict(new { error = message, runId = rejected.RunId, readiness = slice.Readiness });

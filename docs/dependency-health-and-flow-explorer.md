@@ -1,19 +1,117 @@
-**Last updated**: 2026-10-23
+**Last updated**: 2026-12-01
 
 # Dependency Health and Semantic Flow Explorer
 
 This feature answers one question: **which programs can be converted safely right now?**
 
-Every other portal surface is model-assisted and therefore probabilistic. This one is not. It reports only what the REKT parser actually observed — parse fidelity, resolved CALL/COPY edges, JCL job chains and paragraph-level flow — so that conversion order can be decided from evidence rather than from an LLM's summary of the estate.
+Every other portal surface is model-assisted and therefore probabilistic. This one is not. It reports only what the parser actually observed — parse fidelity, resolved CALL/COPY edges, JCL job chains and paragraph-level flow — so that conversion order can be decided from evidence rather than from an LLM's summary of the estate.
 
 It is a **preview feature**, like the REKT scan it reads from. Five subviews are labelled placeholders whose endpoints ship with later features; see [Placeholders](#placeholders).
 
 ---
 
-## Dependency eligibility: strict versus explicit draft
+## Dependency eligibility: assisted, strict and draft
 
-Fidelity and AST presence are inspection signals, **not conversion authorization**.
-The default strict local gate still rejects any incomplete dependency domain, diagnostic,
+Fidelity and AST presence are inspection signals, **not conversion authorization**. The gate
+reads each selected program's parser evidence before any model call. Choose the mode with
+`--dependency-mode`, `CONVERSION_DEPENDENCY_MODE` or `ConversionSettings.DependencyMode`.
+
+### Assisted (default)
+
+Assisted converts what can be converted safely, says what it assumed, and blocks only what
+cannot be converted. Each program gets exactly one label:
+
+| Label | Sent to the AI | Meaning |
+|---|---|---|
+| **Verified** | yes | Complete evidence; the same programs strict mode would pass. |
+| **Converted with assumptions** | yes | Only assumable gaps (below). Every assumption is listed in the plan, the prompt, the code and the report. |
+| **Blocked** | no | At least one hard block, shown with what, where, why and the fix. |
+| **Skipped: low confidence** | no | Only assumable gaps, but too many of them. Listed with the reasons for a person to check. |
+
+**Hard blocks** (the program is not sent):
+
+| Category | Examples | Fix |
+|---|---|---|
+| Code the parser could not read | syntax errors, a `PROGRAM-ID` with no closing period the parser did not repair | Fix the source at the line given, or teach Starforge the construct (`./doctor.sh teach-parser`), then `./doctor.sh rekt-parse`. |
+| Missing copybook | any `COPY` that was not found, read or verified; a BMS map not found | Add the copybook to the source folder or an include path, then re-parse. |
+| Invalid CICS | an `EXEC CICS` verb or option IBM does not define, unbalanced options | Correct the command, then re-parse. A valid IBM command that is only not mapped yet is **not** a block. |
+| Stale evidence | no evidence, or the source changed after it was parsed | Run `./doctor.sh rekt-parse`, then plan again. |
+| Inconsistent evidence | identity, schema or hash mismatch that a re-parse does not explain, placeholders, ambiguous targets, a file that is not a program | Check the file and the evidence named in the block. |
+
+**Assumable gaps** (the program converts):
+
+| Kind | Examples | How it converts |
+|---|---|---|
+| Platform operation with unknown behaviour | a valid CICS command without a contract yet (`START`, `GETMAIN`, `SYNCPOINT ROLLBACK`, …), a file, queue or transaction missing from the CSD, MQ calls | A call to the generated `I<Program>PlatformBoundary` method. The method's comment says "behaviour unknown" with the operation and operands. |
+| Dynamic CALL | `CALL WS-PGM` whose target the parser cannot resolve | A boundary method for the call. |
+| Inferred Db2 table | a table with no DDL and no DCLGEN | Columns are inferred from the program's SQL and host variables and marked "inferred". |
+| Callee not converted | a callee that is blocked, skipped, not selected or has no source | The caller converts and calls it through its call-target interface (`I<Callee>Service`). A blocked callee never blocks its caller. |
+| Parser repair | the parser repaired the source (for example it assumed a missing period after `PROGRAM-ID`, listed in `<program>.report/parse-warnings.json`) | Converts from the repaired reading; fix the source to remove the assumption. |
+
+A caller of a program converted with assumptions gets a note ("converts in this run with its own
+assumptions"). Gaps that the evidence lists for indirect callees are judged on the direct callee.
+
+The converter prompt lists each assumption and the boundary interface. The AI must call the
+boundary method and must not invent the behaviour. Generated Java and C# mark every such call
+with `// ASSUMPTION:` so you can find them with `grep -rn "// ASSUMPTION:"`. Runs with
+assumptions are reported as **Converted with assumptions**, never Verified. Parity does not count
+behaviour that is an explicit assumption as missing; everything else is measured as before.
+
+**Low confidence.** A program is skipped when it has more than `CONVERSION_ASSUMPTION_LIMIT`
+assumptions (default **12**), or when more than `CONVERSION_ASSUMPTION_SHARE` of its procedure
+lines are operations with unknown behaviour (default **0.5**). Settings: `ConversionSettings.AssumptionLimit`
+and `AssumptionShare`. A dozen boundary methods is about what a reviewer can check in one sitting;
+above half the logic, the AI would mostly be writing glue around unknowns. Notes about converted
+callees do not count. Parser repairs count toward the limit, not the share.
+
+**Order.** Programs convert leaves first (callees before callers; cycles are broken by name), so
+call-target interfaces come from converted code where possible.
+
+**Files.** The run writes `assisted-conversion-plan.json` and `assisted-conversion-plan.md` to the
+output folder before any model call. The plan and the migration report's **Assisted conversion**
+section have the sections **Verified**, **Converted with assumptions** (each assumption),
+**Blocked** (what, where, why, fix), **Skipped: low confidence** and **Needs re-conversion**. The terminal summary shows counts per label
+and the top block reasons with an example and the fix.
+
+**Re-conversion.** `assisted-conversion-record.json` records, per converted program, its label,
+assumptions, the source, export and definition hashes it was converted with, and the run that
+converted it. It also records the source folder and the target (`Java/Quarkus`, `Java/Spring` or
+`C#`). When the evidence improves (a taught rule, a new copybook, DDL or contract), the plan lists
+the programs whose label, assumptions or hashes changed under **Needs re-conversion**, with the reason.
+
+**Incremental runs.** An assisted run reads the records of the earlier runs under the same language
+folder (`output/java/*`, `output/csharp/*`) for the same source folder and target; for each program
+the newest record wins, so runs of different slices add up. A program that converts now with the
+same label, assumptions, source and evidence as at its last conversion is **unchanged**: it is not
+sent to the AI. Its generated files (from that run's `generated-source-map.json`) and that run's
+copybook classes are copied into the new run folder, so the folder is complete and the compile gate
+builds everything; copybooks this run converts replace the copied ones. If the earlier files are
+gone, the program converts again. The new record and source map keep the copied programs, so the
+next run can skip them again. The terminal, the plan, the report (**Unchanged, skipped**) and the
+portal run detail say how many programs were unchanged and skipped. When every program is
+unchanged, nothing is sent to the AI and nothing is copied; the run ends with "Nothing changed" and
+the plan says which run holds each program's output. `--reconvert-all` (or
+`CONVERSION_RECONVERT_ALL=true`, `ConversionSettings.ReconvertAll`) converts everything again.
+`--clean-output` deletes the earlier runs and so their records. Each incremental run that writes
+generated output retains carried entries in `generated-source-map.json`, carries evaluated
+`conversion-parity.json` entries forward with a deduplicated `"Carried unchanged from <ConvertedIn>."`
+note (falling back to live evaluation from disk if no earlier parity entry exists), and recomputes
+parity summary totals across newly converted and carried programs. Carried files also participate in
+compile-gate repair: if compile repair edits a carried file or a bound copybook's generated output
+changes, post-compile parity re-evaluates the affected program from disk instead of reusing its old
+score, and `assisted-conversion-record.json` updates `ConvertedIn` when a carried program's own file
+was modified. When every program is unchanged (`NothingToConvert`), output and `conversion-parity.json`
+remain in the earlier run folder that produced them.
+
+`dotnet run -- dependency-plan --source source --facts output/rekt` plans without a model and
+prints the labels, counts and top reasons (`--output <dir>` also writes the plan files, `--mode draft`
+plans draft, `--record output/java` or a run folder compares with earlier runs, `--target`,
+`--programs` and `--reconvert-all` match a run) and says whether strict mode would pass.
+`./doctor.sh … --dry-run` runs it for the selection.
+
+### Strict and draft (opt-in)
+
+`strict` rejects any incomplete dependency domain, diagnostic,
 missing/stale hash, invalid artifact or placeholder contamination for the selected batch.
 
 Explicit `--dependency-mode draft` (or `CONVERSION_DEPENDENCY_MODE=draft`, or
@@ -40,7 +138,7 @@ No eligible programs means a persisted blocked plan and zero model conversion ca
 Unsupported SQL/CICS/file-I/O coverage never becomes ready merely by choosing draft.
 
 Portal launch requests (`/api/runs/start`, `/api/estate/slice/convert`) accept
-`dependencyMode: "strict" | "draft"`; Mission Control's policy selector supplies explicit opt-in.
+`dependencyMode: "assisted" | "strict" | "draft"` (default `assisted`); Mission Control's policy selector chooses it.
 `GET /api/estate/draft-plan` without a scan ID remains a read-only assessment of the **configured local source and
 `output/rekt` evidence**, explicitly not a historical graph snapshot. It makes no model calls,
 parser executions or graph mutations. Graph diagnostics alone cannot establish either strict
@@ -249,8 +347,6 @@ Names are preserved exactly as the parser emitted them and compared case-insensi
 | `GET /api/modernization/service-chain` | JCL → program → copybook chains and Mermaid source. Optional `?job=` and `?program=` |
 | `GET /api/modernization/flow/{**identity}` | Per-program procedural detail: `sections` (each with its `paragraphs`), `paragraphCount`, `performEdges`, `sqlStatements` (operation, tables, line) and `callTargets`, plus artifact-presence flags. Reads both the report-directory and flat REKT layouts |
 | `GET /api/graph/rekt/runs` | Scan runs with file counts |
-| `GET /api/graph/rekt/architect` | Program inventory with AST availability |
-| `GET /api/graph/rekt/services` | Service-layer projection with call and SQL counts |
 
 The `/api/graph/rekt/*` group reads Neo4j and degrades to an explanatory banner when the graph is unreachable. The `/api/modernization/*` group reads the filesystem and scan cache, and therefore works without Neo4j running.
 
@@ -279,7 +375,6 @@ These subviews render a labelled empty state. Their endpoints are not part of th
 - Service Inventory
 - Wave Planning
 - Capability Mapping
-- Reachability, within the services view
 
 The Runtime subview is no longer wholly a placeholder: it renders the [conversion parity report](conversion-parity-validation.md), while its runtime-telemetry half still has no data source.
 

@@ -36,6 +36,19 @@ public sealed class EstateLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task DisposingOneHostGraphDriverDoesNotThrowOnSnapshotAssessment()
+    {
+        var first = new RektNeo4j();
+        await first.DisposeAsync();
+        await using var second = new RektNeo4j();
+        Assert.True(second.IsConfigured);
+
+        var reader = new RektEstateReader(NullLogger<RektEstateReader>.Instance, _root);
+        var response = await EstateEndpoints.AssessDraftPlanAsync(reader, CancellationToken.None, "1792699201");
+        Assert.Equal(409, Assert.IsAssignableFrom<IStatusCodeHttpResult>(response).StatusCode);
+    }
+
+    [Fact]
     public async Task DraftPlanEndpointReportsExactMissingEvidenceWithoutStartingConversion()
     {
         Prepare();
@@ -131,6 +144,69 @@ public sealed class EstateLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task AssistedReadinessLabelsEachProgramAndExplainsMissingEvidenceWithAFix()
+    {
+        Prepare();
+        DependencyEvidenceFixture.Write(_root, Path.Combine(_root, "source"), "online/PAY.cbl");
+        using var manager = new ProcessManager(_root, "never-executed");
+        var readiness = await manager.AssessDependenciesAsync();
+        var plan = Assert.IsType<AssistedConversionPlan>(readiness.Assisted);
+        Assert.Equal(AssistedLabels.Verified, Assert.Single(plan.Programs, p => p.Program == "online/PAY.cbl").Label);
+        var blocked = Assert.Single(plan.Programs, p => p.Program == "batch/PAY.cbl");
+        Assert.Equal(AssistedLabels.Blocked, blocked.Label);
+        var block = Assert.Single(blocked.Blocks);
+        Assert.Equal(BlockCategories.StaleEvidence, block.Category);
+        Assert.Contains("rekt-parse", block.Action);
+        Assert.True(readiness.AssistedAllowed);
+        Assert.True(readiness.Allows("assisted"));
+        Assert.False(readiness.Allows("strict"));
+
+        var json = JsonSerializer.Serialize(readiness, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Contains("\"assistedAllowed\":true", json);
+        Assert.Contains("\"labelTitle\":\"Blocked\"", json);
+    }
+
+    [UnixTheory]
+    [InlineData("assumptions", "partial")]
+    [InlineData("verified", "completed")]
+    public async Task AssistedRunIsPartialUnlessItsRecordedPlanIsVerified(string label, string status)
+    {
+        var script = Prepare();
+        var body = File.ReadAllText(script).Replace("exit 0", $$$"""
+            printf '{"programs":[{"program":"a.cbl","label":"{{{label}}}"}],"thresholds":{"maxAssumptions":12,"maxShare":0.5}}' > "$JAVA_OUTPUT_FOLDER/assisted-conversion-plan.json"
+            exit 0
+            """);
+        File.WriteAllText(script, body);
+        using var manager = new ProcessManager(_root, script);
+        var run = manager.StartRun("convert-only", "assisted run", extraEnv: new() { ["CONVERSION_DEPENDENCY_MODE"] = "assisted" });
+        await run.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("assisted", run.DependencyMode);
+        Assert.Equal(status, run.Status);
+        Assert.Equal(label, Assert.Single(manager.AssistedPlan(run)!.Programs).Label);
+    }
+
+    [UnixFact]
+    public async Task AssistedRunDetailCarriesTheUnchangedProgramsForThePortal()
+    {
+        var script = Prepare();
+        var body = File.ReadAllText(script).Replace("exit 0", """
+            printf '{"programs":[{"program":"a.cbl","label":"verified"},{"program":"b.cbl","label":"verified"}],"thresholds":{"maxAssumptions":12,"maxShare":0.5},"carried":[{"program":"a.cbl","from":"/out/java/20261130-120000","convertedAt":"2026-11-30T12:00:00Z","convertedIn":"20261130-120000"}]}' > "$JAVA_OUTPUT_FOLDER/assisted-conversion-plan.json"
+            exit 0
+            """);
+        File.WriteAllText(script, body);
+        using var manager = new ProcessManager(_root, script);
+        var run = manager.StartRun("convert-only", "assisted run", extraEnv: new() { ["CONVERSION_DEPENDENCY_MODE"] = "assisted" });
+        await run.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("completed", run.Status);
+        var plan = manager.AssistedPlan(run)!;
+        Assert.Equal(["a.cbl"], plan.Unchanged);
+        Assert.False(plan.NothingToConvert);
+        var json = JsonSerializer.Serialize(plan, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Contains("\"unchanged\":[\"a.cbl\"]", json);
+        Assert.Contains("\"convertedIn\":\"20261130-120000\"", json);
+    }
+
+    [Fact]
     public async Task SelectionPropagatesBlockedCalleeWithoutMislabelingIndependentCallerInventory()
     {
         Prepare();
@@ -165,6 +241,7 @@ public sealed class EstateLaunchTests : IDisposable
     }
 
     [Theory]
+    [InlineData("assisted")]
     [InlineData("strict")]
     [InlineData("draft")]
     public async Task EstateEndpointRejectsMissingEvidenceBeforeStartingAChild(string mode)
@@ -630,6 +707,14 @@ public sealed class EstateLaunchTests : IDisposable
 internal sealed class UnixFactAttribute : FactAttribute
 {
     public UnixFactAttribute()
+    {
+        if (OperatingSystem.IsWindows()) Skip = "The portal's Unix process-wrapper integration requires /bin/sh.";
+    }
+}
+
+internal sealed class UnixTheoryAttribute : TheoryAttribute
+{
+    public UnixTheoryAttribute()
     {
         if (OperatingSystem.IsWindows()) Skip = "The portal's Unix process-wrapper integration requires /bin/sh.";
     }

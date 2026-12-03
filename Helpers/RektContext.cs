@@ -20,6 +20,10 @@ public sealed class StructuralContext
     public double Confidence { get; set; }              // 0.0–1.0
     public RektContext Context { get; set; } = new();
     public string? Notes { get; set; }                  // e.g. "deps-only output, AST missing"
+
+    // Unexpanded program text lets parity distinguish copybook-expanded fields from fields the program spells out.
+    [JsonIgnore]
+    public string? UnexpandedSource { get; set; }
 }
 
 public sealed class RektContext

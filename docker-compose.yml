@@ -1,3 +1,13 @@
+# Project Starforge Docker Compose services:
+# 1. neo4j  (cobol-migration-neo4j)  - REQUIRED for graph features. Started automatically by
+#    `./doctor.sh rekt-full` / `rekt-ingest`. Stores both the Starforge AST/CFG/data/JCL graph
+#    and per-run migration dependency graphs.
+# 2. portal (cobol-migration-portal) - OPTIONAL containerized web portal + MCP server (:5028).
+#    By default `./doctor.sh portal` runs the portal natively on the host; run
+#    `set -a; source Config/ai-config.local.env; set +a; docker compose up -d portal`
+#    only when you want to host the portal inside Docker.
+# (Starforge COBOL parsing and CLI orchestration run natively on the host via `./doctor.sh`.)
+
 services:
   portal:
     build: .
@@ -24,7 +34,32 @@ services:
         target: /app/Config
         bind:
           create_host_path: false
+      - type: bind
+        source: ./source
+        target: /app/source
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./output
+        target: /app/output
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./Agents/Prompts
+        target: /app/Agents/Prompts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./contracts
+        target: /app/contracts
+        bind:
+          create_host_path: false
     environment:
+      # The image has no doctor.sh; REPO_ROOT tells the portal and the CLI where the mounts are.
+      - REPO_ROOT=/app
+      # MCP_WEB_PORT only picks the host port above; env_file would otherwise move the listener off 5028.
+      - MCP_WEB_PORT=5028
+      - MIGRATION_CLI_ASSEMBLY=/app/cli/CobolToQuarkusMigration.dll
       - MIGRATION_DB_PATH=/app/Data/migration.db
       - Mcp__DotnetExecutable=dotnet
       - Mcp__AssemblyPath=/app/cli/CobolToQuarkusMigration.dll
@@ -34,9 +69,16 @@ services:
       - ApplicationSettings__Neo4j__Username=neo4j
       - ApplicationSettings__Neo4j__Password=${NEO4J_PASSWORD:?Run ./doctor.sh setup and set NEO4J_PASSWORD in Config/ai-config.local.env}
     depends_on:
-      - neo4j
+      neo4j:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5028/api/health/databases >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
-  # One graph for everything: the migration dependency graph the CLI writes and the REKT
+  # One graph for everything: the migration dependency graph the CLI writes and the parser's
   # AST/CFG/data graph that graph-ingest writes share a schema (nodes keyed by run-scoped uid).
   # Names and host ports can be overridden (see Config/ai-config.env.example) to run two
   # checkouts side by side.
@@ -75,40 +117,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-
-  # Cobol-REKT Java CLI — parses COBOL into AST/CFG/Data JSON exports.
-  # Stays alive as a sidecar; doctor.sh runs the parser in it via docker exec.
-  # Image: rekt-oss-mma — our patched, MIT-licensed re-distribution of
-  # smojol's COBOL toolkit (https://github.com/avishek-sen-gupta/cobol-rekt).
-  # See tools/cobol-rekt/LICENSE and tools/cobol-rekt/NOTICE for attribution.
-  cobol-rekt:
-    # doctor.sh sets REKT_IMAGE to a digest of the Dockerfile and patches, forcing a rebuild when they change.
-    image: ${REKT_IMAGE:-rekt-oss-mma:latest}
-    user: "${REKT_UID:-1000}:${REKT_GID:-1000}"
-    build:
-      context: ./tools/cobol-rekt
-      dockerfile: Dockerfile
-    container_name: ${REKT_CONTAINER:-cobol-rekt}
-    restart: unless-stopped
-    volumes:
-      - type: bind
-        source: ./source
-        target: /source
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./output/rekt
-        target: /output
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./tools/cobol-rekt/contracts
-        target: ${REKT_CONTRACTS_DIR:-/contracts}
-        read_only: true
-        bind:
-          create_host_path: false
-    entrypoint: ["tail", "-f", "/dev/null"]
 
 volumes:
   graph_data:

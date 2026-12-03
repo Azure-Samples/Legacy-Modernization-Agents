@@ -1,6 +1,6 @@
 # Configuration reference
 
-**Last updated**: 2026-11-18
+**Last updated**: 2026-12-02
 
 How settings are loaded, where secrets and non-secret settings live, the required provider settings, Neo4j, and how to size parallelism to the model quota.
 
@@ -94,16 +94,18 @@ _CODE_MODEL="gpt-5.1-codex-mini"     # For Code Conversion
 > You need the **"Cognitive Services OpenAI User"** role on your Azure OpenAI resource.
 > See [Azure AD / Entra ID Authentication Guide](az-login-auth-guide.md) for full instructions.
 
-> 🧱 **Build fails downloading the Copilot CLI?** The Copilot SDK fetches it from an NPM
-> registry at build time and does not read `.npmrc`.
-> See [Building behind an NPM registry block](building-behind-an-npm-registry-block.md).
+> 🧱 **Build fails downloading the Copilot CLI?** The Copilot SDK fetches it from GitHub
+> releases at build time.
+> See [Building behind a download block](building-behind-an-npm-registry-block.md).
 
-## Neo4j (Dependency Graphs)
+## Neo4j (Dependency and AST/CFG/JCL Graphs)
 
-`./doctor.sh setup` writes `NEO4J_PASSWORD` to `Config/ai-config.local.env`.
+`./doctor.sh setup` writes `NEO4J_PASSWORD` (and optional `NEO4J_BOLT_PORT`, `NEO4J_HTTP_PORT` and `NEO4J_CONTAINER` overrides) to `Config/ai-config.local.env`.
 The template value is for local development only and must be changed for production.
-Run `./doctor.sh rekt-full` or export the value before invoking Compose directly.
-Neo4j HTTP and Bolt ports bind to localhost only.
+Run `./doctor.sh rekt-full` or export `NEO4J_PASSWORD` before invoking `docker compose` directly.
+Neo4j HTTP and Bolt ports bind to `127.0.0.1` only.
+
+The CLI (`Program.cs`), the portal (`RektNeo4j`), and the MCP server (`dotnet run -- mcp`) resolve `ApplicationSettings__Neo4j__*`, `NEO4J_URI`, `NEO4J_BOLT_PORT`, `NEO4J_USER` and `NEO4J_PASSWORD` from process environment variables first and fall back to `Config/ai-config.local.env` automatically.
 
 ## Azure OpenAI quota and parallel jobs
 
@@ -180,6 +182,21 @@ The SafetyFactor reserves headroom below your quota limit to handle:
 ```
 
 > 💡 **Rule of thumb:** With 1M TPM, use `MaxParallelChunks: 6` for safe operation. Scale proportionally with your quota.
+
+Parity repair (programs below the parity threshold) has its own limit:
+
+```json
+{
+  "ParityRepair": {
+    "MaxConcurrentRepairs": 4,     // Programs repaired at the same time; 1 = one at a time
+    "FocusedPromptMinTokens": 15000, // Larger Java repair prompts send only the gaps and related code
+    "ReasoningEffort": "medium",     // low, medium, high, or auto (from source complexity)
+    "MaxBatches": 6                  // Batches per round when a repair prompt does not fit the model
+  }
+}
+```
+
+`PARITY_REPAIR_MAX_PARALLEL`, `PARITY_REPAIR_FOCUS_MIN_TOKENS`, `PARITY_REPAIR_REASONING_EFFORT` and `PARITY_REPAIR_MAX_BATCHES` override them. `ReasoningEffort` picks that tier of the model profile (its effort and output-token multiplier) for parity repair only; compile repair and the other agents still pick the tier from source complexity. Repair calls share the same rate limiter as conversion, so a higher value only helps when the quota has room. See [Conversion parity](conversion-parity-validation.md#configuration).
 
 ## Smart Chunking (Large Files)
 

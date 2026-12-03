@@ -52,6 +52,118 @@ public sealed class AiLoopReaderTests : IDisposable
         return path;
     }
 
+    private void TeachJournal(string folder, object journal)
+    {
+        var path = Path.Combine(_root, "output", "teach-parser", folder);
+        Directory.CreateDirectory(path);
+        File.WriteAllText(Path.Combine(path, "teach.json"), JsonSerializer.Serialize(journal));
+    }
+
+    [Fact]
+    public async Task TeachParserRunsAreListedWithWhatWasSentAndDecided()
+    {
+        TeachJournal("teach-1", new
+        {
+            schemaVersion = 1, activityKind = "teach-parser", name = "teach-1", status = "completed", mode = "automatic",
+            startedAt = T0, updatedAt = T0.AddMinutes(2), finishedAt = T0.AddMinutes(2),
+            endpoint = new { service = "AzureOpenAI", endpoint = "https://example.invalid", model = "m1" },
+            before = new { programs = 3, places = 2, groups = 2 }, after = new { programs = 3, places = 1, groups = 1 },
+            savedRules = new[] { "copy-include" },
+            groups = new object[]
+            {
+                new { label = "++INCLUDE", code = "unknown-statement", places = 1, programs = 1, prompt = "++INCLUDE W1", decision = "sent",
+                      category = "dialect-rule", ruleId = "copy-include", check = new { @fixed = 1, places = 1, passed = true },
+                      outcome = "Saved.", saved = true },
+                new { label = "XTRACE", prompt = "XTRACE W1.", decision = "skipped" },
+                new { label = "(no word)", prompt = "W1.", decision = "sent", category = "parser-gap", note = "gap-expected-statement" },
+            },
+        });
+        TeachJournal("not-matching", new { schemaVersion = 1, activityKind = "teach-parser", name = "other", startedAt = T0, groups = Array.Empty<object>() });
+        var usage = new AiUsageLog(Path.Combine(_root, "output", ".metrics"));
+        usage.Record(AiUsageLog.Teach, "teach-1", "ParserTeachAgent", "Azure OpenAI", "m1", 900, true, 10, 20,
+            new Microsoft.Extensions.AI.UsageDetails { InputTokenCount = 40, OutputTokenCount = 6 }, endpoint: AiUsageLog.TeachEndpoint);
+        usage.Record(AiUsageLog.Teach, "teach-1", "ParserTeachAgent", "Azure OpenAI", "m1", 900, false, 10, 0, null, "HttpRequestException");
+        usage.Record(AiUsageLog.Teach, "teach-2", "ParserTeachAgent", "GitHub Copilot", "m1", 900, true, 10, 20,
+            new Microsoft.Extensions.AI.UsageDetails { InputTokenCount = 999, OutputTokenCount = 9 });
+
+        var reader = Reader();
+        var summary = Assert.Single(await reader.ListRunsAsync());
+        Assert.Equal("teach-parser", summary.ActivityKind);
+        Assert.Equal("teach-1", summary.RunId);
+        Assert.Equal("teach-1", summary.ActivityId);
+        Assert.Equal(2, summary.Calls);
+        var teach = (await reader.GetRunAsync(summary.RunId))!.Teach!;
+        Assert.Equal("m1", teach.Endpoint!.Model);
+        Assert.Equal(new[] { "sent", "skipped", "sent" }, teach.Groups.Select(g => g.Decision));
+        Assert.Equal("automatic", teach.Mode);
+        Assert.Equal("gap-expected-statement", teach.Groups[2].Note);
+        Assert.Equal("++INCLUDE W1", teach.Groups[0].Prompt);
+        Assert.True(teach.Groups[0].Check!.Passed);
+        Assert.Equal(1, teach.After!.Places);
+        var used = teach.Usage!;
+        Assert.Equal((2, 1, 40L, 6L), (used.Calls, used.CallsWithTokens, used.InputTokens, used.OutputTokens));
+        Assert.Equal(new[] { "Azure OpenAI" }, used.Providers);
+        Assert.Null(await reader.GetRunAsync(summary.RunId, attemptId: "x"));
+    }
+
+    [Fact]
+    public async Task TeachRunIdMatchesTokenUsageAndResolvesLegacyIdentifiers()
+    {
+        const string sessionName = "teach-20261130-181424-bb693a";
+        TeachJournal(sessionName, new
+        {
+            schemaVersion = 1,
+            activityKind = "teach-parser",
+            name = sessionName,
+            status = "completed",
+            startedAt = T0,
+            finishedAt = T0.AddSeconds(12),
+            groups = Array.Empty<object>(),
+        });
+        var usage = new AiUsageLog(Path.Combine(_root, "output", ".metrics"));
+        usage.Record(AiUsageLog.Teach, sessionName, "ParserTeachAgent", "GitHub Copilot", "claude-sonnet-4.6", 900, true, 10, 20,
+            new Microsoft.Extensions.AI.UsageDetails { InputTokenCount = 120, OutputTokenCount = 30 }, endpoint: AiUsageLog.TeachEndpoint);
+
+        var aiLoop = Reader();
+        var tokenReader = new TokenUsageReader(NullLogger<TokenUsageReader>.Instance, _root);
+
+        var summary = Assert.Single(await aiLoop.ListRunsAsync());
+        var tokenRun = Assert.Single((await tokenReader.GetReportAsync("all", null, 0, nowUtc: T0.AddMinutes(5))).ByRun);
+        Assert.Equal(sessionName, summary.RunId);
+        Assert.Equal(sessionName, summary.ActivityId);
+        Assert.Equal(summary.RunId, tokenRun.RunId);
+
+        var legacyHash = AiLoopReader.LegacyTeachLocator($"output/teach-parser/{sessionName}");
+        Assert.Equal("teach-6be00f6203e59cce49f15043", legacyHash);
+
+        foreach (var candidate in new[] { sessionName, "teach:" + sessionName, legacyHash })
+        {
+            Assert.True(AiLoopReader.IsValidRunId(candidate));
+            var resolved = await aiLoop.GetRunAsync(candidate);
+            Assert.NotNull(resolved);
+            Assert.Equal(sessionName, resolved!.Summary.RunId);
+        }
+
+        var canonicalFiltered = await tokenReader.GetReportAsync("all", sessionName, 0, nowUtc: T0.AddMinutes(5));
+        var legacyFiltered = await tokenReader.GetReportAsync("all", "teach:" + sessionName, 0, nowUtc: T0.AddMinutes(5));
+        Assert.Equal(150, canonicalFiltered.Totals.TotalTokens);
+        Assert.Equal(150, legacyFiltered.Totals.TotalTokens);
+    }
+
+    [Fact]
+    public async Task ATeachRunWithNoRecentUpdateIsShownAsInterrupted()
+    {
+        TeachJournal("teach-old", new
+        {
+            schemaVersion = 1, activityKind = "teach-parser", name = "teach-old", status = "running",
+            startedAt = T0, updatedAt = T0, groups = Array.Empty<object>(),
+        });
+
+        var summary = Assert.Single(await Reader().ListRunsAsync());
+
+        Assert.Equal("interrupted", summary.Status);
+    }
+
     [Fact]
     public async Task NativeLogTailIsBoundedOriginalTextAndRejectsMissingChangedAndLinkedFiles()
     {
@@ -334,6 +446,124 @@ public sealed class AiLoopReaderTests : IDisposable
         Assert.Equal("interrupted", single.Status);
         Assert.Null(single.FinishedAt);
         Assert.Equal(T0, single.LastEventAt);
+    }
+
+    [Fact]
+    public async Task ProgressIsReportedOnlyForTheStageItWasRecordedIn()
+    {
+        Metrics("8", Line(0, new { @event = "run_started", mode = "standard", targetLanguage = "Java", outputFolder = RunFolder }),
+            Line(1, new { @event = "stage", number = 99, total = 100, name = "Compile gate" }),
+            Line(2, new { @event = "progress", done = 1, total = 3, detail = "Repair round 1: 385 → 40 compile error(s)" }));
+
+        var progress = (await Reader().GetRunAsync("8"))!.Summary.Progress;
+        Assert.NotNull(progress);
+        Assert.Equal(("Compile gate", 1, 3, "Repair round 1: 385 → 40 compile error(s)"),
+            (progress.Stage, progress.Done, progress.Total, progress.Detail));
+
+        File.AppendAllLines(Path.Combine(_root, "output", ".metrics", "8.jsonl"),
+            [Line(3, new { @event = "stage", number = 99, total = 100, name = "Writing report" })]);
+        Assert.Null((await Reader().GetRunAsync("8"))!.Summary.Progress);
+    }
+
+    [Fact]
+    public async Task PortalEndpointModelCallsAreListedRunningWhileInFlightAndCompletedAfter()
+    {
+        ACompletedRun();
+        var usage = new AiUsageLog(Path.Combine(_root, "output", ".metrics"));
+        usage.RequestStarted(AiUsageLog.Chat, "s-1", "PortalChat", "AzureOpenAI", "m1", "POST /api/chat");
+        var scored = usage.RequestStarted(AiUsageLog.PromptStudio, null, "PromptScorer", "AzureOpenAI", "m2", "POST /api/prompts/score/{promptId}");
+        usage.Record(AiUsageLog.PromptStudio, null, "PromptScorer", "AzureOpenAI", "m2", 1200, true, 10, 20,
+            new Microsoft.Extensions.AI.UsageDetails { InputTokenCount = 30, OutputTokenCount = 5 }, requestId: scored,
+            endpoint: "POST /api/prompts/score/{promptId}");
+        usage.RequestStarted(AiUsageLog.Teach, "t-1", "ParserTeachAgent", "AzureOpenAI", "m1", null);
+        var reader = Reader();
+
+        var runs = await reader.ListRunsAsync();
+
+        Assert.DoesNotContain(runs, r => r.ActivityId?.StartsWith("portal:teach", StringComparison.Ordinal) == true);
+        var chat = runs[0];
+        Assert.Equal(("portal-ai", "running", "portal:chat:s-1"), (chat.ActivityKind, chat.Status, chat.ActivityId));
+        Assert.Contains("PortalChat (POST /api/chat)", chat.CurrentStage);
+        Assert.Equal(1, chat.OutstandingRequests);
+        var prompts = Assert.Single(runs, r => r.ActivityId?.StartsWith("portal:prompt-studio:", StringComparison.Ordinal) == true);
+        Assert.Equal(("completed", 1, 0), (prompts.Status, prompts.Calls, prompts.OutstandingRequests));
+        Assert.Equal(1200, prompts.DurationMs);
+        var detail = (await reader.GetRunAsync(prompts.RunId))!;
+        var call = Assert.Single(detail.Portal!.Calls);
+        Assert.Equal(("PromptScorer", "POST /api/prompts/score/{promptId}", "m2", "completed", 30L, 5L),
+            (call.Agent, call.Endpoint, call.Model, call.Status, call.InputTokens, call.OutputTokens));
+        Assert.Equal((30L, 5L), (detail.Portal.InputTokens, detail.Portal.OutputTokens));
+        var live = (await reader.GetRunAsync(chat.RunId))!;
+        Assert.Equal("in-flight", Assert.Single(live.Requests).Status);
+        Assert.Equal("running", Assert.Single(live.Portal!.Calls).Status);
+    }
+
+    [Fact]
+    public async Task PortalCallsWithoutOutcomePastTheStaleLimitAreInterruptedAndLegacyOutcomesStillShow()
+    {
+        var folder = Path.Combine(_root, "output", ".metrics", AiUsageLog.Folder);
+        Directory.CreateDirectory(folder);
+        var old = DateTime.UtcNow.AddHours(-3);
+        File.WriteAllLines(Path.Combine(folder, AiUsageLog.Chat + ".jsonl"),
+        [
+            JsonSerializer.Serialize(new { ts = old.ToString("o"), @event = "llm_call", source = "chat", session = "legacy",
+                agent = "PortalChat", model = "m1", durationMs = 50, success = true }),
+            JsonSerializer.Serialize(new { ts = old.ToString("o"), @event = "llm_request_started", source = "chat", session = "gone",
+                requestId = "r1", agent = "ReportChat", model = "m1", endpoint = "POST /api/chat" }),
+        ]);
+
+        var runs = await Reader().ListRunsAsync();
+
+        var legacy = Assert.Single(runs, r => r.ActivityId == "portal:chat:legacy");
+        Assert.Equal(("completed", "legacy-outcomes-only"), (legacy.Status, legacy.RequestCoverage));
+        var gone = Assert.Single(runs, r => r.ActivityId == "portal:chat:gone");
+        Assert.Equal("interrupted", gone.Status);
+    }
+
+    [Fact]
+    public async Task ParserRunsShowStarforgeEngineEstatesAndOutcomeCountsAndOlderJournalsStillLoad()
+    {
+        object Program(string path, string status) => new { relativePath = path, status };
+        var programs = new[]
+        {
+            Program("est-a/A.cbl", "Full"), Program("est-a/B.cbl", "Partial"), Program("est-b/C.cbl", "RawAst"),
+            Program("est-b/D.cbl", "Failed"), Program("est-b/E.cbl", "cached"), Program("est-b/F.cbl", "NotProgram"),
+            Program("est-b/G.cbl", "running"),
+        };
+        NativeManifest("doctor-old", new { schemaVersion = 1, activityKind = "native-rekt", name = "doctor-old",
+            command = "rekt-parse", startedAt = T0, status = "completed", finishedAt = T0.AddMinutes(2), programs });
+        NativeManifest("doctor-new", new { schemaVersion = 1, activityKind = "native-rekt", name = "doctor-new",
+            command = "rekt-parse", startedAt = T0.AddHours(1), status = "running", updatedAt = DateTime.UtcNow, programs,
+            parser = new { engine = "starforge", inProcess = true, estates = new[] { ".all" }, rulesFile = "rules.json",
+                taughtRules = 3, notProgramRules = 1 } });
+        var reader = Reader();
+        var runs = await reader.ListRunsAsync();
+
+        var older = (await reader.GetRunAsync(Assert.Single(runs, r => r.ActivityId == "native:doctor-old").RunId))!.Native!.Parser!;
+        Assert.Equal(("not recorded", false, false), (older.Engine, older.EngineRecorded, older.EstatesRecorded));
+        Assert.Equal(new[] { "est-a", "est-b" }, older.Estates);
+        Assert.Equal((4, 3, 1, 1, 2, 1, 1), (older.Parsed, older.Succeeded, older.Failed, older.Cached,
+            older.ReducedFidelity, older.NotPrograms, older.Running));
+        Assert.Equal("native:doctor-new", runs[0].ActivityId);
+        var recorded = (await reader.GetRunAsync(runs[0].RunId))!.Native!.Parser!;
+        Assert.Equal(("Starforge", true, (bool?)true, "rules.json", (int?)3, (int?)1),
+            (recorded.Engine, recorded.EngineRecorded, recorded.InProcess, recorded.RulesFile, recorded.TaughtRules, recorded.NotProgramRules));
+        Assert.Equal(new[] { ".all" }, recorded.Estates);
+    }
+
+    [Fact]
+    public async Task ConversionDetailNamesTheParseThatWroteItsParserEvidence()
+    {
+        NativeManifest("doctor-parse", new { schemaVersion = 1, activityKind = "native-rekt", name = "doctor-parse",
+            command = "rekt-parse", startedAt = T0.AddHours(-1), finishedAt = T0.AddMinutes(-30), status = "completed",
+            programs = Array.Empty<object>() });
+        Metrics("7", Line(0, new { @event = "run_started", mode = "standard", targetLanguage = "Java", outputFolder = RunFolder,
+            parserEvidence = new { engine = "starforge", writtenAt = T0.AddMinutes(-31).ToString("o") } }));
+        var reader = Reader();
+
+        var evidence = (await reader.GetRunAsync("7"))!.ParserEvidence!;
+
+        Assert.Equal(("starforge", T0.AddMinutes(-31), "native:doctor-parse"), (evidence.Engine, evidence.WrittenAt, evidence.ParseActivityId));
     }
 
     private static string Line(int seconds, object payload)
@@ -632,6 +862,29 @@ public sealed class AiLoopReaderTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task JavaCompileGateShowsErrorCountPerRepairRound()
+    {
+        ACompletedRun(targetLanguage: "Java Spring Boot");
+        object Errors(int n) => Enumerable.Range(1, n).Select(i => new { File = "A.java", Line = i, Code = "javac", Message = "x" }).ToArray();
+        Artifact("java-compile-status.json", JsonSerializer.Serialize(new
+        {
+            Compiled = false, Measured = true, ExitCode = 1, RepairRounds = 2, Errors = Errors(3),
+            Rounds = new object[]
+            {
+                new { Round = 0, Compiled = false, ExitCode = 1, RolledBack = false, Errors = Errors(100) },
+                new { Round = 1, Compiled = false, ExitCode = 1, RolledBack = false, Errors = Errors(3) },
+                new { Round = 2, Compiled = false, ExitCode = 1, RolledBack = true, Errors = Errors(5) },
+            },
+        }));
+
+        var gate = Gate(await Reader().GetRunAsync("7"), "compile");
+
+        Assert.Contains("Round 0: 100 errors (javac may have stopped listing at 100), exit 1", gate.Details);
+        Assert.Contains("Round 1: 3 error(s), exit 1", gate.Details);
+        Assert.Contains("Round 2: 5 error(s), exit 1, rolled back", gate.Details);
+    }
+
     [Theory]
     [InlineData("warn", "warn")]
     [InlineData("fail", "fail")]
@@ -684,6 +937,21 @@ public sealed class AiLoopReaderTests : IDisposable
         Assert.Equal("warn", gate.Status);
         Assert.Equal("1/2 job(s) can run end to end", gate.Headline);
         Assert.Contains("JOBB: needs Z", gate.Details);
+    }
+
+    [Fact]
+    public async Task AJclProgramWithNoCobolSourceIsNamedAsSuch()
+    {
+        ACompletedRun();
+        Artifact(JclJobWriter.ManifestFile, JsonSerializer.Serialize(new[]
+        {
+            new JclJobManifestEntry("JOBC", "Jobs/JobC.cs", "JobC", ["C", "Y", "Z"], ["C"], ["Y", "Z"], [], [], ["Z"]),
+        }, JclEstate.JsonOptions));
+
+        var gate = Gate(await Reader().GetRunAsync("7"), "jcl");
+
+        Assert.Equal("warn", gate.Status);
+        Assert.Contains("JOBC: not converted: Y; no COBOL source in the estate for Z", gate.Details);
     }
 
     [Theory]
@@ -1073,6 +1341,35 @@ public sealed class AiLoopReaderTests : IDisposable
         Assert.Equal(1, detail.Summary.OutstandingRequests);
     }
 
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("partial")]
+    public async Task UnchangedCompletedRunsDoNotSurfaceFalseRunError(string status)
+    {
+        Metrics("7",
+            Line(0, new { @event = "run_started", telemetryVersion = 2 }),
+            Line(1, new { @event = "stage", number = 1, total = 6, name = "File Discovery" }),
+            Line(2, new { @event = "stage", number = 2, total = 6, name = "Dependency Analysis" }),
+            Line(3, new { @event = "run_finished", status, outcome = "unchanged" }));
+        Metrics("8",
+            Line(0, new { @event = "run_started", telemetryVersion = 2 }),
+            Line(1, new { @event = "run_finished", status, reason = "run_error" }));
+        Metrics("9",
+            Line(0, new { @event = "run_started", telemetryVersion = 2 }),
+            Line(1, new { @event = "run_finished", status = "failed", reason = "run_error" }));
+
+        var current = (await Reader().GetRunAsync("7"))!;
+        Assert.Null(current.Summary.FailureReason);
+        Assert.Equal($"{status} (unchanged)", current.Events.Single(e => e.Kind == "run_finished").Reason);
+
+        var legacy = (await Reader().GetRunAsync("8"))!;
+        Assert.Null(legacy.Summary.FailureReason);
+        Assert.Equal(status, legacy.Events.Single(e => e.Kind == "run_finished").Reason);
+
+        var failed = (await Reader().GetRunAsync("9"))!;
+        Assert.Equal("run_error", failed.Summary.FailureReason);
+    }
+
     private static AiLoopGate Gate(AiLoopRunDetail? detail, string id)
     {
         Assert.NotNull(detail);
@@ -1160,7 +1457,9 @@ public class AiLoopEndpointsTests : IAsyncLifetime
         }));
         var client = _app.GetTestClient();
         var payload = await client.GetFromJsonAsync<JsonElement>("/api/ai-loop/runs");
-        var summary = payload.GetProperty("runs").EnumerateArray().First();
+        // The fixture's unfinished conversion attempt is live work and is listed ahead of this finished scan.
+        var summary = payload.GetProperty("runs").EnumerateArray()
+            .First(r => r.GetProperty("activityId").GetString() == "native:doctor-native");
         Assert.Equal("native-rekt", summary.GetProperty("activityKind").GetString());
         Assert.Equal("native:doctor-native", summary.GetProperty("activityId").GetString());
         var locator = summary.GetProperty("runId").GetString();

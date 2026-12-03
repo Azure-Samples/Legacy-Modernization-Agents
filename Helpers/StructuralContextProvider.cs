@@ -14,6 +14,7 @@ public sealed class StructuralContextProvider
     private readonly ConcurrentDictionary<string, StructuralContext> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly bool _fallbackToAi;
     private readonly string _llmCacheDir;
+    private readonly Lazy<Dictionary<string, string?>> _uniqueProgramPathsByBasename;
 
     public StructuralContextProvider(
         string repoRoot,
@@ -28,6 +29,7 @@ public sealed class StructuralContextProvider
         _fallbackToAi = fallbackToAi;
         _llmCacheDir = Path.Combine(ConversionEligibility.FactsDirectory(repoRoot), "llm-derived");
         Directory.CreateDirectory(_llmCacheDir);
+        _uniqueProgramPathsByBasename = new Lazy<Dictionary<string, string?>>(IndexUniqueProgramPaths);
     }
 
     public RektContextLoader Loader => _loader;
@@ -45,8 +47,8 @@ public sealed class StructuralContextProvider
     {
         // 1) Non-COBOL artefacts: dispatch to deterministic readers.
         var ext = Path.GetExtension(programFileName).ToLowerInvariant();
-        var srcPath = Path.Combine(_repoRoot, _sourceFolder, programFileName);
-        if (ext == ".cpy" && File.Exists(srcPath))
+        var srcPath = Path.Combine(_repoRoot, _sourceFolder, SourcePathHelper.ToOsRelativePath(programFileName));
+        if (SourceTypeRegistry.IsCopybook(programFileName) && File.Exists(srcPath))
         {
             var text = await File.ReadAllTextAsync(srcPath);
             var members = CopybookMemberContract.Parse(text, NamingHelper.DeriveClassNameFromCobolFile(programFileName));
@@ -126,6 +128,7 @@ public sealed class StructuralContextProvider
         }
 
         // 2) COBOL — try REKT JSON.
+        var unexpandedSource = await ReadUnexpandedProgramSourceAsync(programFileName, srcPath);
         var rekt = _loader.Load(programFileName, _sourceFolder);
         var hasFullAst = rekt.Sections.Count > 0;
         var hasDeps = rekt.CallTargets.Count > 0 || rekt.CopybookUsage.Count > 0;
@@ -138,6 +141,7 @@ public sealed class StructuralContextProvider
                 Provenance = StructuralProvenance.RektNative,
                 Confidence = 0.95,
                 Context = rekt,
+                UnexpandedSource = unexpandedSource,
             };
         }
 
@@ -149,6 +153,7 @@ public sealed class StructuralContextProvider
                 Provenance = StructuralProvenance.RektPartial,
                 Confidence = 0.55,
                 Context = rekt,
+                UnexpandedSource = unexpandedSource,
                 Notes = "REKT parsed dependencies only (AST writer NPE). Structure missing — converter should derive from source.",
             };
         }
@@ -167,10 +172,9 @@ public sealed class StructuralContextProvider
                 }
                 catch { /* cache corrupted — re-run */ }
             }
-            if (extracted is null && File.Exists(srcPath))
+            if (extracted is null && unexpandedSource is not null)
             {
-                var source = await CobolSourceReader.ReadAsync(srcPath);
-                extracted = await _llmFallback(programFileName, source);
+                extracted = await _llmFallback(programFileName, unexpandedSource);
                 if (extracted != null)
                 {
                     try { File.WriteAllText(cachePath, JsonSerializer.Serialize(extracted, new JsonSerializerOptions { WriteIndented = true })); } catch { }
@@ -197,6 +201,7 @@ public sealed class StructuralContextProvider
                     Provenance = StructuralProvenance.LlmExtracted,
                     Confidence = 0.45,
                     Context = extracted,
+                    UnexpandedSource = unexpandedSource,
                     Notes = "Structure extracted by StructuralExtractorAgent — treat as hypothesis, verify against source.",
                 };
             }
@@ -209,9 +214,49 @@ public sealed class StructuralContextProvider
             Provenance = hasDeps ? StructuralProvenance.RektPartial : StructuralProvenance.None,
             Confidence = hasDeps ? 0.4 : 0.1,
             Context = rekt,
+            UnexpandedSource = unexpandedSource,
             Notes = hasDeps
                 ? "Only dependency edges available. Converter should re-derive sections/paragraphs from source."
                 : "No structural context — converter operates on raw source only.",
         };
+    }
+
+    private async Task<string?> ReadUnexpandedProgramSourceAsync(string programFileName, string directPath)
+    {
+        var resolvedPath = File.Exists(directPath) ? directPath : ResolveUniqueBasenamePath(programFileName);
+        if (resolvedPath is null) return null;
+
+        try
+        {
+            return await CobolSourceReader.ReadAsync(resolvedPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    // Ambiguous basenames map to null so nested duplicate filenames never bind to the wrong program's text.
+    private string? ResolveUniqueBasenamePath(string programFileName)
+    {
+        var normalized = SourcePathHelper.NormalizeRelativePath(programFileName);
+        if (normalized.Length == 0 || normalized.Contains('/')) return null;
+
+        return _uniqueProgramPathsByBasename.Value.GetValueOrDefault(normalized);
+    }
+
+    private Dictionary<string, string?> IndexUniqueProgramPaths()
+    {
+        var map = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        var sourceRoot = Path.Combine(_repoRoot, _sourceFolder);
+        if (!Directory.Exists(sourceRoot)) return map;
+
+        foreach (var path in SourceTypeRegistry.EnumerateProgramFiles(sourceRoot))
+        {
+            var basename = Path.GetFileName(path);
+            map[basename] = map.ContainsKey(basename) ? null : path;
+        }
+
+        return map;
     }
 }

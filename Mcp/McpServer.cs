@@ -7,20 +7,24 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using CobolToQuarkusMigration.Agents;
 using CobolToQuarkusMigration.Agents.Infrastructure;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
+using CobolToQuarkusMigration.Estate;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
 using CobolToQuarkusMigration.Persistence;
+using Neo4j.Driver;
 
 namespace CobolToQuarkusMigration.Mcp;
 
-/// <summary>
-/// Minimal Model Context Protocol server that exposes migration insights backed by SQLite.
-/// Uses IChatClient for AI operations.
-/// </summary>
+// Minimal Model Context Protocol server that exposes migration insights, estate readiness, and graph data.
 public sealed class McpServer
 {
     private readonly IMigrationRepository _repository;
     private readonly int _runId;
+    private readonly string _repoRoot;
+    private readonly bool _allowAutoNeo4j;
+    private readonly bool _ownsRektDriver;
+    private IDriver? _rektDriver;
     private readonly ILogger<McpServer> _logger;
     private readonly StreamReader _reader;
     private bool _inputClosed;
@@ -34,6 +38,10 @@ public sealed class McpServer
     private readonly IChatClient? _chatClient;
     private readonly ResponsesApiClient? _responsesClient;
     private readonly string? _modelId;
+    // Portal chat runs outside any conversion run, so its usage is kept apart from the run metrics.
+    private readonly AiUsageLog _usageLog = AiUsageLog.ForRepository();
+    // messages/create is how the portal's POST /api/chat reaches the model.
+    private const string PortalChatEndpoint = "POST /api/chat";
     private readonly BusinessLogicExtractorAgent? _extractorAgent;
     private readonly ProfileManager _profileManager;
 
@@ -42,11 +50,28 @@ public sealed class McpServer
     private MigrationRunSummary? _runSummaryCache;
     private DependencyMap? _dependencyMapCache;
     private IReadOnlyList<CobolAnalysis>? _analysisCache;
+    private EstateGraph? _estateGraphCache;
+    private DateTimeOffset _estateGraphCachedAt;
 
-    public McpServer(IMigrationRepository repository, int runId, ILogger<McpServer> logger, AISettings? aiSettings = null, IChatClient? chatClient = null, ResponsesApiClient? responsesClient = null)
+    public McpServer(
+        IMigrationRepository repository,
+        int runId,
+        ILogger<McpServer> logger,
+        AISettings? aiSettings = null,
+        IChatClient? chatClient = null,
+        ResponsesApiClient? responsesClient = null,
+        string? repoRoot = null,
+        Stream? inputStream = null,
+        Stream? outputStream = null,
+        IDriver? rektDriver = null,
+        bool allowAutoNeo4j = false)
     {
         _repository = repository;
         _runId = runId;
+        _repoRoot = Path.GetFullPath(string.IsNullOrWhiteSpace(repoRoot) ? Directory.GetCurrentDirectory() : repoRoot);
+        _rektDriver = rektDriver;
+        _allowAutoNeo4j = allowAutoNeo4j;
+        _ownsRektDriver = rektDriver is null;
         _logger = logger;
         _aiSettings = aiSettings;
         _chatClient = chatClient;
@@ -131,10 +156,10 @@ public sealed class McpServer
             _logger.LogWarning("AI Client not available, Agents will not be functional.");
         }
 
-        var inputStream = Console.OpenStandardInput();
-        _outputStream = Console.OpenStandardOutput();
-        _reader = new StreamReader(inputStream, new UTF8Encoding(false));
-        _writer = new StreamWriter(_outputStream, new UTF8Encoding(false))
+        var effectiveInput = inputStream ?? Console.OpenStandardInput();
+        _outputStream = outputStream ?? Console.OpenStandardOutput();
+        _reader = new StreamReader(effectiveInput, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: inputStream is not null);
+        _writer = new StreamWriter(_outputStream, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: outputStream is not null)
         {
             AutoFlush = true
         };
@@ -144,79 +169,90 @@ public sealed class McpServer
     {
         _logger.LogInformation("MCP server started for migration run {RunId}", _runId);
 
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            var request = await ReadRequestAsync(cancellationToken);
-            if (request is null)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                // EOF means the parent process is gone; looping on a closed pipe orphans this server.
-                if (_inputClosed)
+                var request = await ReadRequestAsync(cancellationToken);
+                if (request is null)
                 {
-                    _logger.LogInformation("MCP input closed; shutting down");
-                    return;
-                }
-                await Task.Delay(25, cancellationToken);
-                continue;
-            }
-
-            using (request)
-            {
-                if (request.Method is null)
-                {
-                    await WriteErrorAsync(request.Id, -32600, "Invalid request");
+                    // EOF means the parent process is gone; looping on a closed pipe orphans this server.
+                    if (_inputClosed)
+                    {
+                        _logger.LogInformation("MCP input closed; shutting down");
+                        return;
+                    }
+                    await Task.Delay(25, cancellationToken);
                     continue;
                 }
 
-                try
+                using (request)
                 {
-                    switch (request.Method)
+                    if (request.Method is null)
                     {
-                        case "initialize":
-                            await HandleInitializeAsync(request);
-                            break;
-                        case "ping":
-                            await WriteResultAsync(request.Id, new JsonObject());
-                            break;
-                        case "shutdown":
-                            await WriteResultAsync(request.Id, new JsonObject());
-                            _logger.LogInformation("Shutdown requested via MCP");
-                            return;
-                        case "resources/list":
-                            await HandleResourcesListAsync(request);
-                            break;
-                        case "resources/read":
-                            await HandleResourceReadAsync(request);
-                            break;
-                        case "messages/create":
-                            await HandleMessagesCreateAsync(request);
-                            break;
-                        case "tools/call":
-                            await HandleToolsCallAsync(request);
-                            break;
-                        case "tools/list":
-                            await HandleToolsListAsync(request);
-                            break;
-                        default:
-                            if (request.Id.HasValue)
-                            {
-                                await WriteErrorAsync(request.Id, -32601, $"Method '{request.Method}' not found");
-                            }
-                            _logger.LogDebug("Ignored MCP notification for method {Method}", request.Method);
-                            break;
+                        await WriteErrorAsync(request.Id, -32600, "Invalid request");
+                        continue;
+                    }
+
+                    try
+                    {
+                        switch (request.Method)
+                        {
+                            case "initialize":
+                                await HandleInitializeAsync(request);
+                                break;
+                            case "ping":
+                                await WriteResultAsync(request.Id, new JsonObject());
+                                break;
+                            case "shutdown":
+                                await WriteResultAsync(request.Id, new JsonObject());
+                                _logger.LogInformation("Shutdown requested via MCP");
+                                return;
+                            case "resources/list":
+                                await HandleResourcesListAsync(request);
+                                break;
+                            case "resources/read":
+                                await HandleResourceReadAsync(request);
+                                break;
+                            case "messages/create":
+                                await HandleMessagesCreateAsync(request);
+                                break;
+                            case "tools/call":
+                                await HandleToolsCallAsync(request);
+                                break;
+                            case "tools/list":
+                                await HandleToolsListAsync(request);
+                                break;
+                            default:
+                                if (request.Id.HasValue)
+                                {
+                                    await WriteErrorAsync(request.Id, -32601, $"Method '{request.Method}' not found");
+                                }
+                                _logger.LogDebug("Ignored MCP notification for method {Method}", request.Method);
+                                break;
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Error handling MCP method {Method}", request.Method);
+                        if (request.Id.HasValue)
+                        {
+                            await WriteErrorAsync(request.Id, -32603, ex.Message);
+                        }
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error handling MCP method {Method}", request.Method);
-                    if (request.Id.HasValue)
-                    {
-                        await WriteErrorAsync(request.Id, -32603, ex.Message);
-                    }
-                }
+            }
+        }
+        finally
+        {
+            if (_ownsRektDriver && _rektDriver is not null)
+            {
+                await _rektDriver.DisposeAsync();
+                _rektDriver = null;
             }
         }
     }
@@ -257,24 +293,43 @@ public sealed class McpServer
 
     private async Task HandleResourcesListAsync(JsonRpcRequest request)
     {
-        var resources = new JsonArray
+        var resources = new JsonArray();
+        if (_runId > 0)
         {
-            BuildResource($"insights://runs/{_runId}/summary", "application/json", "High-level metrics for the migration run"),
-            BuildResource($"insights://runs/{_runId}/dependencies", "application/json", "Dependency map and Mermaid diagram"),
-            BuildResource($"insights://runs/{_runId}/analyses", "application/json", "Index of analyzed COBOL programs"),
-            BuildResource($"insights://runs/{_runId}/analyses/<program>", "application/json", "Structured analysis for a specific COBOL file"),
-            BuildResource($"insights://runs/{_runId}/graph", "application/json", "Dependency graph visualization data (Neo4j)"),
-            BuildResource($"insights://runs/{_runId}/circular-dependencies", "application/json", "Circular dependency cycles detected in codebase"),
-            BuildResource($"insights://runs/{_runId}/critical-files", "application/json", "Files with highest dependency connections"),
-            BuildResource($"insights://runs/{_runId}/impact/<filename>", "application/json", "Impact analysis for a specific file"),
-            
+            resources.Add(BuildResource($"insights://runs/{_runId}/summary", "application/json", "High-level metrics for the migration run"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/dependencies", "application/json", "Dependency map and Mermaid diagram"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/analyses", "application/json", "Index of analyzed COBOL programs"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/analyses/<program>", "application/json", "Structured analysis for a specific COBOL file"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/graph", "application/json", "Dependency graph visualization data (Neo4j)"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/circular-dependencies", "application/json", "Circular dependency cycles detected in codebase"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/critical-files", "application/json", "Files with highest dependency connections"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/impact/<filename>", "application/json", "Impact analysis for a specific file"));
+
             // Smart Chunking resources
-            BuildResource($"insights://runs/{_runId}/chunks", "application/json", "Chunk processing status for all files in the run"),
-            BuildResource($"insights://runs/{_runId}/chunks/<filename>", "application/json", "Detailed chunk metadata for a specific file"),
-            BuildResource($"insights://runs/{_runId}/signatures", "application/json", "All method signatures across the run for consistency tracking"),
-            BuildResource($"insights://runs/{_runId}/signatures/<filename>", "application/json", "Method signatures for a specific file"),
-            BuildResource($"insights://runs/{_runId}/source/<filename>", "text/x-cobol", "Original COBOL source code")
-        };
+            resources.Add(BuildResource($"insights://runs/{_runId}/chunks", "application/json", "Chunk processing status for all files in the run"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/chunks/<filename>", "application/json", "Detailed chunk metadata for a specific file"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/signatures", "application/json", "All method signatures across the run for consistency tracking"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/signatures/<filename>", "application/json", "Method signatures for a specific file"));
+            resources.Add(BuildResource($"insights://runs/{_runId}/source/<filename>", "text/x-cobol", "Original COBOL source code"));
+        }
+
+        if (HasEstateReadiness())
+        {
+            resources.Add(BuildResource("insights://estate/readiness", "application/json", "Estate Mission Control readiness (Verified, Converted with assumptions, Blocked, Skipped: low confidence)"));
+            resources.Add(BuildResource("insights://estate/readiness/<program>", "application/json", "Conversion readiness, blockers and assumptions for a specific COBOL program"));
+        }
+
+        if (HasEstateGraph())
+        {
+            resources.Add(BuildResource("insights://estate/graph", "application/json", "Estate Dependency Graph across programs, copybooks, transactions, Db2 tables, VSAM, JCL jobs, clusters, waves, and hubs"));
+            resources.Add(BuildResource("insights://estate/graph/<node>", "application/json", "Estate Dependency Graph incoming and outgoing edges for a specific node or program"));
+        }
+
+        if (_rektDriver is not null || _allowAutoNeo4j)
+        {
+            resources.Add(BuildResource("insights://rekt/graph", "application/json", "Neo4j AST, Control-Flow (CFG), DataStructure, and JCL graph overview across scanned COBOL programs and JCL jobs"));
+            resources.Add(BuildResource("insights://rekt/graph/<program>", "application/json", "Neo4j AST nodes, CFG edges (FOLLOWED_BY, JUMPS_TO), DataStructure fields, or JCL graph details for a specific program or job"));
+        }
 
         var result = new JsonObject
         {
@@ -302,6 +357,15 @@ public sealed class McpServer
         var contents = new JsonArray();
         switch (uri)
         {
+            case var readinessUri when string.Equals(readinessUri, "insights://estate/readiness", StringComparison.OrdinalIgnoreCase):
+                contents.Add(await BuildContentAsync(uri, await BuildEstateReadinessPayloadAsync(programFilter: null, estateFilter: null, labelFilter: null, forceRefresh: false)));
+                break;
+            case var estateGraphUri when string.Equals(estateGraphUri, "insights://estate/graph", StringComparison.OrdinalIgnoreCase):
+                contents.Add(await BuildContentAsync(uri, EstateGraphChatFormatter.BuildPayload(LoadEstateGraph(), nodeFilter: null, kindFilter: null)));
+                break;
+            case var rektGraphUri when string.Equals(rektGraphUri, "insights://rekt/graph", StringComparison.OrdinalIgnoreCase):
+                contents.Add(await BuildContentAsync(uri, await Neo4jGraphChatReader.BuildPayloadAsync(GetOrCreateRektDriver(), ResolveRektNeo4jUri(), programFilter: null, scanRunId: null, CancellationToken.None)));
+                break;
             case var summaryUri when summaryUri.EndsWith("/summary", StringComparison.OrdinalIgnoreCase):
                 contents.Add(await BuildContentAsync(uri, await BuildSummaryPayloadAsync()));
                 break;
@@ -326,7 +390,47 @@ public sealed class McpServer
                 contents.Add(await BuildContentAsync(uri, (await BuildCriticalFilesPayloadAsync())!));
                 break;
             default:
-                if (uri.Contains("/analyses/", StringComparison.OrdinalIgnoreCase))
+                if (uri.StartsWith("insights://estate/readiness/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var program = Uri.UnescapeDataString(uri["insights://estate/readiness/".Length..]);
+                    var payload = await BuildEstateReadinessPayloadAsync(program, estateFilter: null, labelFilter: null, forceRefresh: false);
+                    if (payload["programs"] is JsonArray matched && matched.Count == 0)
+                    {
+                        await WriteErrorAsync(request.Id, -32001, $"Readiness for '{program}' not found");
+                        return;
+                    }
+                    contents.Add(await BuildContentAsync(uri, payload));
+                }
+                else if (uri.StartsWith("insights://estate/graph/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var node = Uri.UnescapeDataString(uri["insights://estate/graph/".Length..]);
+                    var payload = EstateGraphChatFormatter.BuildPayload(LoadEstateGraph(), nodeFilter: node, kindFilter: null);
+                    if (payload["nodes"] is JsonArray matchedNodes && matchedNodes.Count == 0)
+                    {
+                        await WriteErrorAsync(request.Id, -32001, $"Estate graph node '{node}' not found");
+                        return;
+                    }
+                    contents.Add(await BuildContentAsync(uri, payload));
+                }
+                else if (uri.StartsWith("insights://rekt/graph/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var target = Uri.UnescapeDataString(uri["insights://rekt/graph/".Length..]);
+                    var payload = await Neo4jGraphChatReader.BuildPayloadAsync(GetOrCreateRektDriver(), ResolveRektNeo4jUri(), programFilter: target, scanRunId: null, CancellationToken.None);
+                    if (payload["connected"]?.GetValue<bool>() != true)
+                    {
+                        await WriteErrorAsync(request.Id, -32002, payload["note"]?.GetValue<string>() ?? "Neo4j REKT graph is not reachable");
+                        return;
+                    }
+                    var astNodes = payload["astNodeCount"]?.GetValue<long>() ?? 0;
+                    var dataNodes = payload["dataStructureCount"]?.GetValue<long>() ?? 0;
+                    if (astNodes == 0 && dataNodes == 0)
+                    {
+                        await WriteErrorAsync(request.Id, -32001, $"Neo4j AST/CFG graph program '{target}' not found");
+                        return;
+                    }
+                    contents.Add(await BuildContentAsync(uri, payload));
+                }
+                else if (uri.Contains("/analyses/", StringComparison.OrdinalIgnoreCase))
                 {
                     var program = uri[(uri.LastIndexOf('/') + 1)..];
                     var payload = await BuildAnalysisPayloadAsync(Uri.UnescapeDataString(program));
@@ -419,6 +523,87 @@ public sealed class McpServer
     {
         var tools = new JsonArray
         {
+            new JsonObject
+            {
+                ["name"] = "get_estate_readiness",
+                ["description"] = "Get Estate Mission Control conversion readiness (Verified, Converted with assumptions, Blocked, Skipped: low confidence), optionally filtered by estate, readiness label, or COBOL program.",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["program"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Optional program stem or relative path (for example ORDBATCH or quickstart/cbl/ORDBATCH.cbl)."
+                        },
+                        ["estate"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Optional estate folder name under source/ (for example bank-of-z or carddemo)."
+                        },
+                        ["label"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Optional assisted readiness label filter: Verified, Converted with assumptions, Blocked, or Skipped: low confidence."
+                        },
+                        ["refresh"] = new JsonObject
+                        {
+                            ["type"] = "boolean",
+                            ["description"] = "When true, bypass the disk snapshot and re-verify SHA-256 hashes from disk."
+                        }
+                    }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "get_estate_graph",
+                ["description"] = "Get the Estate Dependency Graph (programs, copybooks, transactions, Db2 tables, VSAM files, JCL jobs, BMS maps, clusters, migration waves, and top hubs), optionally filtered to a specific node or node kind.",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["node"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Optional node name, stem, or id (for example BNK1TFN, XFRFUN, or program:BNK1TFN) to inspect incoming and outgoing graph edges."
+                        },
+                        ["kind"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Optional node kind filter (program, copybook, job, transaction, dataset, table, map, api, file, missing)."
+                        },
+                        ["refresh"] = new JsonObject
+                        {
+                            ["type"] = "boolean",
+                            ["description"] = "When true, rebuild the estate dependency graph from source and output/rekt."
+                        }
+                    }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "get_ast_cfg_graph",
+                ["description"] = "Query the Neo4j AST, Control-Flow (CFG: FOLLOWED_BY and JUMPS_TO), DataStructure, and JCL graph populated by rekt-full, optionally inspecting a specific COBOL program or JCL job.",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["program"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Optional COBOL program stem or relative path (for example BNK1TFN or bank-of-z/cobol/BNK1TFN.cbl) or JCL job name."
+                        },
+                        ["runId"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Optional Neo4j scan runId (defaults to the latest ingested scan)."
+                        }
+                    }
+                }
+            }
         };
 
         await WriteResultAsync(request.Id, new JsonObject { ["tools"] = tools });
@@ -436,6 +621,85 @@ public sealed class McpServer
 
         switch (name)
         {
+            case "get_estate_readiness":
+                {
+                    string? program = null, estate = null, label = null;
+                    var refresh = false;
+                    if (request.Params.Value.TryGetProperty("arguments", out var args) && args.ValueKind == JsonValueKind.Object)
+                    {
+                        if (args.TryGetProperty("program", out var p) && p.ValueKind == JsonValueKind.String) program = p.GetString();
+                        if (args.TryGetProperty("estate", out var e) && e.ValueKind == JsonValueKind.String) estate = e.GetString();
+                        if (args.TryGetProperty("label", out var l) && l.ValueKind == JsonValueKind.String) label = l.GetString();
+                        if (args.TryGetProperty("refresh", out var r) && r.ValueKind is JsonValueKind.True or JsonValueKind.False) refresh = r.GetBoolean();
+                    }
+                    var payload = await BuildEstateReadinessPayloadAsync(program, estate, label, refresh);
+                    await WriteResultAsync(request.Id, new JsonObject
+                    {
+                        ["content"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["type"] = "text",
+                                ["text"] = JsonSerializer.Serialize(payload, _jsonOptions)
+                            }
+                        }
+                    });
+                }
+                break;
+            case "get_estate_graph":
+                {
+                    string? node = null, cluster = null, kind = null;
+                    var refresh = false;
+                    if (request.Params.Value.TryGetProperty("arguments", out var args) && args.ValueKind == JsonValueKind.Object)
+                    {
+                        if (args.TryGetProperty("node", out var n) && n.ValueKind == JsonValueKind.String) node = n.GetString();
+                        if (args.TryGetProperty("cluster", out var c) && c.ValueKind == JsonValueKind.String) cluster = c.GetString();
+                        if (args.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String) kind = k.GetString();
+                        if (args.TryGetProperty("refresh", out var r) && r.ValueKind is JsonValueKind.True or JsonValueKind.False) refresh = r.GetBoolean();
+                    }
+                    var payload = EstateGraphChatFormatter.BuildPayload(LoadEstateGraph(refresh), nodeFilter: node, clusterFilter: cluster, kindFilter: kind);
+                    await WriteResultAsync(request.Id, new JsonObject
+                    {
+                        ["content"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["type"] = "text",
+                                ["text"] = JsonSerializer.Serialize(payload, _jsonOptions)
+                            }
+                        }
+                    });
+                }
+                break;
+            case "get_ast_cfg_graph":
+                {
+                    string? program = null;
+                    long? scanRunId = null;
+                    if (request.Params.Value.TryGetProperty("arguments", out var args) && args.ValueKind == JsonValueKind.Object)
+                    {
+                        if (args.TryGetProperty("program", out var p) && p.ValueKind == JsonValueKind.String) program = p.GetString();
+                        if (args.TryGetProperty("runId", out var r))
+                        {
+                            if (r.ValueKind == JsonValueKind.Number && r.TryGetInt64(out var parsedNum))
+                                scanRunId = parsedNum;
+                            else if (r.ValueKind == JsonValueKind.String && long.TryParse(r.GetString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsedStr))
+                                scanRunId = parsedStr;
+                        }
+                    }
+                    var payload = await Neo4jGraphChatReader.BuildPayloadAsync(GetOrCreateRektDriver(), ResolveRektNeo4jUri(), program, scanRunId, CancellationToken.None);
+                    await WriteResultAsync(request.Id, new JsonObject
+                    {
+                        ["content"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["type"] = "text",
+                                ["text"] = JsonSerializer.Serialize(payload, _jsonOptions)
+                            }
+                        }
+                    });
+                }
+                break;
             default:
                 await WriteErrorAsync(request.Id, -32601, $"Tool '{name}' not found");
                 break;
@@ -475,16 +739,24 @@ public sealed class McpServer
         }
         else
         {
-            var summary = await EnsureRunSummaryAsync();
-            if (summary is null)
+            var summary = _runId > 0 ? await EnsureRunSummaryAsync() : await _repository.GetLatestRunAsync();
+            var readiness = HasEstateReadiness() ? await LoadEstateReadinessAsync() : null;
+            if (summary is null && readiness is null)
             {
                 await WriteErrorAsync(request.Id, -32002, "No migration runs have been recorded yet");
                 return;
             }
 
-            var dependencyMap = await EnsureDependencyMapAsync();
-            var analyses = await EnsureAnalysesAsync();
-            responseText = await BuildChatResponseAsync(prompt, summary, dependencyMap, analyses, ReadMaxOutputTokens(request.Params.Value));
+            if (summary is null)
+            {
+                responseText = await BuildReadinessOnlyChatResponseAsync(prompt, readiness!, ReadMaxOutputTokens(request.Params.Value));
+            }
+            else
+            {
+                var dependencyMap = await EnsureDependencyMapAsync();
+                var analyses = await EnsureAnalysesAsync();
+                responseText = await BuildChatResponseAsync(prompt, summary, dependencyMap, analyses, readiness, ReadMaxOutputTokens(request.Params.Value));
+            }
         }
 
         var result = new JsonObject
@@ -789,7 +1061,7 @@ public sealed class McpServer
     // The model's answer is returned on its own. Run statistics, insights and dependency lists used
     // to be wrapped around every answer, so any question read as a summary of the latest run; they
     // now appear only when there is no model answer to give.
-    private async Task<string> BuildChatResponseAsync(string prompt, MigrationRunSummary summary, DependencyMap? dependencyMap, IReadOnlyList<CobolAnalysis> analyses, int maxOutputTokens)
+    private async Task<string> BuildChatResponseAsync(string prompt, MigrationRunSummary summary, DependencyMap? dependencyMap, IReadOnlyList<CobolAnalysis> analyses, EstateReadiness? readiness, int maxOutputTokens)
     {
         var builder = new StringBuilder();
 
@@ -797,7 +1069,7 @@ public sealed class McpServer
         {
             try
             {
-                return await GetAIResponseAsync(prompt, summary, dependencyMap, analyses, maxOutputTokens);
+                return await GetAIResponseAsync(prompt, summary, dependencyMap, analyses, readiness, maxOutputTokens);
             }
             catch (Exception ex)
             {
@@ -819,6 +1091,12 @@ public sealed class McpServer
             {
                 builder.AppendLine($"• Most used copybook: {summary.Metrics.MostUsedCopybook} ({summary.Metrics.MostUsedCopybookCount} references)");
             }
+        }
+
+        if (readiness is not null)
+        {
+            builder.AppendLine();
+            builder.Append(EstateReadinessChatFormatter.FormatContext(readiness, prompt));
         }
 
         if (!string.IsNullOrWhiteSpace(prompt))
@@ -866,7 +1144,8 @@ public sealed class McpServer
             new(ChatRole.User, prompt)
         };
 
-        var response = await _chatClient!.GetResponseAsync(messages, new ChatOptions { MaxOutputTokens = maxOutputTokens });
+        var response = await _usageLog.RecordAsync(AiUsageLog.Chat, null, "ReportChat", _modelId ?? "unknown", _chatClient!,
+            messages, new ChatOptions { MaxOutputTokens = maxOutputTokens }, endpoint: PortalChatEndpoint);
         var text = ExtractResponseText(response);
         return string.IsNullOrWhiteSpace(text) ? $"Unable to generate response. FinishReason: {response.FinishReason}" : text;
     }
@@ -933,7 +1212,7 @@ public sealed class McpServer
         return result;
     }
 
-    private async Task<string> GetAIResponseAsync(string prompt, MigrationRunSummary summary, DependencyMap? dependencyMap, IReadOnlyList<CobolAnalysis> analyses, int maxOutputTokens)
+    private async Task<string> GetAIResponseAsync(string prompt, MigrationRunSummary summary, DependencyMap? dependencyMap, IReadOnlyList<CobolAnalysis> analyses, EstateReadiness? readiness, int maxOutputTokens)
     {
         // Build context for the AI
         var contextBuilder = new StringBuilder();
@@ -943,6 +1222,32 @@ public sealed class McpServer
         if (summary.Metrics != null)
         {
             contextBuilder.AppendLine($"Programs: {summary.Metrics.TotalPrograms}, Copybooks: {summary.Metrics.TotalCopybooks}, Dependencies: {summary.Metrics.TotalDependencies}");
+        }
+
+        if (readiness is not null && !prompt.Contains(EstateReadinessChatFormatter.Marker, StringComparison.Ordinal))
+        {
+            contextBuilder.AppendLine();
+            contextBuilder.Append(EstateReadinessChatFormatter.FormatContext(readiness, prompt));
+        }
+
+        if (HasEstateGraph() && !prompt.Contains(EstateGraphChatFormatter.Marker, StringComparison.Ordinal))
+        {
+            var estateGraphText = EstateGraphChatFormatter.FormatContext(LoadEstateGraph(), prompt);
+            if (!string.IsNullOrWhiteSpace(estateGraphText))
+            {
+                contextBuilder.AppendLine();
+                contextBuilder.Append(estateGraphText);
+            }
+        }
+
+        if (!prompt.Contains(Neo4jGraphChatReader.Marker, StringComparison.Ordinal) && GetOrCreateRektDriver() is { } rektDriver)
+        {
+            var neo4jText = await Neo4jGraphChatReader.QueryContextAsync(rektDriver, ResolveRektNeo4jUri(), prompt, CancellationToken.None);
+            if (!string.IsNullOrWhiteSpace(neo4jText))
+            {
+                contextBuilder.AppendLine();
+                contextBuilder.Append(neo4jText);
+            }
         }
 
         if (!string.IsNullOrEmpty(summary.AnalysisInsights))
@@ -981,7 +1286,8 @@ public sealed class McpServer
             MaxOutputTokens = maxOutputTokens
         };
 
-        var response = await _chatClient!.GetResponseAsync(messages, chatOptions);
+        var response = await _usageLog.RecordAsync(AiUsageLog.Chat, null, "PortalChat", _modelId ?? "unknown", _chatClient!,
+            messages, chatOptions, endpoint: PortalChatEndpoint);
         var messageContent = ExtractResponseText(response);
         
         if (string.IsNullOrWhiteSpace(messageContent))
@@ -990,6 +1296,188 @@ public sealed class McpServer
         }
         
         return messageContent;
+    }
+
+    private string ResolveSourceRoot()
+    {
+        var env = Environment.GetEnvironmentVariable("COBOL_SOURCE_FOLDER");
+        if (string.IsNullOrWhiteSpace(env)) return Path.Combine(_repoRoot, "source");
+        return Path.IsPathRooted(env) ? Path.GetFullPath(env) : Path.GetFullPath(Path.Combine(_repoRoot, env));
+    }
+
+    private string ResolveFactsRoot()
+    {
+        var env = Environment.GetEnvironmentVariable("REKT_FACTS_FOLDER");
+        if (string.IsNullOrWhiteSpace(env)) return Path.Combine(_repoRoot, "output", "rekt");
+        return Path.IsPathRooted(env) ? Path.GetFullPath(env) : Path.GetFullPath(Path.Combine(_repoRoot, env));
+    }
+
+    private bool HasEstateReadiness() => EstateReadinessSnapshot.HasEvidence(ResolveFactsRoot());
+
+    private bool HasEstateGraph() =>
+        Directory.Exists(ResolveSourceRoot()) || Directory.Exists(ResolveFactsRoot());
+
+    private EstateGraph LoadEstateGraph(bool forceRefresh = false)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (!forceRefresh && _estateGraphCache is not null && now - _estateGraphCachedAt < TimeSpan.FromSeconds(30))
+            return _estateGraphCache;
+
+        _estateGraphCache = EstateGraphBuilder.Build(ResolveSourceRoot(), ResolveFactsRoot());
+        _estateGraphCachedAt = now;
+        return _estateGraphCache;
+    }
+
+    private string ResolveRektNeo4jUri() => LocalNeo4jSettings.Resolve(_repoRoot).Uri;
+
+    private IDriver? GetOrCreateRektDriver()
+    {
+        if (_rektDriver is not null) return _rektDriver;
+        if (!_allowAutoNeo4j) return null;
+
+        var settings = LocalNeo4jSettings.Resolve(_repoRoot);
+        var auth = string.IsNullOrEmpty(settings.Password)
+            ? AuthTokens.None
+            : AuthTokens.Basic(settings.User, settings.Password);
+        _rektDriver = GraphDatabase.Driver(
+            settings.Uri,
+            auth,
+            o => o
+                .WithMaxConnectionPoolSize(10)
+                .WithConnectionTimeout(TimeSpan.FromSeconds(5))
+                .WithConnectionAcquisitionTimeout(TimeSpan.FromSeconds(5)));
+        return _rektDriver;
+    }
+
+    private Task<EstateReadiness> LoadEstateReadinessAsync(bool forceRefresh = false) =>
+        EstateReadinessSnapshot.LoadOrAssessAsync(_repoRoot, ResolveSourceRoot(), ResolveFactsRoot(), CancellationToken.None, forceRefresh);
+
+    private async Task<string> BuildReadinessOnlyChatResponseAsync(string prompt, EstateReadiness readiness, int maxOutputTokens)
+    {
+        var extraContext = new StringBuilder();
+        if (!prompt.Contains(EstateReadinessChatFormatter.Marker, StringComparison.Ordinal))
+            extraContext.Append(EstateReadinessChatFormatter.FormatContext(readiness, prompt));
+        if (HasEstateGraph() && !prompt.Contains(EstateGraphChatFormatter.Marker, StringComparison.Ordinal))
+        {
+            var graphText = EstateGraphChatFormatter.FormatContext(LoadEstateGraph(), prompt);
+            if (!string.IsNullOrWhiteSpace(graphText))
+            {
+                if (extraContext.Length > 0 && extraContext[^1] != '\n') extraContext.AppendLine();
+                extraContext.Append(graphText);
+            }
+        }
+        if (!prompt.Contains(Neo4jGraphChatReader.Marker, StringComparison.Ordinal) && GetOrCreateRektDriver() is { } rektDriver)
+        {
+            var neo4jText = await Neo4jGraphChatReader.QueryContextAsync(rektDriver, ResolveRektNeo4jUri(), prompt, CancellationToken.None);
+            if (!string.IsNullOrWhiteSpace(neo4jText))
+            {
+                if (extraContext.Length > 0 && extraContext[^1] != '\n') extraContext.AppendLine();
+                extraContext.Append(neo4jText);
+            }
+        }
+        var readinessContext = extraContext.ToString();
+
+        if (!string.IsNullOrWhiteSpace(prompt) && _chatClient != null && !string.IsNullOrEmpty(_modelId))
+        {
+            try
+            {
+                var userContent = string.IsNullOrEmpty(readinessContext)
+                    ? prompt
+                    : $"Context (no conversion run has been executed yet; answer from Estate Mission Control readiness and graph data):\n{readinessContext}\n\nUser Question: {prompt}";
+                var messages = new List<Microsoft.Extensions.AI.ChatMessage>
+                {
+                    new(ChatRole.System, "You are an expert COBOL migration assistant. Answer only the question asked, using the Estate Mission Control readiness and graph context provided. No conversion run has been executed yet unless stated in the context. Be concise and specific."),
+                    new(ChatRole.User, userContent)
+                };
+                var response = await _usageLog.RecordAsync(AiUsageLog.Chat, null, "PortalChat", _modelId ?? "unknown", _chatClient,
+                    messages, new ChatOptions { MaxOutputTokens = maxOutputTokens }, endpoint: PortalChatEndpoint);
+                var messageContent = ExtractResponseText(response);
+                if (!string.IsNullOrWhiteSpace(messageContent)) return messageContent;
+                return $"Unable to generate response. FinishReason: {response.FinishReason}";
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to get AI readiness response for question: {Prompt}", prompt);
+                return $"The chat model could not answer ({ex.Message}). Current estate readiness and graph summary:\n\n{readinessContext}";
+            }
+        }
+
+        return $"No chat model is configured. Current estate readiness and graph summary (no conversion runs recorded yet):\n\n{readinessContext}";
+    }
+
+    private async Task<JsonObject> BuildEstateReadinessPayloadAsync(
+        string? programFilter, string? estateFilter, string? labelFilter, bool forceRefresh)
+    {
+        var readiness = await LoadEstateReadinessAsync(forceRefresh);
+        var assistedByProgram = (readiness.Assisted?.Programs ?? [])
+            .ToDictionary(p => p.Program, StringComparer.OrdinalIgnoreCase);
+
+        static string EstateOf(string identity)
+        {
+            var slash = identity.IndexOf('/');
+            return slash > 0 ? identity[..slash] : "(root)";
+        }
+
+        bool MatchesProgram(string identity)
+        {
+            if (string.IsNullOrWhiteSpace(programFilter)) return true;
+            var filter = programFilter.Trim().Replace('\\', '/');
+            if (string.Equals(identity, filter, StringComparison.OrdinalIgnoreCase)) return true;
+            if (identity.EndsWith("/" + filter, StringComparison.OrdinalIgnoreCase)) return true;
+            var fileName = Path.GetFileName(identity);
+            var stem = Path.GetFileNameWithoutExtension(identity);
+            return string.Equals(fileName, filter, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(stem, filter, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(stem, Path.GetFileNameWithoutExtension(filter), StringComparison.OrdinalIgnoreCase);
+        }
+
+        var filtered = readiness.Programs
+            .Where(p => MatchesProgram(p.Program))
+            .Where(p => string.IsNullOrWhiteSpace(estateFilter) || string.Equals(EstateOf(p.Program), estateFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+            .Where(p =>
+            {
+                if (string.IsNullOrWhiteSpace(labelFilter)) return true;
+                assistedByProgram.TryGetValue(p.Program, out var assisted);
+                if (assisted is null) return false;
+                var needle = labelFilter.Trim();
+                return assisted.Label.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                    || AssistedLabels.Title(assisted.Label).Contains(needle, StringComparison.OrdinalIgnoreCase);
+            })
+            .ToList();
+
+        var counts = new JsonObject
+        {
+            ["total"] = filtered.Count,
+            ["verified"] = filtered.Count(p => assistedByProgram.TryGetValue(p.Program, out var a) && a.Label == AssistedLabels.Verified),
+            ["withAssumptions"] = filtered.Count(p => assistedByProgram.TryGetValue(p.Program, out var a) && a.Label == AssistedLabels.Assumptions),
+            ["blocked"] = filtered.Count(p => assistedByProgram.TryGetValue(p.Program, out var a) && a.Label == AssistedLabels.Blocked),
+            ["skippedLowConfidence"] = filtered.Count(p => assistedByProgram.TryGetValue(p.Program, out var a) && a.Label == AssistedLabels.Skipped),
+            ["strictEligible"] = filtered.Count(p => p.Status == "eligible"),
+        };
+
+        var programsArray = new JsonArray();
+        foreach (var plan in filtered)
+        {
+            assistedByProgram.TryGetValue(plan.Program, out var assisted);
+            var labelCode = assisted?.Label ?? (plan.Status == "eligible" ? AssistedLabels.Verified : AssistedLabels.Blocked);
+            programsArray.Add(new JsonObject
+            {
+                ["program"] = plan.Program,
+                ["estate"] = EstateOf(plan.Program),
+                ["strictStatus"] = plan.Status,
+                ["label"] = labelCode,
+                ["labelTitle"] = AssistedLabels.Title(labelCode),
+                ["assisted"] = assisted is null ? null : JsonNode.Parse(JsonSerializer.Serialize(assisted, _jsonOptions)),
+                ["blockers"] = JsonNode.Parse(JsonSerializer.Serialize(plan.Blockers, _jsonOptions)),
+            });
+        }
+
+        return new JsonObject
+        {
+            ["checkedAt"] = readiness.CheckedAt,
+            ["counts"] = counts,
+            ["programs"] = programsArray,
+        };
     }
 
     private async Task<MigrationRunSummary?> EnsureRunSummaryAsync()
@@ -1283,7 +1771,7 @@ public sealed class McpServer
                         }
                         
                         // Check common extensions
-                        var extensions = new[] { ".cbl", ".cpy", ".cob", ".pl1", ".jcl" };
+                        var extensions = new[] { ".cbl", ".cpy", ".dcl", ".cob", ".pl1", ".jcl" };
                         foreach (var ext in extensions)
                         {
                              if (name.Equals(fileName + ext, StringComparison.OrdinalIgnoreCase))

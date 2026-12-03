@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CobolToQuarkusMigration.Agents;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Models;
 using Microsoft.Extensions.Logging;
 
@@ -23,24 +24,31 @@ public static class GeneratedOutputValidator
         CompileGateSettings settings, ILogger logger,
         Func<ParityRepairRequest, Task<IReadOnlyDictionary<string, string>?>>? repair = null,
         MigrationExecutionOptions? execution = null, CancellationToken cancellationToken = default,
-        ConversionSettings? conversionSettings = null)
+        ConversionSettings? conversionSettings = null,
+        CompileRepairAgent? csharpRepairAgent = null)
     {
         var java = targetLanguage == TargetLanguage.Java;
         var language = java ? "Java" : "C#";
         var repositoryRoot = execution?.RepositoryRoot
-            ?? Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+            ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory();
+        var (compileFiles, compileSources) = AssistedIncremental.WithCarriedCompileInputs(
+            outputFolder, sourceRoot, files, sources);
+        var factsDir = ConversionEligibility.FactsDirectory(repositoryRoot);
         var requirementsBySource = new Dictionary<string, IReadOnlyList<RuntimeImplementationRequirement>>(StringComparer.Ordinal);
-        foreach (var source in sources.Where(source => SourceTypeRegistry.IsCobolProgram(source.FileName)))
+        foreach (var source in compileSources.Where(source => SourceTypeRegistry.IsCobolProgram(source.FileName)))
             requirementsBySource[SourcePathHelper.ForFile(source)] = VerifiedRuntimeContext.Load(
-                ConversionEligibility.FactsDirectory(repositoryRoot), sourceRoot,
+                factsDir, sourceRoot,
                 SourcePathHelper.RelativeToSource(SourcePathHelper.ForFile(source), sourceRoot));
-        var runtimeRequirements = requirementsBySource.Values.SelectMany(requirements => requirements).ToArray();
+        var runtimeRequirements = sources
+            .Where(source => SourceTypeRegistry.IsCobolProgram(source.FileName))
+            .SelectMany(source => requirementsBySource.GetValueOrDefault(SourcePathHelper.ForFile(source)) ?? [])
+            .ToArray();
         if (repair is not null)
         {
             var originalRepair = repair;
             repair = request => originalRepair(request with
             {
-                RuntimeRequirements = files.Where(file => request.Files.ContainsKey(file.FilePath))
+                RuntimeRequirements = compileFiles.Where(file => request.Files.ContainsKey(file.FilePath))
                     .SelectMany(file => requirementsBySource.GetValueOrDefault(file.OriginalSourcePath) ?? [])
                     .ToArray()
             });
@@ -54,6 +62,7 @@ public static class GeneratedOutputValidator
             }, new JsonSerializerOptions { WriteIndented = true }), cancellationToken);
         if (java) JavaProjectScaffold.Write(outputFolder, ConversionNamespacePolicy.Root("Java"),
             framework: JavaGeneration.Framework(conversionSettings));
+        AiLoopEvents.SubStageStarted("Conversion parity");
         var markdown = await ConversionParityPostPass.RunAsync(files, outputFolder, language, logger,
             sources.Select(SourcePathHelper.ForFile), repositoryRoot: repositoryRoot,
             repair: repair, sourceDirectory: sourceRoot, applyGate: false, cancellationToken: cancellationToken);
@@ -61,15 +70,26 @@ public static class GeneratedOutputValidator
         CompileGateResult? csharpBuild = null;
         if (settings.Enabled)
         {
+            var beforeCarriedHashes = AssistedIncremental.SnapshotCarriedHashes(outputFolder, AssistedConversionScope.Plan);
+            // Re-read compile inputs so any file rewritten by parity repair carries its current package/content.
+            foreach (var file in compileFiles)
+                if (File.Exists(file.FilePath)) file.Content = await File.ReadAllTextAsync(file.FilePath, cancellationToken);
+            AiLoopEvents.SubStageStarted("Compile gate");
             if (java)
                 javaBuild = await JavaCompileGate.RunAsync(outputFolder, settings, logger, cancellationToken,
-                    execution?.MavenExecutable ?? "mvn", repair, files);
+                    execution?.MavenExecutable ?? "mvn", repair, compileFiles);
             else
                 csharpBuild = await CSharpCompileGate.RunAsync(outputFolder,
                     ConversionNamespacePolicy.Root("C#"), ConversionNamespacePolicy.ForSharedTypes("C#"),
-                    null, settings, logger, cancellationToken: cancellationToken);
+                    csharpRepairAgent, settings, logger, cancellationToken: cancellationToken,
+                    generatedFiles: csharpRepairAgent is null ? null : compileFiles,
+                    sourceFiles: csharpRepairAgent is null ? null : compileSources,
+                    sourceDirectory: csharpRepairAgent is null ? null : sourceRoot);
+            AssistedConversionScope.RecordMutatedCarriedFiles(
+                AssistedIncremental.FindMutatedCarriedFiles(outputFolder, AssistedConversionScope.Plan, beforeCarriedHashes));
             foreach (var file in files)
                 if (File.Exists(file.FilePath)) file.Content = await File.ReadAllTextAsync(file.FilePath, cancellationToken);
+            AiLoopEvents.SubStageStarted("Parity recheck after compile");
             markdown = await ConversionParityPostPass.RunAsync(files, outputFolder, language, logger,
                 sources.Select(SourcePathHelper.ForFile), repositoryRoot: repositoryRoot,
                 sourceDirectory: sourceRoot, applyGate: false, preserveRepairHistory: true, cancellationToken: cancellationToken);

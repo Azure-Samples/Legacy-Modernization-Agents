@@ -17,7 +17,9 @@ public static partial class RektEvidence
         ["Cics_fetchContext"] = "FETCH", ["Cics_runContext"] = "RUN", ["Cics_xctlContext"] = "XCTL",
         ["Cics_sendContext"] = "SEND", ["Cics_receiveContext"] = "RECEIVE", ["Cics_returnContext"] = "RETURN",
         ["Cics_inquireContext"] = "INQUIRE", ["Cics_set_terminalContext"] = "SET", ["Cics_bifContext"] = "BIF",
-        ["Cics_writeqContext"] = "WRITEQ",
+        ["Cics_writeqContext"] = "WRITEQ", ["Cics_readqContext"] = "READQ", ["Cics_deleteqContext"] = "DELETEQ",
+        ["Cics_defineContext"] = "DEFINE", ["Cics_queryContext"] = "QUERY", ["Cics_updateContext"] = "UPDATE",
+        ["Cics_rewindContext"] = "REWIND", ["Cics_startContext"] = "START",
     };
 
     internal static readonly Dictionary<string, string[]> CicsFileOperations = new()
@@ -30,7 +32,7 @@ public static partial class RektEvidence
     // Keyed VSAM access only; matches the native parser's unsupported file options.
     private static readonly HashSet<string> CicsFileUnsupported =
     [
-        "SYSID", "RBA", "RRN", "RBN", "XRBA", "SET", "TOKEN", "MASSINSERT", "GENERIC", "REQID",
+        "SYSID", "RBA", "RRN", "RBN", "XRBA", "SET", "TOKEN", "MASSINSERT", "REQID",
         "DEBKEY", "DEBREC", "UNCOMMITTED", "CONSISTENT", "REPEATABLE", "REPETABLE",
     ];
 
@@ -60,9 +62,9 @@ public static partial class RektEvidence
         var syntax = Get(statement, "syntax");
         if (syntax is not JsonObject || Str(statement, "bindingStatus") != "complete" || Str(statement, "sourceText") is null)
             return false;
-        var rule = Get(statement, "grammarRule");
-        if (!PyJson.PyEquals(Get(syntax, "rule"), rule)) return false;
-        var ruleText = PyJson.Str(rule);
+        var ruleText = StatementRule(statement);
+        if (NativeProducer.IsStarforge ? ruleText is null : !PyJson.PyEquals(Get(syntax, "rule"), Get(statement, "grammarRule")))
+            return false;
         var nodes = SyntaxNodes(syntax);
         var tokens = Tokens(nodes);
         if (ruleText == "Cics_returnContext" && tokens.Select(token => token.ToUpperInvariant()).SequenceEqual(["RETURN"]))
@@ -73,7 +75,7 @@ public static partial class RektEvidence
         {
             var operation = ruleText == "CicsDfhRespLiteralContext" ? "DFHRESP" : "DFHVALUE";
             string[] symbols = operation == "DFHRESP"
-                ? ["NORMAL", "INVREQ", "MAPFAIL", "NOTFINISHED", "NOTFND", "ENDFILE", "DUPREC", "DUPKEY"]
+                ? ["NORMAL", "INVREQ", "MAPFAIL", "NOTFINISHED", "NOTFND", "ENDFILE", "DUPREC", "DUPKEY", "QIDERR", "ITEMERR"]
                 : ["NORMAL", "ABEND", "SECERROR", "UCTRAN", "TRANIDONLY", "NOUCTRAN"];
             return Str(statement, "operation") == operation && tokens.Count == 4
                 && tokens[0].ToUpperInvariant() == operation && tokens[1] == "(" && tokens[3] == ")"
@@ -81,11 +83,12 @@ public static partial class RektEvidence
                 && Full(operation + @"\s*\(\s*" + Regex.Escape(tokens[2]) + @"\s*\)", Str(statement, "sourceText")!.Trim(), true) is not null;
         }
         if (ruleText is not null && (CicsLocalOperations.ContainsKey(ruleText)
-                || CicsFileOperations.ContainsKey(ruleText) && Str(statement, "bindingBasis") == "parsed-cics-file-operation"))
+                || CicsFileOperations.ContainsKey(ruleText) && Str(statement, "bindingBasis") == "parsed-cics-file-operation"
+                || ruleText == "Cics_deleteContext" && Str(statement, "bindingBasis") == "parsed-cics-counter-operation"))
             return NativeCicsLocalBound(statement!, syntax, nodes, tokens);
         if (ruleText != "Cics_writeContext" || Str(statement, "operation") != "WRITE") return false;
-        var files = nodes.Where(node => Str(node, "rule") == "Cics_file_nameContext").ToList();
-        if (files.Count != 1 || !nodes.Any(node => Str(node, "rule") == "Cics_write_fileContext")
+        var files = nodes.Where(node => IsRule(node, "Cics_file_nameContext")).ToList();
+        if (files.Count != 1 || !nodes.Any(node => IsRule(node, "Cics_write_fileContext"))
             || tokens.Any(token => token.ToUpperInvariant() == "SYSID")
             || Get(statement, "resourceBindings") is not JsonArray { Count: 1 } bindings || bindings[0] is not JsonObject binding)
             return false;
@@ -103,8 +106,21 @@ public static partial class RektEvidence
             && 0 <= keyLength && keyLength <= recordSize && recordSize > 0;
     }
 
+    // Command words and option names directly under a CICS command.
+    private static List<string> CommandWords(JsonNode syntax)
+    {
+        var words = new List<string>();
+        foreach (var child in Items(syntax, "children"))
+            if (Has(child, "token")) words.Add(PyJson.PyStr(Get(child, "token")).ToUpperInvariant());
+            else if (NativeProducer.IsStarforge && Str(child, "node") == "CicsOption" && Arr(child, "children") is { Count: > 0 } parts
+                     && Str(parts[0], "token") is { } name)
+                words.Add(name.ToUpperInvariant());
+        return words;
+    }
+
     private static List<string> CicsFileOptions(JsonNode syntax)
     {
+        if (NativeProducer.IsStarforge) return CommandWords(syntax);
         string[] parents = ["Cics_write_fileContext", "Cics_delete_fileContext", "Cics_delete_ridfldContext", "Cics_intoContext"];
         var options = new List<string>();
         void Visit(JsonNode node, string? parentRule)
@@ -113,24 +129,160 @@ public static partial class RektEvidence
             {
                 if (Has(child, "token") && (ReferenceEquals(node, syntax) || parents.Contains(parentRule)))
                     options.Add(PyJson.PyStr(Get(child, "token")).ToUpperInvariant());
-                else if (Has(child, "rule"))
-                    Visit(child!, Str(child, "rule"));
+                else if (HasRule(child))
+                    Visit(child!, RuleOf(child));
             }
         }
-        Visit(syntax, Str(syntax, "rule"));
+        Visit(syntax, RuleOf(syntax));
         return options;
     }
 
-    // WRITEQ TD QUEUE(name) FROM(area) [LENGTH(n)] to a local fixed-record extrapartition output queue.
+    // TS queue options per verb, each with whether it takes an operand; matches the native parser's table.
+    private static readonly Dictionary<string, Dictionary<string, bool>> CicsTsOptions = new()
+    {
+        ["WRITEQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["FROM"] = true, ["LENGTH"] = true, ["NUMITEMS"] = true,
+            ["ITEM"] = true, ["REWRITE"] = false, ["MAIN"] = false, ["AUXILIARY"] = false, ["NOSUSPEND"] = false,
+            ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+        ["READQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["INTO"] = true, ["SET"] = true, ["LENGTH"] = true,
+            ["NUMITEMS"] = true, ["ITEM"] = true, ["NEXT"] = false, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+        ["DELETEQ"] = new()
+        {
+            ["TS"] = false, ["QUEUE"] = true, ["QNAME"] = true, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+        },
+    };
+
+    // WRITEQ/READQ/DELETEQ TS on a queue named by a literal or a runtime data item; CICS needs no definition.
+    private static bool NativeCicsTsqueueBound(JsonNode syntax, string operation, JsonNode? binding)
+    {
+        if (!NativeProducer.IsStarforge || !IsRule(syntax, "Cics_" + operation.ToLowerInvariant() + "_tsContext")
+            || !CicsTsOptions.TryGetValue(operation, out var allowed))
+            return false;
+        var words = CommandWords(syntax).Skip(1).ToList();
+        if (words.Distinct().Count() != words.Count
+            || words.Any(word => !allowed.TryGetValue(word, out var operand) || CicsOperands(syntax, word).Count != (operand ? 1 : 0))
+            || operation == "WRITEQ" && (!words.Contains("FROM") || words.Contains("REWRITE") && !words.Contains("ITEM"))
+            || operation == "READQ" && words.Count(word => word is "INTO" or "SET") != 1
+            || words.Contains("ITEM") && words.Contains("NEXT") || words.Contains("MAIN") && words.Contains("AUXILIARY"))
+            return false;
+        var names = words.Where(word => word is "QUEUE" or "QNAME").ToList();
+        if (names.Count != 1 || Str(binding, "kind") != "CICS_TSQUEUE" || Str(binding, "definitionScope") != "cics-dynamic-storage"
+            || !KeysAre(binding, "kind", "name", "definitionScope", "targetResolution"))
+            return false;
+        var queue = CicsOperands(syntax, names[0])[0];
+        var resolution = Get(binding, "targetResolution");
+        if (IsLiteralResolution(resolution) && resolution is not null)
+            return CicsLiteral(queue, 1, names[0] == "QNAME" ? 16 : 8) is { } literal && Str(binding, "name") == literal;
+        var text = SyntaxText(queue);
+        return KeysAre(resolution, "kind", "operand") && Str(resolution, "kind") == "runtime-data-item"
+            && text.Length > 2 && Str(resolution, "operand") == text[1..^1].ToUpperInvariant() && Str(binding, "name") == Str(resolution, "operand")
+            && SyntaxNodes(queue).Any(node => IsRule(node, "VariableNameUsageContext"));
+    }
+
+    // Named counter options per verb beyond COUNTER/DCOUNTER, POOL, NOSUSPEND and RESP; matches the native parser.
+    private static readonly Dictionary<string, string[]> CicsCounterOptions = new()
+    {
+        ["DEFINE"] = ["VALUE", "MINIMUM", "MAXIMUM"],
+        ["GET"] = ["VALUE", "INCREMENT", "REDUCE", "WRAP", "COMPAREMIN", "COMPAREMAX"],
+        ["QUERY"] = ["VALUE", "MINIMUM", "MAXIMUM"],
+        ["UPDATE"] = ["VALUE", "COMPAREMIN", "COMPAREMAX"],
+        ["REWIND"] = [],
+        ["DELETE"] = [],
+    };
+
+    // DEFINE/GET/QUERY/UPDATE/REWIND/DELETE COUNTER|DCOUNTER on the named counter server; no CSD definition.
+    private static bool NativeCicsCounterBound(JsonNode syntax, string operation, JsonNode? binding)
+    {
+        if (!NativeProducer.IsStarforge || !IsRule(syntax, "Cics_counterContext") || !CicsCounterOptions.TryGetValue(operation, out var extra))
+            return false;
+        var words = CommandWords(syntax).Skip(1).ToList();
+        string[] common = ["COUNTER", "DCOUNTER", "POOL", "NOSUSPEND", "RESP", "RESP2", "NOHANDLE"];
+        var types = words.Where(word => word is "COUNTER" or "DCOUNTER").ToList();
+        if (words.Distinct().Count() != words.Count || types.Count != 1
+            || words.Any(word => !(common.Contains(word) || extra.Contains(word))
+                || CicsOperands(syntax, word).Count != (word is "NOSUSPEND" or "NOHANDLE" or "WRAP" or "REDUCE" ? 0 : 1))
+            || operation is "GET" or "UPDATE" && !words.Contains("VALUE")
+            || operation == "DEFINE" && words.Contains("MINIMUM") && !words.Contains("VALUE"))
+            return false;
+        var pool = Get(binding, "pool");
+        var pools = CicsOperands(syntax, "POOL");
+        var poolBound = pools.Count == 0
+            ? PyJson.PyEquals(pool, new JsonObject { ["selection"] = "default" })
+            : KeysAre(pool, "selection", "name", "targetResolution") && Str(pool, "selection") == "named"
+              && CicsCounterName(pools[0], Get(pool, "targetResolution"), 8) is { } poolName && Str(pool, "name") == poolName;
+        return poolBound && Str(binding, "kind") == "CICS_COUNTER" && Str(binding, "counterType") == types[0]
+            && Str(binding, "definitionScope") == "cics-named-counter-server"
+            && KeysAre(binding, "kind", "name", "counterType", "definitionScope", "pool", "targetResolution")
+            && CicsCounterName(CicsOperands(syntax, types[0])[0], Get(binding, "targetResolution"), 16) is { } name
+            && Str(binding, "name") == name;
+    }
+
+    // A counter or pool name: a literal or read-only constant in IBM's name alphabet, or a runtime data item.
+    private static string? CicsCounterName(JsonNode operand, JsonNode? resolution, int maximum)
+    {
+        if (Str(resolution, "kind") == "runtime-data-item")
+        {
+            var text = SyntaxText(operand);
+            return KeysAre(resolution, "kind", "operand") && text.Length > 2 && Str(resolution, "operand") == text[1..^1].ToUpperInvariant()
+                && SyntaxNodes(operand).Any(node => IsRule(node, "VariableNameUsageContext")) ? Str(resolution, "operand") : null;
+        }
+        var value = CicsConstantOperand(operand, resolution, 1, maximum);
+        return value is not null && Full("[A-Z@$#][A-Z0-9@$#_]*", value) is not null ? value : null;
+    }
+
+    private static readonly Dictionary<string, bool> CicsStartOptions = new()
+    {
+        ["TRANSID"] = true, ["INTERVAL"] = true, ["TIME"] = true, ["AFTER"] = false, ["AT"] = false, ["HOURS"] = true,
+        ["MINUTES"] = true, ["SECONDS"] = true, ["RESP"] = true, ["RESP2"] = true, ["NOHANDLE"] = false,
+    };
+
+    // START TRANSID with an optional INTERVAL, TIME, or AFTER/AT HOURS/MINUTES/SECONDS; no data, terminal or remote options.
+    private static bool NativeCicsStartBound(JsonNode syntax, List<JsonNode?> transactions)
+    {
+        var words = CommandWords(syntax).Skip(1).ToList();
+        var relative = words.Contains("AFTER") || words.Contains("AT");
+        return NativeProducer.IsStarforge && words.Distinct().Count() == words.Count
+            && words.All(word => CicsStartOptions.TryGetValue(word, out var operand) && CicsOperands(syntax, word).Count == (operand ? 1 : 0))
+            && words.Count(word => word is "INTERVAL" or "TIME" or "AFTER" or "AT") <= 1
+            && relative == words.Any(word => word is "HOURS" or "MINUTES" or "SECONDS")
+            && words.Contains("TRANSID") && NativeCicsContinuationBound(syntax, transactions, "interval-start");
+    }
+
+    // TD queues CICS supplies in group DFHDCTG; the estate's CSD need not define them.
+    private const string CicsTdQueueDocumentation = "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions";
+    internal static readonly HashSet<string> CicsSuppliedTdQueues = ["CESE", "CESO", "CSML", "CSMT", "CSSL"];
+
+    internal static bool CicsSuppliedTdQueueValid(string name, JsonNode? definition) =>
+        CicsSuppliedTdQueues.Contains(name)
+        && KeysAre(definition, "kind", "platform", "documentation", "supplyingGroup", "purpose", "targetSemantics")
+        && Str(definition, "kind") == "cics-supplied-td-queue" && Str(definition, "platform") == "IBM CICS Transaction Server for z/OS"
+        && Str(definition, "supplyingGroup") == "DFHDCTG"
+        && Items(definition, "documentation").Any(item => PyJson.Str(item) == CicsTdQueueDocumentation)
+        && PyJson.Truthy(Get(definition, "purpose")) && PyJson.Truthy(Get(definition, "targetSemantics"));
+
+    // WRITEQ TD QUEUE(name) FROM(area) [LENGTH(n)] to a local fixed-record extrapartition output queue,
+    // or to a CICS-supplied queue documented in the configured profile.
     private static bool NativeCicsTdqueueBound(JsonNode syntax, JsonNode? binding)
     {
         var children = Items(syntax, "children").ToList();
         var queues = CicsOperands(syntax, "QUEUE");
-        if (children.Count != 2 || Str(children[1], "rule") != "Cics_writeq_tdContext" || queues.Count != 1
+        var form = NativeProducer.IsStarforge ? IsRule(syntax, "Cics_writeq_tdContext")
+            : children.Count == 2 && IsRule(children[1], "Cics_writeq_tdContext");
+        if (!form || queues.Count != 1
             || CicsOperands(syntax, "FROM").Count != 1 || CicsOperands(syntax, "LENGTH").Count > 1
             || CicsOperands(syntax, "SYSID").Count > 0)
             return false;
         var name = CicsConstantOperand(queues[0], Get(binding, "targetResolution"), 1, 4);
+        if (Str(binding, "definitionScope") == "cics-supplied")
+            return name is not null && Str(binding, "name") == name
+                && KeysAre(binding, "kind", "name", "definitionScope", "profileKind", "profileName", "sourcePath", "sourceSha256",
+                    "definition", "targetResolution")
+                && NativeProfileReference(binding) && CicsSuppliedTdQueueValid(name, Get(binding, "definition"));
         var attributes = Get(binding, "attributes");
         return name is not null && Str(binding, "name") == name
             && KeysAre(binding, "kind", "name", "sourcePath", "sourceSha256", "attributes", "targetResolution")
@@ -144,12 +296,16 @@ public static partial class RektEvidence
 
     private static bool NativeCicsFileBound(JsonNode syntax, string operation, JsonNode? binding)
     {
-        var names = SyntaxNodes(syntax).Where(node => Str(node, "rule") == "Cics_file_nameContext").ToList();
+        var names = SyntaxNodes(syntax).Where(node => IsRule(node, "Cics_file_nameContext")).ToList();
         var options = CicsFileOptions(syntax);
         if (names.Count != 1 || Items(names[0], "children").Count() != 2
-            || Str(Arr(names[0], "children")![1], "rule") != "Cics_nameContext"
+            || !IsRule(Arr(names[0], "children")![1], "Cics_nameContext")
             || options.Any(CicsFileUnsupported.Contains)
-            || Str(syntax, "rule") == "Cics_deleteContext" && Items(syntax, "children").Count() != 2)
+            || !NativeProducer.IsStarforge && IsRule(syntax, "Cics_deleteContext") && Items(syntax, "children").Count() != 2)
+            return false;
+        // A generic key search compares the leading KEYLENGTH bytes of RIDFLD; Starforge records both options.
+        if (options.Contains("GENERIC") && !(NativeProducer.IsStarforge && operation is "READ" or "STARTBR" or "DELETE"
+                && CicsOperands(syntax, "KEYLENGTH").Count == 1 && CicsOperands(syntax, "RIDFLD").Count == 1))
             return false;
         var name = CicsConstantOperand(Arr(names[0], "children")![1], Get(binding, "targetResolution"), 1, 8);
         var attributes = Get(binding, "attributes") as JsonObject;
@@ -200,8 +356,8 @@ public static partial class RektEvidence
             var children = Items(node, "children").ToList();
             for (var index = 1; index < children.Count; index++)
             {
-                if ((Str(children[index - 1], "token") ?? "").ToUpperInvariant() != option || !Has(children[index], "rule")) continue;
-                operands.Add(option == "MAP" && Str(children[index], "rule") == "Cics_receive_mapContext"
+                if ((Str(children[index - 1], "token") ?? "").ToUpperInvariant() != option || !HasRule(children[index])) continue;
+                operands.Add(option == "MAP" && IsRule(children[index], "Cics_receive_mapContext")
                     ? Arr(children[index], "children")![0]! : children[index]!);
             }
         }
@@ -240,31 +396,41 @@ public static partial class RektEvidence
     // SEND FROM(area) LENGTH|FLENGTH(n) [WAIT] [ERASE] [RESP/NOHANDLE]: a raw write to the principal facility.
     private static bool CicsPlainSend(JsonNode syntax)
     {
+        if (NativeProducer.IsStarforge) return NativeProducer.PlainSend(CommandWords(syntax));
         static bool Tail(JsonNode? node)
         {
-            if (Str(node, "rule") == "Cics_handle_responseContext") return true;
+            if (IsRule(node, "Cics_handle_responseContext")) return true;
             if (Has(node, "token")) return PyJson.PyStr(Get(node, "token")).ToUpperInvariant() is "WAIT" or "ERASE";
-            return Str(node, "rule") is { } rule && PlainSendTail.Contains(rule)
+            return RuleOf(node) is { } rule && PlainSendTail.Contains(rule)
                 && (rule != "Cics_send_eraseContext" || Items(node, "children").Count() == 1)
                 && Items(node, "children").All(Tail);
         }
         var children = Items(syntax, "children").ToList();
         var group = children.Count == 2 ? children[1] : null;
-        var parts = Str(group, "rule") == "Cics_send_groupContext" ? Items(group, "children").ToList() : [];
-        return parts.Count == 2 && Str(parts[0], "rule") == "Cics_send_fromContext" && Tail(parts[1]);
+        var parts = IsRule(group, "Cics_send_groupContext") ? Items(group, "children").ToList() : [];
+        return parts.Count == 2 && IsRule(parts[0], "Cics_send_fromContext") && Tail(parts[1]);
+    }
+
+    // RECEIVE without MAP under Starforge: the option words and each option's operand count.
+    private static bool CicsPlainReceive(JsonNode syntax)
+    {
+        var words = CommandWords(syntax);
+        return NativeProducer.PlainReceive(words)
+            && words.Skip(1).All(word => CicsOperands(syntax, word).Count == (NativeProducer.PlainReceiveOptions[word] ? 1 : 0));
     }
 
     private static bool CicsTerminalVariant(JsonNode syntax)
     {
         var nodes = SyntaxNodes(syntax);
-        var rules = nodes.Select(node => Str(node, "rule")).ToHashSet();
+        var rules = nodes.SelectMany(Rules).ToHashSet();
         var tokens = UpperTokens(syntax);
-        var supported = Str(syntax, "rule") switch
+        var supported = RuleOf(syntax) switch
         {
             "Cics_sendContext" => rules.Overlaps(["Cics_send_control_minContext", "Cics_send_map_minContext", "Cics_send_text_stdContext"])
                 || CicsPlainSend(syntax),
             "Cics_receiveContext" => rules.Contains("Cics_receive_mapContext") && !rules.Contains("Cics_receive_mappingdevContext")
-                && CicsOperands(syntax, "INPARTN").Count == 0,
+                && CicsOperands(syntax, "INPARTN").Count == 0
+                || NativeProducer.IsStarforge && CicsPlainReceive(syntax),
             "Cics_returnContext" => !rules.Contains("Cics_return_inputmsgContext") && !tokens.Any(token => token is "CHANNEL" or "ENDACTIVITY"),
             "Cics_inquireContext" => rules.Contains("Cics_inquire_programContext") && CicsOperands(syntax, "PROGRAM").Count == 1
                 || rules.Contains("Cics_inquire_terminalContext")
@@ -297,7 +463,7 @@ public static partial class RektEvidence
             if (value is null && Str(proof, "kind") == "structured-reaching-assignments")
             {
                 // One SEND names one screen: only a reaching proof with a single possible name binds it.
-                var reaching = Str(syntax, "rule") == "Cics_sendContext" ? CicsReachingOperand(operand, proof, 1, 7) : null;
+                var reaching = IsRule(syntax, "Cics_sendContext") ? CicsReachingOperand(operand, proof, 1, 7) : null;
                 value = reaching is { Count: 1 } ? reaching[0] : null;
             }
             return value;
@@ -305,7 +471,7 @@ public static partial class RektEvidence
         var name = Screen(maps[0], Get(resolution, "map"));
         var mapset = mapsets.Count > 0 ? Screen(mapsets[0], Get(resolution, "mapset")) : name;
         var definition = Has(binding, "definition") ? Get(binding, "definition") : new JsonObject();
-        string[] modes = Str(syntax, "rule") == "Cics_receiveContext" ? ["IN", "INOUT"] : ["OUT", "INOUT"];
+        string[] modes = IsRule(syntax, "Cics_receiveContext") ? ["IN", "INOUT"] : ["OUT", "INOUT"];
         return name is not null && mapset is not null && Str(binding, "kind") == "CICS_MAP"
             && StrEquals(Get(binding, "name"), name) && StrEquals(Get(binding, "mapset"), mapset)
             && definition is JsonObject && StrEquals(Get(definition, "name"), name) && StrEquals(Get(definition, "mapset"), mapset)
@@ -314,7 +480,7 @@ public static partial class RektEvidence
             && new[] { "sourceSha256", "layoutSha256", "outputSha256" }.All(key => IsHex64(Get(binding, key)));
     }
 
-    private static bool NativeCicsContinuationBound(JsonNode syntax, List<JsonNode?> transactions)
+    private static bool NativeCicsContinuationBound(JsonNode syntax, List<JsonNode?> transactions, string effect = "transaction-continuation")
     {
         var operands = CicsOperands(syntax, "TRANSID");
         if (operands.Count == 0) return transactions.Count == 0;
@@ -324,9 +490,8 @@ public static partial class RektEvidence
         var attributes = Has(transaction, "attributes") ? Get(transaction, "attributes") : new JsonObject();
         var program = Has(transaction, "programBinding") ? Get(transaction, "programBinding") : new JsonObject();
         return name is not null && StrEquals(Get(transaction, "name"), name)
-            && Str(transaction, "controlEffect") == "transaction-continuation"
-            && KeysAre(attributes, "program", "dynamic", "routable", "status")
-            && Str(attributes, "dynamic") == "NO" && Str(attributes, "routable") == "NO" && Str(attributes, "status") == "ENABLED"
+            && Str(transaction, "controlEffect") == effect
+            && CicsTransactionAttributesValid(attributes)
             && program is JsonObject && Str(program, "kind") == "CICS_PROGRAM"
             && PyJson.PyEquals(Get(program, "name"), Get(attributes, "program"))
             && CicsProgramAttributesValid(Get(program, "attributes"))
@@ -337,7 +502,7 @@ public static partial class RektEvidence
 
     private static string? EntryName(JsonNode? syntax, string? none)
     {
-        var entries = SyntaxNodes(syntax).Where(node => Str(node, "rule") == "EntryNameContext").ToList();
+        var entries = SyntaxNodes(syntax).Where(node => IsRule(node, "EntryNameContext")).ToList();
         return entries.Count == 1 ? SyntaxText(entries[0]).ToUpperInvariant() : entries.Count == 0 ? none : null;
     }
 
@@ -362,10 +527,10 @@ public static partial class RektEvidence
         if (EntryName(definition, "FILLER") != names[0]) return false;
         if (names.Count == 1) return true;
         if (Get(binding, "qualificationPath") is not JsonArray { Count: >= 2 } path || !PyJson.PyEquals(path[^1], definition)
-            || path.Any(item => item is not JsonObject || Str(item, "rule") != "DataDescriptionEntryFormat1Context" || SyntaxNodes(item).Count == 0))
+            || path.Any(item => item is not JsonObject || !IsRule(item, "DataDescriptionEntryFormat1Context") || SyntaxNodes(item).Count == 0))
             return false;
         if (!LevelsValid(FirstTokens(path))
-            || path.Take(path.Count - 1).Any(item => SyntaxNodes(item).Any(node => Str(node, "rule") == "DataPictureClauseContext")))
+            || path.Take(path.Count - 1).Any(item => SyntaxNodes(item).Any(node => IsRule(node, "DataPictureClauseContext"))))
             return false;
         var ancestors = path.Take(path.Count - 1).Reverse().Select(item => EntryName(item, "FILLER")).ToList();
         var cursor = 0;
@@ -385,14 +550,14 @@ public static partial class RektEvidence
         if (Full("[A-Z][A-Z0-9_-]*", tokens[0]) is null || Full("[A-Z][A-Z0-9_-]*|[1-9][0-9]{0,3}", tokens[2]) is null
             || EntryName(definition, null) != tokens[0] || Get(binding, "qualificationPath") is not JsonArray { Count: > 0 } path
             || !PyJson.PyEquals(path[^1], definition)
-            || path.Any(item => item is not JsonObject || Str(item, "rule") != "DataDescriptionEntryFormat1Context")
-            || path.Count(item => SyntaxNodes(item).Any(node => Str(node, "rule") == "DataOccursClauseContext")) != 1)
+            || path.Any(item => item is not JsonObject || !IsRule(item, "DataDescriptionEntryFormat1Context"))
+            || path.Count(item => SyntaxNodes(item).Any(node => IsRule(node, "DataOccursClauseContext"))) != 1)
             return false;
         var levels = FirstTokens(path);
         if (!LevelsValid(levels) || int.Parse(levels[0]) != 1) return false;
         if (PyCompat.IsDigits(tokens[2])) return !Has(binding, "subscriptSyntax");
         var subscript = Get(binding, "subscriptSyntax");
-        return Str(subscript, "rule") is "DataDescriptionEntryFormat1Context" or "DataDescriptionEntryFormat1Level77Context"
+        return RuleOf(subscript) is "DataDescriptionEntryFormat1Context" or "DataDescriptionEntryFormat1Level77Context"
             && EntryName(subscript, null) == tokens[2];
     }
 }

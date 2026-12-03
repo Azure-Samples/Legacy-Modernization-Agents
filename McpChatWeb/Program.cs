@@ -15,24 +15,7 @@ using Neo4j.Driver;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Configure Kestrel with SO_REUSEADDR to allow port reuse
-builder.WebHost.ConfigureKestrel(serverOptions =>
-{
-	// Allow address reuse to prevent "address already in use" errors
-	serverOptions.ConfigureEndpointDefaults(listenOptions =>
-	{
-		listenOptions.UseConnectionLogging();
-	});
-
-	// doctor.sh passes the port it resolved from MCP_WEB_PORT; a lone portal keeps 5028.
-	var portalPort = int.TryParse(Environment.GetEnvironmentVariable("MCP_WEB_PORT"), out var webPort) ? webPort
-		: int.TryParse(Environment.GetEnvironmentVariable("ASPNETCORE_HTTP_PORTS"), out var httpPorts) ? httpPorts
-		: 5028;
-	serverOptions.ListenAnyIP(portalPort, listenOptions =>
-	{
-		listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
-	});
-});
+PortalHostBinding.Configure(builder);
 
 builder.Services.Configure<McpOptions>(builder.Configuration.GetSection("Mcp"));
 builder.Services.PostConfigure<McpOptions>(options =>
@@ -90,21 +73,26 @@ builder.Services.AddSingleton<IMcpClient, McpProcessClient>();
 // Register ProcessManager for run management from the portal
 builder.Services.AddSingleton<McpChatWeb.Services.ProcessManager>(sp =>
 {
-	var contentRoot = builder.Environment.ContentRootPath;
-	var repoRoot = Path.GetFullPath("..", contentRoot);
-	if (!File.Exists(Path.Combine(repoRoot, "doctor.sh")))
-		repoRoot = contentRoot; // fallback
+	// REPO_ROOT (set in the container image), else the checkout above the content root, else the content root.
+	var repoRoot = McpChatWeb.Services.RepositoryRoot.Resolve(builder.Environment.ContentRootPath);
 	return new McpChatWeb.Services.ProcessManager(repoRoot);
 });
 
 builder.Services.AddSingleton<PortalState>();
+builder.Services.AddSingleton<PortalModelConfig>(sp =>
+	new PortalModelConfig(
+		sp.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>(),
+		sp.GetRequiredService<PortalState>(),
+		builder.Environment.ContentRootPath));
 
-// Singletons: stateless readers over the filesystem and the scan cache.
+// Singletons: stateless readers over the filesystem and the scan cache, plus host-owned graph pool.
+builder.Services.AddSingleton<McpChatWeb.Services.RektNeo4j>();
 builder.Services.AddSingleton<McpChatWeb.Services.RektEstateReader>();
 builder.Services.AddSingleton<McpChatWeb.Services.ConversionParityReader>();
 builder.Services.AddSingleton<McpChatWeb.Services.ModernizationIntelligenceService>();
 builder.Services.AddSingleton<McpChatWeb.Services.EstateGraphService>();
 builder.Services.AddSingleton<McpChatWeb.Services.AiLoopReader>();
+builder.Services.AddSingleton<McpChatWeb.Services.TokenUsageReader>();
 
 builder.Services.AddOpenApi();
 
@@ -113,7 +101,9 @@ var app = builder.Build();
 // Helper to resolve the migration database path consistently
 string GetMigrationDbPath()
 {
-	var envPath = Environment.GetEnvironmentVariable("MIGRATION_DB_PATH");
+	// Read through configuration so the MIGRATION_DB_PATH environment variable still wins, while
+	// test hosts can point the portal at their own database without changing process-wide state.
+	var envPath = app.Configuration["MIGRATION_DB_PATH"];
 	if (!string.IsNullOrEmpty(envPath) && File.Exists(envPath))
 	{
 		return Path.GetFullPath(envPath);
@@ -148,17 +138,8 @@ async Task CleanupStaleRunsAsync()
 		await using var connection = new SqliteConnection($"Data Source={dbPath}");
 		await connection.OpenAsync();
 
-		// Mark runs that have been "Running" for more than 1 hour as "Cancelled"
-		// This handles crashed processes that didn't update their status
-		await using var command = connection.CreateCommand();
-		command.CommandText = @"
-			UPDATE runs 
-			SET status = 'Cancelled', 
-			    completed_at = datetime('now')
-			WHERE status = 'Running' 
-			AND datetime(started_at) < datetime('now', '-1 hour')";
-		
-		var affected = await command.ExecuteNonQueryAsync();
+		var affected = await McpChatWeb.Services.StaleRunCleanup.CancelStaleAsync(connection,
+			McpChatWeb.Services.RepositoryRoot.Resolve(), DateTime.UtcNow, McpChatWeb.Services.StaleRunCleanup.QuietFor);
 		if (affected > 0)
 		{
 			Console.WriteLine($"🧹 Cleaned up {affected} stale run(s) that were stuck in 'Running' status");
@@ -365,7 +346,11 @@ app.MapGet("/api/chat/settings", () =>
 	return Results.Ok(new { options.MaxHistoryMessages, options.MaxSavedConversations });
 });
 
-app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, CancellationToken cancellationToken) =>
+const string NoMigrationRunsChatAnswer =
+	"There are no migration runs yet, so there is nothing to answer from. "
+	+ "Start one with `./doctor.sh run` (full migration) or `./doctor.sh reverse-eng` (analysis only), then ask again.";
+
+app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, McpChatWeb.Services.ProcessManager processManager, McpChatWeb.Services.RektEstateReader rektReader, McpChatWeb.Services.EstateGraphService estateGraphService, McpChatWeb.Services.RektNeo4j rektNeo4j, CancellationToken cancellationToken) =>
 {
 	if (string.IsNullOrWhiteSpace(request.Prompt))
 	{
@@ -428,9 +413,7 @@ app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, Cancella
 		var targetRunId = await RunResolver.ResolveAsync(request.Prompt, GetMigrationDbPath(), cancellationToken);
 		if (targetRunId is null)
 		{
-			return Results.Ok(new ChatResponse(
-				"There are no migration runs on record yet, so there is nothing to answer from. "
-				+ "Run a migration first, then ask again.", null));
+			return Results.Ok(new ChatResponse(NoMigrationRunsChatAnswer, null));
 		}
 
 		// Try to get analysis from MCP
@@ -604,7 +587,7 @@ app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, Cancella
 		}
 
 		// If MCP fails, try direct database query
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 		if (File.Exists(dbPath))
 		{
 			try
@@ -747,7 +730,7 @@ app.MapPost("/api/chat", async (ChatRequest request, IMcpClient client, Cancella
 		try
 		{
 			// Build the response directly by calling the search endpoint logic
-			var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+			var dbPath = GetMigrationDbPath();
 			var dbExists = File.Exists(dbPath);
 
 			// Get Neo4j data
@@ -838,7 +821,7 @@ You can still access the data directly:
 	try
 	{
 		// Get context from SQLite database
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 		var contextData = "";
 
 		if (File.Exists(dbPath))
@@ -876,7 +859,9 @@ You can still access the data directly:
 				{
 					if (await reader.ReadAsync(cancellationToken))
 					{
-						contextData += $"Total COBOL files: {reader.GetInt32(0)} ({reader.GetInt32(2)} programs, {reader.GetInt32(1)} copybooks)\n";
+						// SUM over an empty cobol_files table is NULL, not 0.
+						int CountAt(int ordinal) => reader.IsDBNull(ordinal) ? 0 : reader.GetInt32(ordinal);
+						contextData += $"Total COBOL files: {CountAt(0)} ({CountAt(2)} programs, {CountAt(1)} copybooks)\n";
 					}
 				}
 
@@ -997,16 +982,80 @@ You can still access the data directly:
 			}
 		}
 
-		// Augment the prompt with SQLite context
+		// Include verified Estate Mission Control readiness whenever parser evidence exists under output/rekt,
+		// so Chat with your service can explain Verified / With assumptions / Blocked / Skipped programs before or after runs.
+		if (await processManager.TryGetEstateReadinessAsync(rektReader.SourceFolderName, cancellationToken) is { } readiness)
+		{
+			var readinessContext = CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessChatFormatter.FormatContext(readiness, request.Prompt);
+			if (!string.IsNullOrWhiteSpace(readinessContext))
+			{
+				if (contextData.Length > 0 && !contextData.EndsWith('\n')) contextData += "\n";
+				contextData += readinessContext;
+			}
+		}
+
+		// Include the Estate Dependency Graph (programs, copybooks, transactions, Db2 tables, VSAM, JCL, clusters & hubs)
+		// and the Neo4j AST/CFG/JCL graph so Chat sees the same graph structures as the portal's graph tabs.
+		try
+		{
+			CobolToQuarkusMigration.Estate.EstateGraph? estateGraph = null;
+			if (string.Equals(Path.GetFullPath(rektReader.RepoRoot), Path.GetFullPath(processManager.RepoRoot), StringComparison.OrdinalIgnoreCase))
+			{
+				(estateGraph, _) = await estateGraphService.GetGraphAsync(cancellationToken);
+			}
+			else
+			{
+				var scopedSource = Path.Combine(processManager.RepoRoot, rektReader.SourceFolderName ?? "source");
+				var scopedFacts = Path.Combine(processManager.RepoRoot, "output", "rekt");
+				if (Directory.Exists(scopedSource) || Directory.Exists(scopedFacts))
+					estateGraph = CobolToQuarkusMigration.Estate.EstateGraphBuilder.Build(scopedSource, scopedFacts);
+			}
+
+			if (estateGraph is not null && estateGraph.Nodes.Count > 0)
+			{
+				var estateGraphContext = CobolToQuarkusMigration.Estate.EstateGraphChatFormatter.FormatContext(estateGraph, request.Prompt);
+				if (!string.IsNullOrWhiteSpace(estateGraphContext))
+				{
+					if (contextData.Length > 0 && !contextData.EndsWith('\n')) contextData += "\n";
+					contextData += estateGraphContext;
+				}
+			}
+		}
+		catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+		{
+			throw;
+		}
+		catch (Exception graphEx)
+		{
+			Console.WriteLine($"⚠️ Estate graph chat context skipped: {graphEx.Message}");
+		}
+
+		if (rektNeo4j.IsConfigured)
+		{
+			var neo4jContext = await CobolToQuarkusMigration.Estate.Neo4jGraphChatReader.QueryContextAsync(
+				rektNeo4j.Driver, McpChatWeb.Services.RektNeo4j.Uri, request.Prompt, cancellationToken);
+			if (!string.IsNullOrWhiteSpace(neo4jContext))
+			{
+				if (contextData.Length > 0 && !contextData.EndsWith('\n')) contextData += "\n";
+				contextData += neo4jContext;
+			}
+		}
+
+		// Augment the prompt with SQLite, readiness, and graph context
 		var augmentedPrompt = request.Prompt;
 		if (!string.IsNullOrEmpty(contextData))
 		{
-			augmentedPrompt = $"CONTEXT FROM DATABASE (reference only):\n{contextData}\n\n{ReportChat.AnswerOnlyRule}\n\n{ReportChat.FormatHistory(request.History, reportOptions)}USER QUESTION: {request.Prompt}";
-			Console.WriteLine($"💡 Augmented prompt with SQLite context ({contextData.Length} chars)");
+			augmentedPrompt = $"CONTEXT FROM DATABASE AND GRAPHS (SQLite runs, Estate Mission Control readiness, Estate Dependency Graph, and Neo4j AST/CFG/JCL Graph — reference only):\n{contextData}\n\n{ReportChat.AnswerOnlyRule}\n\n{ReportChat.FormatHistory(request.History, reportOptions)}USER QUESTION: {request.Prompt}";
+			Console.WriteLine($"💡 Augmented prompt with database + graph context ({contextData.Length} chars)");
 		}
 
 		var normalResponse = await client.SendChatAsync(augmentedPrompt, new ChatSendOptions(MaxOutputTokens: reportOptions.MaxAnswerTokens), cancellationToken);
 		return Results.Ok(new ChatResponse(normalResponse, null));
+	}
+	// The MCP server exits on purpose when the database has no runs; that is not an AI or sign-in failure.
+	catch (McpServerUnavailableException ex) when (ex.NoMigrationRuns)
+	{
+		return Results.Ok(new ChatResponse(NoMigrationRunsChatAnswer, null));
 	}
 	catch (Exception ex)
 	{
@@ -1016,6 +1065,10 @@ You can still access the data directly:
 		{
 			var normalResponse = await client.SendChatAsync(request.Prompt, new ChatSendOptions(MaxOutputTokens: reportOptions.MaxAnswerTokens), cancellationToken);
 			return Results.Ok(new ChatResponse(normalResponse, null));
+		}
+		catch (McpServerUnavailableException innerEx) when (innerEx.NoMigrationRuns)
+		{
+			return Results.Ok(new ChatResponse(NoMigrationRunsChatAnswer, null));
 		}
 		catch (Exception innerEx)
 		{
@@ -1447,15 +1500,8 @@ app.MapPost("/api/runs/cleanup-stale", async () =>
 		await using var connection = new SqliteConnection($"Data Source={dbPath}");
 		await connection.OpenAsync();
 
-		await using var command = connection.CreateCommand();
-		command.CommandText = @"
-			UPDATE runs 
-			SET status = 'Cancelled', 
-			    completed_at = datetime('now')
-			WHERE status = 'Running' 
-			AND datetime(started_at) < datetime('now', '-1 hour')";
-
-		var affected = await command.ExecuteNonQueryAsync();
+		var affected = await McpChatWeb.Services.StaleRunCleanup.CancelStaleAsync(connection,
+			McpChatWeb.Services.RepositoryRoot.Resolve(), DateTime.UtcNow, McpChatWeb.Services.StaleRunCleanup.QuietFor);
 		Console.WriteLine($"🧹 Cleaned up {affected} stale run(s)");
 		return Results.Ok(new { success = true, cleanedUp = affected });
 	}
@@ -1717,7 +1763,7 @@ app.MapGet("/api/runs/{runId}/report", async (string runId) =>
 		Console.WriteLine($"📝 Generating migration report for run {parsedRunId.Value}...");
 
 		// Get all data for the run from SQLite
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 
 		if (!File.Exists(dbPath))
 		{
@@ -3082,7 +3128,7 @@ app.MapGet("/api/search/run/{runId}", async (string runId, IMcpClient client, Ca
 			return Results.BadRequest(new { error = "Invalid runId" });
 		}
 		// Get SQLite data - provide query instructions
-		var dbPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "Data", "migration.db");
+		var dbPath = GetMigrationDbPath();
 		var sqliteData = new
 		{
 			run_id = parsedRunId.Value,
@@ -3377,33 +3423,29 @@ app.MapGet("/api/documentation/reverse-engineering-report", async () =>
 });
 
 // Database health check endpoint
-app.MapGet("/api/health/databases", async () =>
+app.MapGet("/api/health/databases", async (PortalModelConfig modelConfig) =>
 {
 	var result = new
 	{
 		sqlite = new { connected = false, status = "Unknown", path = "" },
-		neo4j = new { connected = false, status = "Unknown", uri = "" },
+		neo4j = new { connected = false, status = "Unknown", uri = "", hint = "" },
 		aiModel = new { connected = false, status = "Unknown", modelId = "", codexModelId = "" }
 	};
 
-	// Check AI Model Configuration
 	try
 	{
-		var config = app.Configuration;
-		// Try to get from environment variable first or config section
-		var chatModelId = config.GetValue<string>("AISETTINGS__CHATMODELID") 
-						  ?? config.GetValue<string>("AISettings:ChatModelId") 
-						  ?? "Unknown";
-		
-		var codexModelId = config.GetValue<string>("AISETTINGS__MODELID") 
-						  ?? config.GetValue<string>("AISettings:ModelId") 
-						  ?? "Unknown";
-		
+		var snapshot = modelConfig.Resolve();
 		result = new
 		{
 			sqlite = result.sqlite,
 			neo4j = result.neo4j,
-			aiModel = new { connected = true, status = "Configured", modelId = chatModelId, codexModelId = codexModelId }
+			aiModel = new
+			{
+				connected = snapshot.Connected,
+				status = snapshot.Status,
+				modelId = snapshot.ModelId,
+				codexModelId = snapshot.CodexModelId
+			}
 		};
 	}
 	catch (Exception)
@@ -3414,9 +3456,7 @@ app.MapGet("/api/health/databases", async () =>
 	// Check SQLite connection
 	try
 	{
-		var config = app.Configuration;
-		var dbPath = config.GetValue<string>("ApplicationSettings:MigrationDatabasePath") ?? "../Data/migration.db";
-		var fullPath = Path.GetFullPath(dbPath, app.Environment.ContentRootPath);
+		var fullPath = GetMigrationDbPath();
 
 		if (File.Exists(fullPath))
 		{
@@ -3455,15 +3495,16 @@ app.MapGet("/api/health/databases", async () =>
 
 	// Check Neo4j connection (disabled due to stability issues - will show as disconnected)
 	var config2 = app.Configuration;
-	var neo4jUri = config2.GetValue<string>("ApplicationSettings:Neo4j:Uri") ?? "bolt://localhost:7687";
+	var neo4jUri = Neo4jHealth.WithoutCredentials(config2.GetValue<string>("ApplicationSettings:Neo4j:Uri") ?? "bolt://localhost:7687");
+
+	// The browser port is not part of the bolt URI; doctor.sh exports it when moved.
+	var neo4jHttpPort = Environment.GetEnvironmentVariable("NEO4J_HTTP_PORT") is { Length: > 0 } httpPort ? httpPort : "7474";
 
 	// Check Neo4j connection with a simple HTTP check to the browser endpoint
 	try
 	{
 		using var httpClient = new HttpClient();
 		httpClient.Timeout = TimeSpan.FromSeconds(2);
-		// The browser port is not part of the bolt URI; doctor.sh exports it when moved.
-		var neo4jHttpPort = Environment.GetEnvironmentVariable("NEO4J_HTTP_PORT") is { Length: > 0 } httpPort ? httpPort : "7474";
 		var neo4jHttpResponse = await httpClient.GetAsync($"http://{new Uri(neo4jUri).Host}:{neo4jHttpPort}");
 		
 		if (neo4jHttpResponse.IsSuccessStatusCode)
@@ -3471,7 +3512,7 @@ app.MapGet("/api/health/databases", async () =>
 			result = new
 			{
 				sqlite = result.sqlite,
-				neo4j = new { connected = true, status = "Connected (HTTP OK)", uri = neo4jUri },
+				neo4j = new { connected = true, status = "Connected (HTTP OK)", uri = neo4jUri, hint = "" },
 				aiModel = result.aiModel
 			};
 		}
@@ -3480,7 +3521,7 @@ app.MapGet("/api/health/databases", async () =>
 			result = new
 			{
 				sqlite = result.sqlite,
-				neo4j = new { connected = false, status = $"HTTP {(int)neo4jHttpResponse.StatusCode}", uri = neo4jUri },
+				neo4j = new { connected = false, status = $"HTTP {(int)neo4jHttpResponse.StatusCode}", uri = neo4jUri, hint = Neo4jHealth.NotReachableHint },
 				aiModel = result.aiModel
 			};
 		}
@@ -3490,7 +3531,7 @@ app.MapGet("/api/health/databases", async () =>
 		result = new
 		{
 			sqlite = result.sqlite,
-			neo4j = new { connected = false, status = $"Not reachable: {ex.GetType().Name}", uri = neo4jUri },
+			neo4j = new { connected = false, status = Neo4jHealth.NotReachableStatus(neo4jUri, neo4jHttpPort, ex), uri = neo4jUri, hint = Neo4jHealth.NotReachableHint },
 			aiModel = result.aiModel
 		};
 	}
@@ -3969,25 +4010,22 @@ app.MapFallbackToFile("index.html");
 // Portal session state (registered as DI singleton)
 var portalState = app.Services.GetRequiredService<PortalState>();
 
-app.MapGet("/api/models/available", () =>
+app.MapGet("/api/models/available", (PortalModelConfig modelConfig) =>
 {
 	var models = new List<McpChatWeb.Models.ModelInfo>();
-	var serviceType = portalState.ConnectedServiceType
-		?? Environment.GetEnvironmentVariable("AZURE_OPENAI_SERVICE_TYPE") ?? "AzureOpenAI";
-	var isCopilotSdk = serviceType.Equals("GitHubCopilot", StringComparison.OrdinalIgnoreCase) ||
-	                   serviceType.Equals("GitHubCopilotSDK", StringComparison.OrdinalIgnoreCase);
-	var provider = isCopilotSdk ? "GitHub Copilot SDK" : "Azure OpenAI";
+	var snapshot = modelConfig.Resolve();
+	var serviceType = snapshot.ServiceType;
+	var isCopilotSdk = PortalModelConfig.IsCopilotService(serviceType);
+	var provider = isCopilotSdk ? "GitHub Copilot SDK" : serviceType.Equals("OpenAI", StringComparison.OrdinalIgnoreCase) ? "OpenAI" : "Azure OpenAI";
 
-	// If we have discovered models from the connect flow, use those
 	if (portalState.DiscoveredModels.Count > 0)
 	{
 		models.AddRange(portalState.DiscoveredModels);
 	}
 	else
 	{
-		// Fallback: show models configured via ./doctor.sh setup (from env vars)
-		var codeModel = Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID") ?? "";
-		var chatModel = Environment.GetEnvironmentVariable("AZURE_OPENAI_CHAT_MODEL_ID") ?? "";
+		var codeModel = snapshot.CodexModelId == "Unknown" ? "" : snapshot.CodexModelId;
+		var chatModel = snapshot.ModelId == "Unknown" ? "" : snapshot.ModelId;
 
 		foreach (var id in new[] { codeModel, chatModel }.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct())
 		{
@@ -3998,17 +4036,8 @@ app.MapGet("/api/models/available", () =>
 		}
 	}
 
-	var currentModelId = portalState.ActiveModelId
-		?? Environment.GetEnvironmentVariable("AZURE_OPENAI_CHAT_MODEL_ID")
-		?? Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID")
-		?? "";
-
-	// Determine if setup is needed (no models configured at all)
-	var hasEndpoint = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT"))
-		&& !Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT")!.Contains("your-endpoint")
-		&& !Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT")!.Contains("placeholder");
-	var hasModelId = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID"));
-	var needsSetup = !hasEndpoint && !isCopilotSdk && !hasModelId && portalState.DiscoveredModels.Count == 0;
+	var currentModelId = snapshot.ModelId == "Unknown" ? "" : snapshot.ModelId;
+	var needsSetup = snapshot.NeedsSetup;
 
 	string? copilotAuthDescription = null, copilotAuthError = null;
 	if (isCopilotSdk)
@@ -4027,7 +4056,7 @@ app.MapGet("/api/models/available", () =>
 		copilotAuth = isCopilotSdk ? (copilotAuthError ?? copilotAuthDescription) : null,
 		needsSetup,
 		isConnected = portalState.DiscoveredModels.Count > 0,
-		connectedEndpoint = portalState.ConnectedEndpoint
+		connectedEndpoint = portalState.ConnectedEndpoint ?? snapshot.Endpoint
 	});
 });
 
@@ -4077,13 +4106,16 @@ app.MapPost("/api/models/active", async (McpChatWeb.Models.SetActiveModelRequest
 	return Results.Ok(new { activeModelId = portalState.ActiveModelId, serviceType = Environment.GetEnvironmentVariable("AZURE_OPENAI_SERVICE_TYPE") });
 });
 
-app.MapGet("/api/models/active", () =>
+app.MapGet("/api/models/active", (PortalModelConfig modelConfig) =>
 {
-	var activeModel = portalState.ActiveModelId
-	               ?? Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID")
-	               ?? "unknown";
-	var serviceType = Environment.GetEnvironmentVariable("AZURE_OPENAI_SERVICE_TYPE") ?? "";
-	return Results.Ok(new { activeModelId = activeModel, serviceType });
+	var snapshot = modelConfig.Resolve();
+	var activeModel = snapshot.ModelId == "Unknown" ? "unknown" : snapshot.ModelId;
+	return Results.Ok(new
+	{
+		activeModelId = activeModel,
+		codexModelId = snapshot.CodexModelId,
+		serviceType = snapshot.Connected ? snapshot.ServiceType : ""
+	});
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -4445,16 +4477,12 @@ app.MapPost("/api/models/connect", async (McpChatWeb.Models.ConnectProviderReque
 			// ── GitHub Copilot SDK: list models via CopilotClient ──
 			try
 			{
-				GitHub.Copilot.CopilotClientOptions options;
+				Microsoft.Copilot.CopilotClientOptions options;
 				if (!string.IsNullOrWhiteSpace(request.ApiKey))
 				{
 					if (CobolToQuarkusMigration.Agents.Infrastructure.CopilotAuth.ValidateToken(request.ApiKey.Trim()) is { } tokenProblem)
 						return Results.Ok(new { error = tokenProblem, authenticated = false });
-					options = new GitHub.Copilot.CopilotClientOptions
-					{
-						Mode = GitHub.Copilot.CopilotClientMode.CopilotCli,
-						GitHubToken = request.ApiKey.Trim()
-					};
+					options = CobolToQuarkusMigration.Agents.Infrastructure.CopilotAuth.NewOptions(request.ApiKey.Trim());
 				}
 				else
 				{
@@ -4465,7 +4493,7 @@ app.MapPost("/api/models/connect", async (McpChatWeb.Models.ConnectProviderReque
 							: Environment.GetEnvironmentVariable(name));
 				}
 
-				using var client = new GitHub.Copilot.CopilotClient(options);
+				await using var client = new Microsoft.Copilot.CopilotClient(options);
 				var copilotModels = await client.ListModelsAsync();
 
 				foreach (var m in copilotModels.OrderBy(m => m.Name))
@@ -4588,6 +4616,7 @@ app.MapPost("/api/models/save-config", async (McpChatWeb.Models.SaveModelConfigR
 			Environment.SetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT_NAME", request.CodeModelId);
 			Environment.SetEnvironmentVariable("AISETTINGS__MODELID", request.CodeModelId);
 			Environment.SetEnvironmentVariable("AISETTINGS__DEPLOYMENTNAME", request.CodeModelId);
+			portalState.ActiveCodeModelId = request.CodeModelId;
 		}
 
 		if (!string.IsNullOrWhiteSpace(request.ChatModelId))
@@ -4603,10 +4632,7 @@ app.MapPost("/api/models/save-config", async (McpChatWeb.Models.SaveModelConfigR
 		var configSaved = false;
 		try
 		{
-			var contentRoot = app.Environment.ContentRootPath;
-			var repoRoot = Path.GetFullPath("..", contentRoot);
-			if (!File.Exists(Path.Combine(repoRoot, "doctor.sh")))
-				repoRoot = contentRoot;
+			var repoRoot = McpChatWeb.Services.RepositoryRoot.Resolve(app.Environment.ContentRootPath);
 
 			var configPath = Path.Combine(repoRoot, "Config", "ai-config.local.env");
 			Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
@@ -4777,7 +4803,7 @@ app.MapPost("/api/models/save-config", async (McpChatWeb.Models.SaveModelConfigR
 // Serves the COBOL behind a selected AST node so the explorer can show the
 // statements a paragraph actually contains, falling back to SourceBlock nodes in
 // the graph when the file is not on disk.
-app.MapGet("/api/source/content", async (string file, int? startLine, int? endLine, long? scanRunId) =>
+app.MapGet("/api/source/content", async (string file, int? startLine, int? endLine, long? scanRunId, McpChatWeb.Services.RektNeo4j rektNeo4j) =>
 {
 	try
 	{
@@ -4846,10 +4872,11 @@ app.MapGet("/api/source/content", async (string file, int? startLine, int? endLi
 		}
 
 		// Fallback: load from Neo4j SourceBlock nodes (persisted during ingest)
+		if (rektNeo4j.IsConfigured)
 		try
 		{
 
-			var driver = McpChatWeb.Services.RektNeo4j.Shared;
+			var driver = rektNeo4j.Driver;
 			await using var session = driver.AsyncSession();
 
 			// Try multiple name patterns
@@ -5570,9 +5597,11 @@ app.MapPost("/api/prompts/enhance-all", async () =>
 			{
 				Console.WriteLine($"🧠 Calling {aiModelUsed} for prompt enhancement via SDK...");
 
-				var aiResponse = await aiClient.GetResponseAsync(
+				var aiResponse = await CobolToQuarkusMigration.Helpers.AiUsageLog.ForRepository(RepositoryRoot.Resolve()).RecordAsync(
+					CobolToQuarkusMigration.Helpers.AiUsageLog.PromptStudio, null, "PromptEnhancer", aiModelUsed ?? "unknown", aiClient,
 					new[] { new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.User, aiRequestSb.ToString()) },
-					new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = configMaxOutputTokens });
+					new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = configMaxOutputTokens },
+					endpoint: "POST /api/prompts/enhance-all");
 
 				var content = aiResponse.Text ?? "";
 				Console.WriteLine($"🔍 AI response: {content.Length} chars");
@@ -5826,9 +5855,11 @@ Return ONLY a JSON object (no markdown fences):
 
 		try
 		{
-			var aiResponse = await scoreClient.GetResponseAsync(
+			var aiResponse = await CobolToQuarkusMigration.Helpers.AiUsageLog.ForRepository(RepositoryRoot.Resolve()).RecordAsync(
+				CobolToQuarkusMigration.Helpers.AiUsageLog.PromptStudio, null, "PromptScorer", scoreModelUsed ?? "unknown", scoreClient!,
 				new[] { new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.User, scorePrompt) },
-				new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = 2000 });
+				new Microsoft.Extensions.AI.ChatOptions { MaxOutputTokens = 2000 },
+				endpoint: "POST /api/prompts/score/{promptId}");
 
 			var aiContent = aiResponse.Text ?? "";
 
@@ -6224,9 +6255,10 @@ app.MapPost("/api/runs/start", async Task<IResult> (
                 request.SourceFolder, request.RektFactsFolder, request.Programs ?? [], ct);
             if (!readiness.Allows(dependencyMode))
             {
+                var blocked = readiness.BlockedMessageFor(dependencyMode);
                 var rejected = pm.RecordRejectedLaunch(request.Name ?? "Dependency preflight",
-                    readiness.BlockedMessage, request.TargetLanguage, request.SpeedProfile);
-                return Results.Conflict(new { error = readiness.BlockedMessage, runId = rejected.RunId, readiness });
+                    blocked, request.TargetLanguage, request.SpeedProfile);
+                return Results.Conflict(new { error = blocked, runId = rejected.RunId, readiness });
             }
         }
         var environment = new Dictionary<string, string>
@@ -6324,6 +6356,21 @@ app.MapGet("/api/runs/managed/{runId}", (string runId, McpChatWeb.Services.Proce
 			run.Error, run.OutputFolder, $"/api/runs/managed/{run.RunId}/log", run.HistoryWarning),
 		log = run.GetLogLines(200)
 	});
+});
+
+app.MapGet("/api/runs/managed/{runId}/assisted-plan", (string runId, McpChatWeb.Services.ProcessManager pm) =>
+{
+	var run = pm.GetRun(runId);
+	if (run == null) return Results.NotFound("Run not found");
+	try
+	{
+		var plan = pm.AssistedPlan(run);
+		return Results.Ok(new { dependencyMode = run.DependencyMode, available = plan is not null, plan });
+	}
+	catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+	{
+		return Results.Ok(new { dependencyMode = run.DependencyMode, available = false, plan = (object?)null, error = "The run's assisted plan could not be read." });
+	}
 });
 
 app.MapGet("/api/runs/managed/{runId}/log", (string runId, int? lines, McpChatWeb.Services.ProcessManager pm) =>
@@ -6503,19 +6550,27 @@ app.MapDelete("/api/source/files/{fileName}", (string fileName) =>
 				repoRoot = Path.GetFullPath("..");
 		}
 
-		var sanitized = Path.GetFileName(fileName);
-		var targetPath = Path.GetFullPath(Path.Combine(repoRoot, "source", sanitized));
-		var sourceDir = Path.GetFullPath(Path.Combine(repoRoot, "source"));
-
-		if (!targetPath.StartsWith(sourceDir + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-			&& targetPath != sourceDir)
+		if (string.IsNullOrWhiteSpace(fileName)
+			|| fileName is "." or ".."
+			|| fileName.IndexOfAny(['/', '\\']) >= 0
+			|| fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
 			return Results.BadRequest("Invalid path");
 
-		if (!File.Exists(targetPath))
+		var sanitized = Path.GetFileName(fileName);
+		if (!string.Equals(sanitized, fileName, StringComparison.Ordinal))
+			return Results.BadRequest("Invalid path");
+
+		var sourceDir = Path.GetFullPath(Path.Combine(repoRoot, "source"));
+		if (!Directory.Exists(sourceDir))
 			return Results.NotFound("File not found");
 
-		File.Delete(targetPath);
-		return Results.Ok(new { deleted = sanitized });
+		var matchedPath = Directory.EnumerateFiles(sourceDir)
+			.FirstOrDefault(candidate => string.Equals(Path.GetFileName(candidate), sanitized, StringComparison.Ordinal));
+		if (matchedPath is null)
+			return Results.NotFound("File not found");
+
+		File.Delete(matchedPath);
+		return Results.Ok(new { deleted = Path.GetFileName(matchedPath) });
 	}
 	catch (Exception ex)
 	{
@@ -6546,6 +6601,7 @@ app.MapGet("/api/reports/available", () =>
 app.MapModernizationEndpoints();
 app.MapEstateEndpoints();
 app.MapAiLoopEndpoints();
+app.MapTokenUsageEndpoints();
 app.MapRektGraphEndpoints();
 
 // Warm the estate graph and readiness cache so Estate Mission Control opens with coloured rings.
@@ -6562,8 +6618,5 @@ app.Lifetime.ApplicationStarted.Register(() =>
 	_ = Task.Run(() => Warm("Estate graph", () => services.GetRequiredService<McpChatWeb.Services.EstateGraphService>()
 		.GetMissionAsync()));
 });
-
-app.Lifetime.ApplicationStopping.Register(() =>
-	McpChatWeb.Services.RektNeo4j.DisposeAsync().AsTask().GetAwaiter().GetResult());
 
 app.Run();

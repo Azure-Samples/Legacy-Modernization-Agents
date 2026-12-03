@@ -39,8 +39,8 @@ get_source_stats() {
 # Function to get database stats
 get_db_stats() {
     if [[ -f "$DB_PATH" ]]; then
-        local run_id=$(sqlite3 "$DB_PATH" "SELECT MAX(id) FROM migration_runs;" 2>/dev/null || echo "0")
-        local status=$(sqlite3 "$DB_PATH" "SELECT status FROM migration_runs WHERE id=$run_id;" 2>/dev/null || echo "Unknown")
+        local run_id=$(sqlite3 "$DB_PATH" "SELECT MAX(id) FROM runs;" 2>/dev/null || echo "0")
+        local status=$(sqlite3 "$DB_PATH" "SELECT status FROM runs WHERE id=$run_id;" 2>/dev/null || echo "Unknown")
         local files_processed=$(sqlite3 "$DB_PATH" "SELECT COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id=$run_id;" 2>/dev/null || echo "0")
         local chunks_total=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM chunk_metadata WHERE run_id=$run_id;" 2>/dev/null || echo "0")
         local chunks_completed=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM chunk_metadata WHERE run_id=$run_id AND status='Completed';" 2>/dev/null || echo "0")
@@ -77,7 +77,7 @@ get_latest_processing() {
 show_chunk_progress() {
     local file_name="$1"
     if [[ -f "$DB_PATH" ]]; then
-        local run_id=$(sqlite3 "$DB_PATH" "SELECT MAX(id) FROM migration_runs;" 2>/dev/null || echo "0")
+        local run_id=$(sqlite3 "$DB_PATH" "SELECT MAX(id) FROM runs;" 2>/dev/null || echo "0")
         sqlite3 "$DB_PATH" "SELECT chunk_index, status, tokens_used, processing_time_ms FROM chunk_metadata WHERE run_id=$run_id AND source_file='$file_name' ORDER BY chunk_index;" 2>/dev/null
     fi
 }

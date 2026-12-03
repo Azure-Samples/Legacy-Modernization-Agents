@@ -51,7 +51,7 @@ public sealed class DoctorJclScanTests : IDisposable
         JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Join(Root, "ingested.json")))
             .Should().Equal("SAMPLE.JCL.job.json");
         File.ReadAllText(evidence).Should().Be("retained");
-        _doctor.Calls("docker").Should().NotContain(args => args.Contains("java"));
+        _doctor.Calls("dotnet").Should().NotContain(args => args.Count > 1 && args[0] == DoctorFixture.StarforgeAssembly);
     }
 
     [Theory]
@@ -223,7 +223,7 @@ public sealed class DoctorJclScanTests : IDisposable
 
         _doctor.Run("rekt-full").ShouldSucceed();
 
-        _doctor.Calls("docker").Should().Contain(args => args.Contains("java") && args.Contains("run"));
+        _doctor.Calls("dotnet").Should().Contain(args => args.Count > 1 && args[0] == DoctorFixture.StarforgeAssembly && args[1] == "emit");
         FirstJclFacts().Should().Contain("--allow-empty");
         File.Exists(Path.Join(Root, "ingested.json")).Should().BeTrue();
     }

@@ -1,11 +1,11 @@
-**Last updated**: 2026-11-18
+**Last updated**: 2026-12-02
 
 # Estate Mission Control and the AI Loop
 
 Two portal tabs help you decide what to convert and then check how a conversion went:
 
 - **Estate Mission Control** splits the estate into slices that can be converted on their own and orders them into waves. You can convert a slice directly from the tab. No model is involved: the graph is built from the source alone.
-- **AI Loop** shows recorded native REKT scans, model attempts and managed launches. Model attempts include calls, retries, fallbacks, stages and quality gates; native scans have their own program results and original log references.
+- **AI Loop** shows recorded Starforge parser runs, teach-parser sessions, model attempts, portal AI calls and managed launches. Model attempts include calls, retries, fallbacks, stages and quality gates; native scans have their own program results and original log references.
 
 ## Estate graph
 
@@ -68,19 +68,46 @@ Open the **Estate Mission Control** tab. The graph panel expands while the tab i
 - **Send to AI loop.** Choose the target language beside the slice controls, then confirm to start a convert-only run with the provider, model and speed selected in Mission Control. The controls stay disabled while staging/launching to prevent duplicate submissions. On acceptance, the portal automatically opens AI Loop pinned to the returned **managed run ID**, not an unrelated previous run. Process acceptance is not conversion success: AI Loop tracks startup/exit status even before model telemetry exists. Staging/launch errors stay visible beside the controls; a tracking-navigation failure retains the created run ID and an **Open AI Loop** retry link.
 - **Review your conversion prompts.** Before launching from Mission Control or an estate slice, a popup lists the actual templates returned by the prompt service. Select an agent to edit its current template, cancel, or explicitly continue with the current prompts. Editing cancels the pending launch; start again when ready. The Convert Programs command-review button uses the same reminder. Opening it does not generate prompts or call a model. Review the applicable prompts under `Agents/Prompts` for target architecture, frameworks, output behavior and coding requirements; existing templates may be kept. Prompts cannot supply missing code/evidence or guarantee behavioural equivalence.
 
-Readiness is checked against the configured conversion evidence root (`REKT_FACTS_FOLDER`, otherwise `output/rekt`), not inferred from a parse-success label or a historical snapshot. A program with verified empty dependency evidence can pass; a missing `dependency-evidence.json` is **not** proof that a program has no dependencies. **Refresh readiness** rechecks current inputs. Inventory labels assess programs individually; launch checks assess the selected set together, including blocked selected callees. Strict launches with blockers are rejected before a child process starts. Draft launches require at least one eligible program and still omit blocked programs; explicit source-isolated partial mode retains its separate semantics. The CLI repeats its authoritative check at execution time.
+Readiness is checked against the configured conversion evidence root (`REKT_FACTS_FOLDER`, otherwise `output/rekt`), not inferred from a parse-success label or a historical snapshot. A program with verified empty dependency evidence can pass; a missing `dependency-evidence.json` is **not** proof that a program has no dependencies. **Refresh readiness** rechecks current inputs. Inventory labels assess programs individually; launch checks assess the selected set together, including blocked selected callees. The default dependency policy is **assisted**: each program shows one label, **Verified**, **Converted with assumptions**, **Blocked** or **Skipped: low confidence**, with its assumptions or its blocks (what, where, why and the fix) and the most common block reasons for the slice. An assisted launch starts when at least one program converts; blocked and skipped programs produce no code, and a blocked callee does not stop its callers. Strict launches with blockers are rejected before a child process starts. Draft launches require at least one eligible program and still omit blocked programs; explicit source-isolated partial mode retains its separate semantics. The CLI repeats its authoritative check at execution time.
 
 The program-ring key is a compact two-column overlay; graph-edge explanations are
 collapsed until expanded. The key, program evidence cards and launch dialogs use
 the legacy portal's dark theme even when the operating system uses light mode.
 Evidence panels have status-colored borders matching the program rings. Check
 timestamps and source/evidence locations remain available in a collapsed disclosure.
-Each readiness assessment builds its source catalog and facts-file listing once and
-reuses them across program checks. The portal keeps the last whole-estate result
-(warmed at startup) so program rings colour as soon as the graph draws. Any file
-change under the source folder, the evidence root or `tools/` discards it, as does
-a 15-minute age limit; the next request then reassesses. Launch checks and
-selected-program assessments are never served from this cache.
+Each readiness assessment builds its source catalog and facts-file listing once,
+memoizes per-file SHA-256 digests, JSON exports and COMMAREA closure participant
+checks, and evaluates strict and assisted gates in a single parallel pass.
+`./doctor.sh rekt-parse` and `rekt-full` also write a portable, stamp-validated
+readiness snapshot (`output/rekt/estate-readiness.json`, with `@repo/` paths so
+no machine paths are persisted). On portal startup or cold load, Mission Control
+serves `estate-readiness.json` immediately when every source, copybook, evidence,
+contract and dialect-rule file stamp matches, and falls back to full SHA-256
+verification whenever any stamp or program list differs. The portal keeps the last
+whole-estate result in memory and discards it on any file change under the source
+folder, the evidence root, `tools/`, `contracts/` or `Config/`, or after 15
+minutes (`GET /api/runs/readiness?refresh=true` forces a live SHA-256 recheck).
+Launch checks and selected-program assessments always run live byte-level SHA-256
+verification and never trust file stamps.
+
+**Chat with your service** (`POST /api/chat`) and the MCP server share the same
+readiness snapshot, the in-memory **Estate Dependency Graph** (`EstateGraphService`),
+and the **Neo4j AST/CFG/JCL graph** (`RektNeo4j`), even before the first conversion
+run:
+- **Readiness:** `insights://estate/readiness`, `insights://estate/readiness/{program}`,
+  and `get_estate_readiness` (`program`, `estate`, `label`, `refresh`).
+- **Estate Dependency Graph (between-file architecture):** `insights://estate/graph`,
+  `insights://estate/graph/{node}`, and `get_estate_graph` (`node`, `kind`, `refresh`)
+  expose programs, copybooks, transactions, Db2 tables, VSAM datasets, BMS maps, JCL
+  jobs, clusters, waves, hubs and incoming/outgoing edges.
+- **Neo4j AST/CFG/JCL Graph (inside-file statement & control flow):** `insights://rekt/graph`,
+  `insights://rekt/graph/{program}`, and `get_ast_cfg_graph` (`program`, `runId`) expose
+  `ASTNode` counts/types, `FOLLOWED_BY` and `JUMPS_TO` CFG edges, `DataStructure` items,
+  and JCL job/step/DD nodes populated by `./doctor.sh rekt-full`. Both `RektNeo4j` and
+  `McpServer` read `NEO4J_URI`, `NEO4J_BOLT_PORT`, `NEO4J_USER` and `NEO4J_PASSWORD` from
+  process environment variables first and fall back to `Config/ai-config.local.env`, so
+  launching `McpChatWeb` or `dotnet run -- mcp` directly connects to Neo4j just like
+  `./doctor.sh portal`.
 
 The portal rebuilds the graph when the source tree changes, or when you select **Rebuild graph**.
 
@@ -102,15 +129,38 @@ Each program gets a business function from `DomainRules`: the first rule whose `
 
 ### Unified activity catalogue
 
-AI Loop follows **latest recorded activity** by default, across **Native REKT** scans,
-**Model attempts**, persisted **Migration history (no telemetry)** and **Managed launches**.
+AI Loop follows **latest recorded activity** by default, across **Starforge parser** runs
+(recorded as `activityKind: native-rekt`, so older journals still load), **Teach parser** sessions
+(see `docs/teach-the-parser.md`), **Model attempts**, **Portal AI** calls, persisted
+**Migration history (no telemetry)** and **Managed launches**. Running work is listed first.
 Latest means a recorded event/finish/start, never the file modification time or polling time.
+
+**Portal AI** activities come from `output/.metrics/usage/chat.jsonl` and `prompt-studio.jsonl`
+(`activityKind: portal-ai`, `activityId: portal:<source>:<session or UTC day>`). A call is
+running from its `llm_request_started` line until its `llm_call` line; a start with no outcome
+after `StaleRunMinutes` is shown as interrupted. The detail lists each call's endpoint, agent,
+model, status, start and finish, duration, reported tokens and error type. Only metadata is
+recorded: never prompts, answers or source.
+
+**Starforge parser** detail adds the parser block doctor records in `scan.json`
+(`rekt-activity parser`: engine, in-process, estates, taught rules file name and its rule
+counts) and counts from the recorded program statuses: parsed, succeeded (`Full`, `NoDialect`,
+`Partial`, `DepsOnly`, `RawAst`), failed, cached, reduced fidelity (`Partial`, `DepsOnly`,
+`RawAst`), not programs and still parsing. Journals written before this show the engine as not
+recorded and estates from the program paths. A conversion's `run_started` records the
+`output/rekt/.work/parser-engine` marker (engine and time); its detail names that parser and
+the catalogued parse whose interval holds the marker time.
 An explicit selection pins history, visibly labelled **Pinned selection**; **Follow newest**
 resumes discovery. Old, unversioned browser selections no longer silently pin an old run.
 Load older runs to inspect all retained history, including failed attempts and launches without
 model telemetry. A managed exit code zero alone is not proof of migration acceptance.
 Draft dependency-mode launches retain `dependencyMode: draft` in managed history and become
-`partial`, not `completed`, on exit zero.
+`partial`, not `completed`, on exit zero. Assisted launches are `completed` only when the run's
+`assisted-conversion-plan.json` says every program is Verified; otherwise they are `partial`.
+The run detail shows the label counts and each program's assumptions and blocks
+(`GET /api/runs/managed/{runId}/assisted-plan`), "N unchanged, skipped" for programs not sent
+to the AI because nothing changed since their last conversion, and the programs converted again
+with the reason.
 
 Native history is read directly from validated immediate `output/rekt-scans/*/scan.json`
 manifests. This does not
@@ -183,7 +233,7 @@ assembly and matching `wwwroot/ai-loop.js`. Building in an isolated artifacts di
 not update an already-running process. Do not overwrite its runtime directory. At an approved
 maintenance point, deploy the validated build/static assets together, preserve the repository
 root/configuration, and start the replacement using the normal operator service procedure.
-No scan, JVM, graph mutation or model call is needed to activate or inspect existing history.
+No scan, graph mutation or model call is needed to activate or inspect existing history.
 To validate a build without touching the running service, publish it to a separate
 directory first. From the repository root, with the existing service's environment
 preserved and **only after the operator releases the existing listener**:
@@ -203,7 +253,7 @@ After activation:
 # Read-only: exits 1 with FAIL: <reason> when a scan's catalogue entry disagrees with its manifest.
 ./doctor.sh verify-ai-loop --scan <scan-name> --model-run <run-id>
 curl --fail --silent 'http://localhost:5028/api/ai-loop/runs?offset=0'
-# In AI Loop: Follow newest; select each Native REKT entry, inspect failure filters and paths;
+# In AI Loop: Follow newest; select each Starforge parser entry, inspect failure filters and paths;
 # then explicitly pin the model run and verify its recorded model times/counts remain unchanged.
 ```
 
@@ -212,9 +262,11 @@ Each run writes its events to `output/.metrics/<runId>.jsonl`, through the same 
 | Event | Written when |
 |-------|--------------|
 | `run_started` | An attempt begins. Records mode, language, relative output folder, a new `attemptId`, `telemetryVersion: 2`, and `requestCoverage: agent-boundary`. Portal subprocesses also carry their `managedRunId` through `AI_LOOP_MANAGED_RUN_ID` |
-| `stage` | The run moves to its next step |
+| `stage` | The run moves to its next step. Output validation records its own steps: `Conversion parity`, `Compile gate`, `Parity recheck after compile` and `Writing report` |
+| `progress` | A long step reports its position: `done`, `total` and a plain-text `detail`, such as the compile repair round and error count or the program being checked for parity. The portal shows the latest one for the current stage as a progress bar under the ring; it is a position, not a pass |
 | `llm_request_started` | An instrumented agent dispatches a request after acquiring its limiter reservation. Records `requestId`, agent, provider, model and context identifier |
-| `llm_call` | A request succeeds, fails or is cancelled. Retains the existing event name and fields, adding the matching `requestId` and explicit `outcome`. Sizes and reported token counts are metadata only |
+| `llm_call` | A request succeeds, fails or is cancelled. Retains the existing event name and fields, adding the matching `requestId` and explicit `outcome`. Sizes and reported token counts are metadata only. `outcome: rejected` with `reason: prompt-too-large` means the provider refused the prompt as too large before the model ran; token counts stay `null`. The AI Loop counts it as failed |
+| `llm_call_skipped` | A prompt was not sent because it is clearly over the configured `ContextWindowSize` (`reason: prompt-too-large`, `estimatedTokens`, `limitTokens`, `promptChars`). It is not a request, so there is no `llm_call` or `llm_request_started` line for it |
 | `llm_retry` | A call is retried: `transient_error`, `rate_limit`, `reasoning_exhaustion` or `output_truncation` |
 | `llm_fallback` | An agent gives up and writes a stub: `retries_exhausted`, `non_retryable_error`, `content_filter`, `reasoning_exhaustion` or `output_truncation` |
 | `projection_metrics` | A structural-context block was prepared, not necessarily dispatched. New records include `contextId` when an exact block can be correlated |
@@ -281,7 +333,7 @@ wins over the silence heuristic; recorded terminal events and superseded attempt
 are never revived. Without that process evidence, stale interruption remains a
 heuristic, not an observed exit. Process liveness does not prove model progress.
 
-Native REKT operations with validated manifests appear as separate native activity,
+Starforge parser and graph operations with validated manifests appear as separate native activity,
 including the existing scan evidence and future `doctor.sh rekt-parse`, `rekt-full`
 and `rekt-ingest` journals.
 They do **not** create model-run events or extend an unrelated migration's duration.

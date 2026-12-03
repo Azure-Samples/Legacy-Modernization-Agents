@@ -467,15 +467,19 @@
       if (!lg) return;
       const programs = (this.data?.nodes || []).filter(n => n.type === 'program' && n.file && this.visible(n));
       const parsed = programs.filter(n => n.status?.rekt === true).length;
-      const counts = { missing: 0, blocked: 0, eligible: 0, unknown: 0 };
-      for (const program of programs)
-        counts[window.ConversionReadiness.state(this.dependencyPlans.get(program.file))]++;
-      const labels = { missing: 'Missing evidence', blocked: 'Dependency follow-up', eligible: 'Check passed', unknown: 'Not checked' };
+      const keys = window.ConversionReadiness.legendKeys(this.readiness);
+      const counts = Object.fromEntries(keys.map(key => [key, 0]));
+      for (const program of programs) {
+        const key = window.ConversionReadiness.state(this.dependencyPlans.get(program.file));
+        counts[key] = (counts[key] || 0) + 1;
+      }
+      const labels = { missing: 'Missing evidence', blocked: 'Dependency follow-up', eligible: 'Check passed', unknown: 'Not checked',
+        verified: 'Verified', assumptions: 'With assumptions', 'hard-blocked': 'Blocked', skipped: 'Skipped: low confidence' };
       lg.innerHTML = `<strong>Program rings · dependency check</strong>
         <p><strong>AST available: ${parsed}/${programs.length} source programs shown</strong></p>
-        <div class="emc-dependency-key">${Object.keys(window.ConversionReadiness.states).map(key =>
+        <div class="emc-dependency-key">${keys.map(key =>
           `<span class="dep-state dep-state-${key}"><span class="emc-key-ring" aria-hidden="true"></span>${esc(labels[key])} (${counts[key]})</span>`).join('')}</div>
-        <p>Yellow blocks strict conversion, not necessarily parsing. Click a program for blockers. Passed does not mean converted.</p>
+        <p>${keys.includes('verified') ? 'Green and yellow convert (yellow lists its assumptions); red is blocked and grey is skipped for low confidence. Click a program for reasons and fixes. A label does not mean converted.' : 'Yellow blocks strict conversion, not necessarily parsing. Click a program for blockers. Passed does not mean converted.'}</p>
         <details class="emc-edge-key"><summary>Edges and graph key</summary>
           <div>${Object.entries(EDGES).map(([t, c]) => `<span style="margin-right:7px"><span style="display:inline-block;width:12px;height:2px;background:${c};vertical-align:middle"></span> ${t}</span>`).join('')}</div>
           <p>Size = lines of code · double ring = shared hub · dashed = unreferenced/unreachable. Halo = selection/search; red halo = shared data.</p>
@@ -488,7 +492,7 @@
         const row = (what) => `<div style="font-size:11px;margin:4px 0;line-height:1.5;color:#cbd5e1">• ${esc(what)}</div>`;
         return `<div style="${card}margin-bottom:10px"><div style="${muted}font-size:11px;margin-bottom:6px">WHERE THIS DATA COMES FROM</div>
           ${row('Nodes, edges, clusters, hubs and waves: deterministic scan of COBOL, copybooks, JCL, BMS, CSD, CICS yaml, DDL and API yaml.')}
-          ${row('Program ring: the strict dependency evidence check, separate from parse fidelity and conversion results.')}
+          ${row('Program ring: the conversion label from the dependency evidence (assisted by default), separate from parse fidelity and conversion results.')}
           ${row('Converted: programs whose latest run has an evaluated conversion-parity report.')}
         </div>`;
       }
@@ -673,7 +677,7 @@
         clusterId: cid, includeNeeds: needs,
         targetLanguage: this.root.querySelector('#emc-language')?.value || document.getElementById('mc-language-select')?.value || 'Java',
         speedProfile: document.getElementById('mc-speed-select')?.value || 'balanced',
-        dependencyMode: document.getElementById('mc-dependency-mode')?.value || 'strict',
+        dependencyMode: document.getElementById('mc-dependency-mode')?.value || 'assisted',
         provider: document.getElementById('mc-provider-select')?.value || undefined,
         modelId: document.getElementById('mc-model-select')?.value || null,
       };
@@ -697,10 +701,10 @@
         if (!run) return;
         if (!(d.selectors || []).length) { say('<span style="color:#f59e0b">The slice has no programs to convert.</span>'); return; }
         if (!ready) {
-          say(`<p class="dep-state dep-state-missing" role="alert">Conversion will not start: valid dependency evidence is missing, rejected or not checked.</p>${window.ConversionReadiness.details(d.readiness)}`);
+          say(`<p class="dep-state dep-state-missing" role="alert">${esc(body.dependencyMode === 'assisted' && d.readiness?.assistedSelectionError || (body.dependencyMode === 'assisted' ? 'Conversion will not start: every program in this slice is blocked or skipped. Each one lists what, where, why and the fix.' : 'Conversion will not start: valid dependency evidence is missing, rejected or not checked.'))}</p>${window.ConversionReadiness.details(d.readiness)}`);
           return;
         }
-        if (!confirm(`Convert ${d.selectors.length} program(s) from ${cid} to ${body.targetLanguage}? Dependency policy: ${body.dependencyMode === 'draft' ? 'PARTIAL DRAFT — NOT VERIFIED; blocked programs produce no code' : 'strict'}. This starts a model run using the provider, model and speed selected in Mission Control.`)) return;
+        if (!confirm(`Convert ${d.selectors.length} program(s) from ${cid} to ${body.targetLanguage}? Dependency policy: ${body.dependencyMode === 'draft' ? 'PARTIAL DRAFT — NOT VERIFIED; blocked programs produce no code' : body.dependencyMode === 'assisted' ? 'ASSISTED — programs with assumptions convert through tagged boundary calls; blocked and skipped programs produce no code' : 'strict'}. This starts a model run using the provider, model and speed selected in Mission Control.`)) return;
         if (!await window.ConversionReadiness.reviewPrompts(body)) return;
         say(`<span style="${muted}">Starting conversion for ${esc(cid)}…</span>`);
         const sr = await fetch('/api/estate/slice/convert', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

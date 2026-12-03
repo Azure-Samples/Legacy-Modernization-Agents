@@ -1,0 +1,13 @@
+ORDER BATCH REPORT                                                              
+ORD00001 C00101 ACCEPTED       199.90                                           
+ORD00002 C00102 ACCEPTED       687.50                                           
+ORD00003 C00101 ACCEPTED        19.99-                                          
+ORD00004 C00103 REJECTED         0.00  UNKNOWN ORDER TYPE                       
+ORD00005 C00104 REJECTED         0.00  QUANTITY OUT OF RANGE                    
+ORD00006 C00105 REJECTED         0.00  MISSING UNIT PRICE                       
+ORD00007 C00102 REJECTED         0.00  DISCOUNT ABOVE 50 PERCENT                
+ORD00008 C00106 ACCEPTED       526.64                                           
+ORDERS READ               8                0.00                                 
+ACCEPTED / NET            4            1,394.05                                 
+REJECTED                  4                0.00                                 
+DISCOUNT GIVEN            0              102.06                                 

@@ -121,12 +121,15 @@ echo "💾 Step 2: Checking database..."
 DB_PATH="Data/migration.db"
 if [ -f "$DB_PATH" ]; then
     # Get the latest run ID
-    LATEST_RUN=$(sqlite3 "$DB_PATH" "SELECT MAX(Id) FROM MigrationRuns WHERE Status != 'Failed';" 2>/dev/null || echo "39")
-    echo "✅ Database found with Run $LATEST_RUN"
-    export MCP_RUN_ID=$LATEST_RUN
+    LATEST_RUN=$(sqlite3 "$DB_PATH" "SELECT MAX(id) FROM runs WHERE status != 'Failed';" 2>/dev/null || true)
+    if [ -n "$LATEST_RUN" ]; then
+        echo "✅ Database found with Run $LATEST_RUN"
+        export MCP_RUN_ID=$LATEST_RUN
+    else
+        echo "✅ Database found; no finished run yet"
+    fi
 else
     echo "⚠️  No database found. Portal will show empty data."
-    export MCP_RUN_ID=39
 fi
 echo ""
 

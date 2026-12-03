@@ -281,9 +281,11 @@ public sealed class NativeRunActivityTests : IDisposable
     {
         var command = "OPERATION=\"$2\"; PARSE_EXIT=\"$3\"; INGEST_EXIT=\"$4\"\n"
             + DoctorSection("native_activity_program() {", "\nrun_rekt_parse_impl()") + "\n"
+            + DoctorSection("starforge_offer_teach() {", "\nstarforge_place_report()") + "\n"
             + DoctorSection("run_rekt_ingest() {", "\nrun_rekt_ingest_impl()") + "\n"
-            + DoctorSection("run_rekt_full() {", "\nrun_rekt_status()") + "\n"
+            + DoctorSection("rekt_full_next_steps() {", "\nrun_rekt_status()") + "\n"
             + """
+            run_teach_parser() { return 0; }
             run_rekt_parse_impl() {
                 native_activity_program estate/A.cbl running
                 native_activity_program estate/A.cbl Full
@@ -334,6 +336,28 @@ public sealed class NativeRunActivityTests : IDisposable
             }
         }
         stages.Should().OnlyContain(stage => !string.IsNullOrEmpty(PyJson.Str(stage!["finishedAt"])));
+    }
+
+    [Fact]
+    public void ParserOperation_RecordsEngineEstatesAndRuleCountsButNotTheRules()
+    {
+        var rules = Path.Join(_folder, "dialect.json");
+        File.WriteAllText(rules, """{"version":1,"rules":[{"id":"r1","kind":"notProgram","pattern":"SECRET-WORD"},{"id":"r2","kind":"statement"}]}""");
+        var path = Invoke("start", Path.Join(_folder, "catalogue"));
+
+        Invoke("parser", path, "--estate", "est-a", "--estate", "est-b", "--estate", "est-a", "--rules", rules);
+        var unread = Invoke("start", Path.Join(_folder, "catalogue"));
+        Invoke("parser", unread, "--estate", ".all", "--rules", Path.Join(_folder, "missing.json"));
+
+        var parser = Read(path)["parser"]!;
+        PyJson.Str(parser["engine"]).Should().Be("starforge");
+        parser["inProcess"]!.GetValue<bool>().Should().BeTrue();
+        parser["estates"]!.AsArray().Select(PyJson.Str).Should().Equal("est-a", "est-b");
+        PyJson.Str(parser["rulesFile"]).Should().Be("dialect.json");
+        parser["taughtRules"]!.GetValue<int>().Should().Be(2);
+        parser["notProgramRules"]!.GetValue<int>().Should().Be(1);
+        File.ReadAllText(path).Should().NotContain("SECRET-WORD");
+        Read(unread)["parser"]!["taughtRules"].Should().BeNull("a missing rules file is not counted as zero rules");
     }
 
     private string Invoke(params string[] args)

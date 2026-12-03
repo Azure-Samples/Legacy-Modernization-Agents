@@ -54,6 +54,20 @@ public class CopybookMemberContractTests
     }
 
     [Fact]
+    public void ConditionsCarryTheMemberTheyTestAndTheirValues()
+    {
+        const string text = "       01  ORDER-RESULT.\n           05 RES-STATUS PIC X.\n" +
+                            "              88 RES-VALID VALUE 'V'.\n              88 RES-OPEN VALUES ARE 'P' 'H'.\n" +
+                            "              88 RES-CODED VALUE 'A' THRU 'F'.\n";
+
+        var rendered = CopybookMemberContract.Render(CopybookMemberContract.Parse(text, "Valres"), "Java", "");
+
+        rendered.Should().Contain("resValid: resStatus VALUE 'V'")
+            .And.Contain("resOpen: resStatus VALUE 'P' 'H'")
+            .And.Contain("resCoded: resStatus VALUE 'A' THRU 'F'");
+    }
+
+    [Fact]
     public void ALoneElementaryItemIsTheTypesOnlyMember()
     {
         var members = CopybookMemberContract.Parse("       77 SORTCODE           PIC 9(6) VALUE 987654.", "Sortcode");

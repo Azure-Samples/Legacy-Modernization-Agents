@@ -57,8 +57,8 @@ internal static class DependencyEvidenceFixture
             Coverage = DependencyEvidenceGate.RequiredKinds.ToDictionary(kind => kind, _ => "complete"),
             Definitions = definitions.ToList()
         };
-        Save(repositoryRoot, evidence);
-        return evidence;
+        Save(repositoryRoot, DependencyEvidencePaths.ToPortable(evidence, sourceRoot, factsRoot)!);
+        return DependencyEvidenceGate.LoadEvidence(factsRoot, relativePath, sourceRoot)!;
     }
 
     public static void Save(string repositoryRoot, DependencyEvidence evidence) =>
@@ -69,7 +69,11 @@ internal static class DependencyEvidenceFixture
     {
         File.WriteAllText(evidence.ExportPath, export);
         evidence = evidence with { ExportSha256 = Hash(evidence.ExportPath) };
-        Save(repositoryRoot, evidence);
+        var factsRoot = Path.Combine(repositoryRoot, "output", "rekt");
+        var sourceRoot = Path.Combine(repositoryRoot, "source");
+        Save(repositoryRoot, Directory.Exists(sourceRoot)
+            ? DependencyEvidencePaths.ToPortable(evidence, sourceRoot, factsRoot)!
+            : evidence);
         return evidence;
     }
 

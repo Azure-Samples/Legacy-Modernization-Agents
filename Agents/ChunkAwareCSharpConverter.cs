@@ -133,11 +133,27 @@ public class ChunkAwareCSharpConverter : AgentBase, IChunkAwareConverter
             var systemPrompt = BuildChunkAwareSystemPrompt(chunk, context);
             var userPrompt = await BuildChunkAwareUserPromptAsync(chunk, context);
 
-            var (csharpCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
-                systemPrompt, userPrompt, $"{chunk.SourceFile} chunk {chunk.ChunkIndex}");
-            rawResponse = csharpCode;
+            if (context.RejectWhenOverContextBudget)
+            {
+                var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+                if (!PromptBudget().Fits(promptTokens))
+                {
+                    return new ChunkConversionResult
+                    {
+                        ChunkIndex = chunk.ChunkIndex,
+                        SourceFile = chunk.SourceFile,
+                        Success = false,
+                        ErrorMessage = $"Prompt (~{promptTokens:N0} tokens) exceeds the context budget of {ModelId}",
+                        PromptTokensOverBudget = promptTokens,
+                        ProcessingTimeMs = stopwatch.ElapsedMilliseconds
+                    };
+                }
+            }
 
-            stopwatch.Stop();
+            var contextIdentifier = $"{chunk.SourceFile} chunk {chunk.ChunkIndex}";
+            var (csharpCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
+                systemPrompt, userPrompt, contextIdentifier);
+            rawResponse = csharpCode;
 
             if (usedFallback)
             {
@@ -152,14 +168,34 @@ public class ChunkAwareCSharpConverter : AgentBase, IChunkAwareConverter
                 };
             }
 
-            csharpCode = GeneratedCSharpSyntax.FixAccessorTerminators(GeneratedCodeEntities.DecodeInCode(ExtractCSharpCode(csharpCode)));
+            var opensType = chunk.ChunkIndex == 0;
+            var (reply, declinedAgain) = await RetryChunkIfModelDeclinedAsync(
+                systemPrompt, userPrompt, csharpCode, "C#", contextIdentifier, opensType,
+                code => IsUsableChunkReply(code, opensType));
+            rawResponse = reply;
+            stopwatch.Stop();
+
+            if (declinedAgain && ConversionOutputGuard.StatesRefusal(reply))
+            {
+                return new ChunkConversionResult
+                {
+                    ChunkIndex = chunk.ChunkIndex,
+                    SourceFile = chunk.SourceFile,
+                    Success = false,
+                    ErrorMessage = ConversionOutputGuard.ChunkDeclinedReason,
+                    ConvertedCode = rawResponse,
+                    ProcessingTimeMs = stopwatch.ElapsedMilliseconds
+                };
+            }
+
+            csharpCode = ToCSharpCode(reply);
 
             if (!ConversionOutputGuard.IsUsableChunk(
                     csharpCode,
                     "namespace ",
                     "class ",
                     "C#",
-                    requireStructure: chunk.ChunkIndex == 0,
+                    requireStructure: opensType,
                     out var reason))
             {
                 Logger.LogWarning(
@@ -482,6 +518,21 @@ public class ChunkAwareCSharpConverter : AgentBase, IChunkAwareConverter
             ["StructuralContext"] = structuralContextBuilder.ToString()
         });
     }
+
+    // A reply the chunk protocol cannot read (prose around a code fence) is not usable either.
+    private bool IsUsableChunkReply(string reply, bool opensType)
+    {
+        try
+        {
+            return ConversionOutputGuard.IsUsableChunk(ToCSharpCode(reply), "namespace ", "class ", "C#", opensType, out _);
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private string ToCSharpCode(string reply) => GeneratedCSharpSyntax.FixAccessorTerminators(GeneratedCodeEntities.DecodeInCode(ExtractCSharpCode(reply)));
 
     private string ExtractCSharpCode(string input)
     {

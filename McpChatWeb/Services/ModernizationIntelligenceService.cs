@@ -37,7 +37,7 @@ public sealed class ModernizationIntelligenceService
 
         foreach (var program in programs)
         {
-            var missing = MissingCopybooksFor(program, missingByProgram, estate.Programs).Count;
+            var missing = MissingCopybooksFor(program, missingByProgram, estate.Programs, estate.BmsMapsets).Count;
             snapshot.Programs.Add(new ProgramHealthRow(
                 Basename: program.Basename,
                 RelativePath: program.RelativePath,
@@ -68,7 +68,7 @@ public sealed class ModernizationIntelligenceService
         foreach (var row in snapshot.Programs)
         {
             var program = programs.First(p => p.RelativePath == row.RelativePath);
-            foreach (var copybook in MissingCopybooksFor(program, missingByProgram, estate.Programs))
+            foreach (var copybook in MissingCopybooksFor(program, missingByProgram, estate.Programs, estate.BmsMapsets))
             {
                 if (!referencedBy.TryGetValue(copybook, out var refs))
                     referencedBy[copybook] = refs = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -116,7 +116,7 @@ public sealed class ModernizationIntelligenceService
     private static int CountMissingFor(
         RektProgramRecord program,
         IReadOnlyDictionary<string, HashSet<string>> missingByProgram) =>
-        MissingCopybooksFor(program, missingByProgram, Array.Empty<RektProgramRecord>()).Count;
+        MissingCopybooksFor(program, missingByProgram, Array.Empty<RektProgramRecord>(), bmsMapsets: null).Count;
 
     /// <summary>
     /// The fidelity to report once absent copybooks are taken into account.
@@ -154,7 +154,8 @@ public sealed class ModernizationIntelligenceService
     private static HashSet<string> MissingCopybooksFor(
         RektProgramRecord program,
         IReadOnlyDictionary<string, HashSet<string>> missingByProgram,
-        IReadOnlyList<RektProgramRecord> allPrograms)
+        IReadOnlyList<RektProgramRecord> allPrograms,
+        IReadOnlySet<string>? bmsMapsets)
     {
         var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -177,7 +178,8 @@ public sealed class ModernizationIntelligenceService
             foreach (var copybook in program.Copybooks)
             {
                 var stem = Path.GetFileNameWithoutExtension(copybook);
-                if (!present.Contains(stem) && !SystemCopybooks.Contains(stem))
+                if (!present.Contains(stem) && !SystemCopybooks.Contains(stem)
+                    && bmsMapsets?.Contains(stem) != true)
                 {
                     missing.Add(copybook);
                 }
@@ -477,7 +479,7 @@ public sealed class ModernizationIntelligenceService
         {
             callerCounts.TryGetValue(program.Basename, out var directCallers);
             if (directCallers == 0) callerCounts.TryGetValue(program.Stem, out directCallers);
-            var missing = MissingCopybooksFor(program, missingByProgram, estate.Programs).Count;
+            var missing = MissingCopybooksFor(program, missingByProgram, estate.Programs, estate.BmsMapsets).Count;
 
             snapshot.Programs.Add(new ProgramListEntry
             {
@@ -570,7 +572,7 @@ public sealed class ModernizationIntelligenceService
             }
         }
 
-        var missing = MissingCopybooksFor(program, missingIndex, estate.Programs);
+        var missing = MissingCopybooksFor(program, missingIndex, estate.Programs, estate.BmsMapsets);
         snapshot.MissingCopybooks.AddRange(missing.OrderBy(c => c, StringComparer.OrdinalIgnoreCase));
 
         // Applied here as well as in the list, so opening a program cannot show a healthier

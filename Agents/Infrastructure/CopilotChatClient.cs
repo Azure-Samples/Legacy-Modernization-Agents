@@ -1,4 +1,4 @@
-using GitHub.Copilot;
+using Microsoft.Copilot;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using System.Runtime.CompilerServices;
@@ -31,6 +31,9 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
     /// time a high-effort conversion of a large program legitimately takes.
     /// </summary>
     public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromMinutes(15);
+
+    // Waited only when no usage event has arrived by idle: catches a late one, and bounds the wait when none comes.
+    internal static readonly TimeSpan UsageGrace = TimeSpan.FromMilliseconds(300);
 
     private readonly TimeSpan _requestTimeout;
 
@@ -67,13 +70,42 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
             : ResolveRequestTimeout(Environment.GetEnvironmentVariable(RequestTimeoutEnvVar));
 
         // Merge logger into options if provided
-        var clientOptions = options ?? new CopilotClientOptions();
+        var clientOptions = options ?? CopilotAuth.NewOptions();
         if (logger != null)
         {
-            clientOptions.Logger = logger;
+            clientOptions.Observability = new ClientObservabilityOptions { Logger = logger };
         }
 
         _client = new CopilotClient(clientOptions);
+    }
+
+    // Raw completions only: no tools, no compaction, and prompts (customer code) are kept out of the
+    // runtime's cross-session store and memory.
+    internal static CreateSessionOptions SessionOptions(string model, string? systemMessage, bool streaming)
+    {
+        var options = new CreateSessionOptions
+        {
+            Model = model,
+            State = new SessionStateOptions
+            {
+                InfiniteSessions = new InfiniteSessionConfig { Enabled = false },
+                EnableCrossSessionStore = false,
+                Memory = new MemoryConfiguration { Enabled = false },
+            },
+            Tools = new SessionToolOptions { AvailableTools = [] },
+            Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll },
+        };
+        if (systemMessage is not null)
+        {
+            options.SystemMessage = new SystemMessageConfig { Mode = SystemMessageMode.Replace, Content = systemMessage };
+        }
+
+        if (streaming)
+        {
+            options.Events = new SessionEventOptions { Streaming = true };
+        }
+
+        return options;
     }
 
     /// <summary>
@@ -136,31 +168,13 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
         }
 
         // Create a session per request (stateless adapter pattern)
-        var sessionConfig = new SessionConfig
-        {
-            Model = model,
-            InfiniteSessions = new InfiniteSessionConfig { Enabled = false },
-            OnPermissionRequest = PermissionHandler.ApproveAll
-        };
-
-        if (systemMessage != null)
-        {
-            sessionConfig.SystemMessage = new SystemMessageConfig
-            {
-                Mode = SystemMessageMode.Replace,
-                Content = systemMessage
-            };
-        }
-
-        // Disable all built-in tools — we only want raw LLM completions
-        sessionConfig.AvailableTools = new List<string>();
-
-        await using var session = await _client.CreateSessionAsync(sessionConfig);
+        await using var session = await _client.CreateSessionAsync(SessionOptions(model, systemMessage, streaming: false));
 
         var responseBuilder = new StringBuilder();
         var done = new TaskCompletionSource();
         string? errorMessage = null;
         var aborted = false;
+        var usage = new CopilotUsageTotals();
 
         // SDK 1.x replaced the single non-generic On(evt => switch) overload with one typed
         // subscription per event, so each case below becomes its own handler.
@@ -168,6 +182,8 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
         {
             responseBuilder.Append(msg.Data.Content);
         });
+
+        using var subUsage = session.On<AssistantUsageEvent>(evt => usage.Add(evt.Data));
 
         using var subError = session.On<SessionErrorEvent>(err =>
         {
@@ -222,10 +238,16 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
 
         var responseText = responseBuilder.ToString();
         _logger?.LogDebug("CopilotChatClient: received {Length} chars from model {Model}", responseText.Length, model);
+        await usage.WaitForFirstAsync(UsageGrace);
 
         var responseMessage = new AIChatMessage(ChatRole.Assistant, responseText);
         // The session going idle without abort is the SDK's only end-of-turn signal; it exposes no stop reason.
-        return new ChatResponse(responseMessage) { FinishReason = aborted ? null : ChatFinishReason.Stop };
+        // Usage stays null when the SDK reported none: unknown is not zero.
+        return new ChatResponse(responseMessage)
+        {
+            FinishReason = aborted ? null : ChatFinishReason.Stop,
+            Usage = usage.ToUsageDetails(),
+        };
     }
 
     /// <inheritdoc />
@@ -253,26 +275,7 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
             }
         }
 
-        var sessionConfig = new SessionConfig
-        {
-            Model = model,
-            Streaming = true,
-            InfiniteSessions = new InfiniteSessionConfig { Enabled = false },
-            OnPermissionRequest = PermissionHandler.ApproveAll
-        };
-
-        if (systemMessage != null)
-        {
-            sessionConfig.SystemMessage = new SystemMessageConfig
-            {
-                Mode = SystemMessageMode.Replace,
-                Content = systemMessage
-            };
-        }
-
-        sessionConfig.AvailableTools = new List<string>();
-
-        await using var session = await _client.CreateSessionAsync(sessionConfig);
+        await using var session = await _client.CreateSessionAsync(SessionOptions(model, systemMessage, streaming: true));
 
         var channel = System.Threading.Channels.Channel.CreateUnbounded<ChatResponseUpdate>();
         var writer = channel.Writer;
@@ -286,15 +289,23 @@ public sealed class CopilotChatClient : IChatClient, IAsyncDisposable
             });
         });
 
+        var usage = new CopilotUsageTotals();
+        using var subUsage = session.On<AssistantUsageEvent>(evt => usage.Add(evt.Data));
+
         using var subError = session.On<SessionErrorEvent>(err =>
         {
             writer.TryComplete(new InvalidOperationException($"Copilot SDK error: {err.Data.Message}"));
         });
 
-        using var subIdle = session.On<SessionIdleEvent>(_ =>
+        using var subIdle = session.On<SessionIdleEvent>(idle => { _ = FinishAsync(); });
+
+        async Task FinishAsync()
         {
+            await usage.WaitForFirstAsync(UsageGrace);
+            if (usage.ToUsageDetails() is { } details)
+                writer.TryWrite(new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new UsageContent(details)] });
             writer.TryComplete();
-        });
+        }
 
         await session.SendAsync(new MessageOptions { Prompt = userPromptBuilder.ToString() });
 

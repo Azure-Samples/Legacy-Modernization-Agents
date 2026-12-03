@@ -32,7 +32,10 @@ public sealed record AiLoopRunSummary(
     int? AttemptIndex = null,
     DateTime? LastEventAt = null,
     string ActivityKind = "model-attempt",
-    string? ActivityId = null);
+    string? ActivityId = null,
+    AiLoopProgress? Progress = null);
+
+public sealed record AiLoopProgress(string? Stage, int Done, int Total, string Detail, DateTime At);
 
 public sealed record AiLoopStage(int Number, int Total, string Name, DateTime StartedAt, long? DurationMs);
 
@@ -87,7 +90,14 @@ public sealed record AiLoopRunDetail(
     IReadOnlyList<AiLoopRunSummary>? RelatedAttempts = null,
     IReadOnlyList<AiLoopLogReference>? Logs = null,
     AiLoopTelemetry? Telemetry = null,
-    NativeScanProgress? Native = null);
+    NativeScanProgress? Native = null,
+    TeachSession? Teach = null,
+    PortalAiSession? Portal = null,
+    AiLoopParserEvidence? ParserEvidence = null);
+
+// What the conversion attempt recorded at start about the parser evidence it reads (doctor.sh's parse marker),
+// joined to the recorded parse that wrote it when one is still catalogued.
+public sealed record AiLoopParserEvidence(string Engine, DateTime? WrittenAt, string? ParseActivityId, string? ParseRunId);
 
 public sealed class AiLoopOptions
 {
@@ -145,7 +155,11 @@ public sealed partial class AiLoopReader
     [GeneratedRegex("^[A-Za-z0-9_-]{1,64}$")]
     private static partial Regex RunIdPattern();
 
-    public static bool IsValidRunId(string? runId) => runId is not null && RunIdPattern().IsMatch(runId);
+    [GeneratedRegex("^teach:[A-Za-z0-9_-]{1,64}$")]
+    private static partial Regex LegacyTeachRunIdPattern();
+
+    public static bool IsValidRunId(string? runId) =>
+        runId is not null && (RunIdPattern().IsMatch(runId) || LegacyTeachRunIdPattern().IsMatch(runId));
 
     public int PollSeconds => Math.Max(1, LoadOptions(out _).PollSeconds);
 
@@ -178,7 +192,11 @@ public sealed partial class AiLoopReader
         foreach (var historical in await DatabaseRunsAsync(ct))
             if (!result.Any(r => r.RunId == historical.RunId)) result.Add(historical);
         result.AddRange(NativeActivities().Select(d => d.Summary));
-        return result.OrderByDescending(r => r.LastEventAt ?? r.FinishedAt ?? r.StartedAt).ThenByDescending(r => r.RunId)
+        result.AddRange(TeachActivities().Select(d => d.Summary));
+        result.AddRange((await PortalAiActivitiesAsync(options, ct)).Select(d => d.Summary));
+        // Work in progress (parse, teach, conversion, portal AI call) leads the list, newest first.
+        return result.OrderByDescending(r => r.Status is "running" or "paused")
+            .ThenByDescending(r => r.LastEventAt ?? r.FinishedAt ?? r.StartedAt).ThenByDescending(r => r.RunId)
             .Skip(Math.Max(0, offset)).Take(Math.Clamp(limit ?? options.MaxRuns, 1, 201)).ToList();
     }
 
@@ -222,6 +240,11 @@ public sealed partial class AiLoopReader
         if (runId.StartsWith("native-", StringComparison.Ordinal))
             return attemptId is null && attemptIndex is null
                 ? NativeActivities().FirstOrDefault(d => d.Summary.RunId == runId) : null;
+        if (runId.StartsWith("teach-", StringComparison.Ordinal) || runId.StartsWith("teach:", StringComparison.Ordinal))
+            return attemptId is null && attemptIndex is null ? await TeachDetailAsync(runId, ct) : null;
+        if (runId.StartsWith(PortalRunPrefix, StringComparison.Ordinal))
+            return attemptId is null && attemptIndex is null
+                ? (await PortalAiActivitiesAsync(LoadOptions(out _), ct)).FirstOrDefault(d => d.Summary.RunId == runId) : null;
         var path = Path.Join(RepoRoot, MetricsFolder, runId + ".jsonl");
         if (!File.Exists(path))
         {
@@ -310,12 +333,14 @@ public sealed partial class AiLoopReader
             requests, contexts, attempts.Select(a => Summarise(runId, a, File.GetLastWriteTimeUtc(path), options,
                 ended.GetValueOrDefault(runId), !ReferenceEquals(a, attempts.Last())) with
             { AttemptIndex = attempts.IndexOf(a) }).ToList(), LogReferences(events, runId),
-            new AiLoopTelemetry(events.Count, timelineEvents.Count, contextEvents.Count, read.UnreadableLines, read.InvalidTimestamps));
+            new AiLoopTelemetry(events.Count, timelineEvents.Count, contextEvents.Count, read.UnreadableLines, read.InvalidTimestamps),
+            ParserEvidence: ParserEvidenceOf(started));
     }
 
     private static string? TimelineReason(MetricEvent e)
         => e.Event == AiLoopEvents.Stage ? e.Str("name")
-            : e.Event == AiLoopEvents.RunFinished ? FailureReason(e) ?? e.Str("status")
+            : e.Event == AiLoopEvents.RunFinished
+                ? FailureReason(e) ?? (e.Str("outcome") == "unchanged" ? $"{e.Str("status")} (unchanged)" : e.Str("status"))
             : e.Event == "validation_completed" ? e.Bool("accepted") is true ? "Accepted by configured output policy, not behavioral equivalence" : "Rejected by configured output policy"
             : e.Event == AiLoopEvents.LlmCall ? Outcome(e) : e.Str("reason");
 
@@ -326,10 +351,16 @@ public sealed partial class AiLoopReader
             : e.Bool("success") is false ? "failed" : "unknown";
 
     private static string? FailureReason(MetricEvent? finished)
-        => finished?.Str("errorType") is { } error
-            ? error == "ValidationFailed" ? "Output validation rejected this conversion. Inspect recorded acceptance, compile and parity evidence."
-                : $"Run ended with {error}. Inspect the associated process log and last recorded stage."
-            : finished?.Str("reason");
+    {
+        if (finished is null) return null;
+        if (finished.Str("errorType") is { } error)
+            return error == "ValidationFailed"
+                ? "Output validation rejected this conversion. Inspect recorded acceptance, compile and parity evidence."
+                : $"Run ended with {error}. Inspect the associated process log and last recorded stage.";
+        return finished.Str("status") is "completed" or "partial" or "no_files"
+            ? null
+            : finished.Str("reason");
+    }
 
     private IReadOnlyList<AiLoopLogReference> LogReferences(List<MetricEvent> events, string runId)
     {
@@ -464,17 +495,23 @@ public sealed partial class AiLoopReader
         }
         catch (IOException ex)
         {
-            _logger.LogWarning("Could not read metrics {Path}: {Message}", path, ex.Message);
+            var safePath = path.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
+            var safeMessage = ex.Message.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
+            _logger.LogWarning("Could not read metrics {Path}: {Message}", safePath, safeMessage);
         }
         return new(list, unreadable, invalidTimestamps);
     }
 
     // A killed run never writes run_finished, but the next start marks it ended in the run database.
     // That record wins over the stale-time guess, so a dead run does not show as running beside its successor.
-    private async Task<Dictionary<string, (string Status, DateTime? FinishedAt)>> EndedRunStatusesAsync(CancellationToken ct)
+    private Task<Dictionary<string, (string Status, DateTime? FinishedAt)>> EndedRunStatusesAsync(CancellationToken ct)
+        => EndedRunStatusesAsync(RepoRoot, _logger, ct);
+
+    internal static async Task<Dictionary<string, (string Status, DateTime? FinishedAt)>> EndedRunStatusesAsync(
+        string repoRoot, ILogger logger, CancellationToken ct)
     {
         var result = new Dictionary<string, (string Status, DateTime? FinishedAt)>(StringComparer.Ordinal);
-        var db = Path.Join(RepoRoot, "Data", "migration.db");
+        var db = Path.Join(repoRoot, "Data", "migration.db");
         if (!File.Exists(db)) return result;
         try
         {
@@ -500,7 +537,7 @@ public sealed partial class AiLoopReader
         }
         catch (SqliteException ex)
         {
-            _logger.LogDebug("Run database not readable for AI Loop status: {Message}", ex.Message);
+            logger.LogDebug("Run database not readable for AI Loop status: {Message}", ex.Message);
         }
         return result;
     }
@@ -548,7 +585,17 @@ public sealed partial class AiLoopReader
                 && e.Str("requestId") is { } id && !completedRequestIds.Contains(id)) : null,
             FailureReason(finished) ?? (superseded && finished is null
                 ? "A later attempt started without a recorded finish for this attempt. Its completion outcome and exit time are unknown." : null),
-            LastEventAt: events.Where(e => e.Ts != DateTime.MinValue).Select(e => (DateTime?)e.Ts).Max());
+            LastEventAt: events.Where(e => e.Ts != DateTime.MinValue).Select(e => (DateTime?)e.Ts).Max(),
+            Progress: LatestProgress(events, stage));
+    }
+
+    // Progress belongs to the stage it was reported in; an older stage's position would read as current.
+    private static AiLoopProgress? LatestProgress(List<MetricEvent> events, MetricEvent? stage)
+    {
+        var last = events.LastOrDefault(e => e.Event == AiLoopEvents.Progress && (stage is null || e.Ts >= stage.Ts));
+        return last?.Str("detail") is { } detail
+            ? new(stage?.Str("name"), (int)(last.Long("done") ?? 0), (int)(last.Long("total") ?? 0), detail, last.Ts)
+            : null;
     }
 
     private static List<AiLoopStage> Stages(List<MetricEvent> events, AiLoopRunSummary summary)
@@ -563,7 +610,7 @@ public sealed partial class AiLoopReader
         }).ToList();
     }
 
-    private static List<AiLoopAgentStats> AgentStats(List<MetricEvent> events)
+    private static List<AiLoopAgentStats> AgentStats(List<MetricEvent> events, bool requestStartsRecorded = false)
     {
         var byAgent = events
             .Where(e => e.Event is AiLoopEvents.LlmRequestStarted or AiLoopEvents.LlmCall or AiLoopEvents.LlmRetry or AiLoopEvents.LlmFallback)
@@ -588,7 +635,7 @@ public sealed partial class AiLoopReader
                 calls.Sum(c => c.Long("responseChars") ?? 0),
                 withTokens.Count == 0 ? null : withTokens.Sum(c => c.Long("inputTokens") ?? 0),
                 withTokens.Count == 0 ? null : withTokens.Sum(c => c.Long("outputTokens") ?? 0),
-                events.FirstOrDefault(e => e.Event == AiLoopEvents.RunStarted)?.Long("telemetryVersion") >= 2
+                requestStartsRecorded || events.FirstOrDefault(e => e.Event == AiLoopEvents.RunStarted)?.Long("telemetryVersion") >= 2
                     ? g.Count(e => e.Event == AiLoopEvents.LlmRequestStarted) : null,
                 calls.Count(c => Outcome(c) == "succeeded"),
                 calls.Count(c => Outcome(c) == "cancelled"),
@@ -747,7 +794,7 @@ public sealed partial class AiLoopReader
                 $"{PropertyText(e, "File")}:{PropertyText(e, "Line")} {PropertyText(e, "Code")}").ToList();
             if (root.TryGetProperty("Rounds", out var history) && history.ValueKind == JsonValueKind.Array)
                 details.AddRange(history.EnumerateArray().Where(r => r.ValueKind == JsonValueKind.Object).TakeLast(20)
-                    .Select(r => $"Round {PropertyText(r, "Round")}: compiled {PropertyText(r, "Compiled")}, exit {PropertyText(r, "ExitCode")}, rolled back {PropertyText(r, "RolledBack")}"));
+                    .Select(r => $"Round {PropertyText(r, "Round")}: {RoundErrors(r)}, exit {PropertyText(r, "ExitCode")}{(r.TryGetProperty("RolledBack", out var back) && back.ValueKind == JsonValueKind.True ? ", rolled back" : "")}"));
             if (root.TryGetProperty("ExitCode", out var exit) && exit.ValueKind == JsonValueKind.Number)
                 details.Add($"Build exit code: {exit}");
             return compiled.GetBoolean()
@@ -760,6 +807,15 @@ public sealed partial class AiLoopReader
         {
             return new(id, title, "warn", "java-compile-status.json could not be read", [], Rel(path));
         }
+    }
+
+    // Projects scaffolded before -Xmaxerrs was set report at most 100 errors per javac run.
+    private static string RoundErrors(JsonElement round)
+    {
+        if (round.TryGetProperty("Compiled", out var ok) && ok.ValueKind == JsonValueKind.True) return "compiled";
+        if (!round.TryGetProperty("Errors", out var list) || list.ValueKind != JsonValueKind.Array) return "did not compile";
+        var count = list.GetArrayLength();
+        return count == 100 ? "100 errors (javac may have stopped listing at 100)" : $"{count} error(s)";
     }
 
     private static string PropertyText(JsonElement element, string name)
@@ -820,11 +876,18 @@ public sealed partial class AiLoopReader
             if (jobs.Count == 0) return new(id, title, "not-run", "The manifest lists no jobs", [], Rel(path));
             var blocked = jobs.Where(j => j.ProgramsMissing.Count > 0 || j.StepsNotRunnable.Count > 0).ToList();
             var details = blocked.Take(10).Select(j =>
-                $"{j.Job}: " + string.Join("; ", new[]
+            {
+                var noSource = j.ProgramsWithoutSource ?? [];
+                var notConverted = j.ProgramsMissing.Where(p => !noSource.Contains(p, StringComparer.OrdinalIgnoreCase)).ToList();
+                return $"{j.Job}: " + string.Join("; ", new[]
                 {
-                    j.ProgramsMissing.Count > 0 ? $"needs {string.Join(", ", j.ProgramsMissing)}" : null,
+                    notConverted.Count > 0
+                        ? (j.ProgramsWithoutSource is null ? "needs " : "not converted: ") + string.Join(", ", notConverted)
+                        : null,
+                    noSource.Count > 0 ? $"no COBOL source in the estate for {string.Join(", ", noSource)}" : null,
                     j.StepsNotRunnable.Count > 0 ? $"{j.StepsNotRunnable.Count} step(s) not runnable" : null,
-                }.Where(x => x is not null))).ToList();
+                }.Where(x => x is not null));
+            }).ToList();
             var status = blocked.Count == 0 ? "pass" : "warn";
             return new(id, title, status, $"{jobs.Count - blocked.Count}/{jobs.Count} job(s) can run end to end", details, Rel(path));
         }

@@ -50,6 +50,16 @@ lma_cli_native_arg() {
     esac
 }
 
+# A ':'-joined list of POSIX paths in the form .NET splits (Path.PathSeparator): on Git Bash
+# that is ';'-joined Windows paths, which lma_cli_native_arg then leaves alone.
+lma_cli_native_path_list() {
+    if [[ -z "$_LMA_CLI_CYGPATH" || -z "$1" ]]; then
+        printf '%s' "$1"
+        return
+    fi
+    "$_LMA_CLI_CYGPATH" -w -p -- "$1" | tr -d '\r\n'
+}
+
 # A crash is an unhandled .NET exception (System.CommandLine and the runtime both print
 # "Unhandled exception") or a signal/runtime abort (exit >= 128). Handled errors exit 1-3.
 lma_cli_is_crash() {

@@ -9,6 +9,7 @@ using Microsoft.Data.Sqlite;
 
 namespace CobolToQuarkusMigration.Tests.Chunking;
 
+[Collection("EnvironmentSensitive")]
 public class ChunkingOrchestratorTests : IDisposable
 {
     private readonly string _databasePath;

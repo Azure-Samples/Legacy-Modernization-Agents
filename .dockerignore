@@ -1,0 +1,26 @@
+# Build context for the portal image (root Dockerfile). Keep it to what `dotnet publish` needs.
+
+# Version control and editor state
+.git
+.vs
+.vscode
+.idea
+**/*.user
+**/*.suo
+
+# Host build outputs: they would overwrite the image's restored obj/ after `COPY . .`
+**/bin
+**/obj
+**/TestResults
+
+# Secrets and site-local settings. Config/** is copied to the publish output, so anything
+# left here would end up inside the image. Compose mounts the host Config/ at /app/Config.
+.env
+**/*.local.env
+Config/*.local.*
+
+# Estate sources and run data stay on the host; Compose mounts Data/ and Logs/.
+source
+output
+Data
+Logs

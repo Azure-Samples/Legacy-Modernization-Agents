@@ -1,3 +1,4 @@
+using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -102,12 +103,12 @@ public sealed partial class DependencyEvidenceGate
     private static bool ValidEvaluateUsage(JsonElement usage, string role)
     {
         var rule = role == "evaluate-subject" ? "EvaluateSelectContext" : "EvaluateWhenContext";
-        if (Text(usage, "grammarRule") != rule
+        if (NativeProducer.StatementRule(usage) != rule
             || Text(usage, "coordinateSpace") != "expanded-parser-input"
             || string.IsNullOrWhiteSpace(Text(usage, "sourceText"))
             || !usage.TryGetProperty("line", out var line) || !line.TryGetInt32(out var number) || number < 1
             || !usage.TryGetProperty("syntax", out var syntax) || !ValidSyntax(syntax)
-            || Text(syntax, "rule") != rule)
+            || NativeProducer.RuleOf(syntax) != rule)
             return false;
         var tokens = PlatformSyntaxTokens(syntax).Select(value => value.ToUpperInvariant()).ToArray();
         return role == "evaluate-subject"
@@ -121,12 +122,12 @@ public sealed partial class DependencyEvidenceGate
         var conjunct = usage.TryGetProperty("conditionRole", out var role);
         if (conjunct && role.GetString() != "application-and-conjunct") return false;
         var rule = conjunct ? "SimpleConditionContext" : "ConditionContext";
-        if (Text(usage, "grammarRule") != rule
+        if (NativeProducer.StatementRule(usage) != rule
             || Text(usage, "coordinateSpace") != "expanded-parser-input"
             || string.IsNullOrWhiteSpace(Text(usage, "sourceText"))
             || !usage.TryGetProperty("line", out var line) || !line.TryGetInt32(out var number) || number < 1
             || !usage.TryGetProperty("syntax", out var syntax) || !ValidSyntax(syntax)
-            || Text(syntax, "rule") != rule || !ValidTerminalComparisons(syntax))
+            || NativeProducer.RuleOf(syntax) != rule || !ValidTerminalComparisons(syntax))
             return false;
         var tokens = PlatformSyntaxTokens(syntax).Select(value => value.ToUpperInvariant()).ToArray();
         if (conjunct && (tokens[0] != "EIBAID" || tokens.Count(TerminalEvents.ContainsKey) != 1)) return false;
@@ -139,7 +140,7 @@ public sealed partial class DependencyEvidenceGate
     private static bool ValidTerminalComparisons(JsonElement syntax, string? parent = null)
     {
         if (syntax.TryGetProperty("token", out _)) return true;
-        var rule = Text(syntax, "rule");
+        var rule = NativeProducer.RuleOf(syntax);
         if (rule == "SimpleConditionContext")
         {
             var tokens = PlatformSyntaxTokens(syntax).Select(value => value.ToUpperInvariant()).ToArray();
@@ -190,7 +191,7 @@ public sealed partial class DependencyEvidenceGate
                 continue;
             }
             if (definitions.Count != 1 || !File.Exists(definitions[0].Path)
-                || !string.Equals(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(definitions[0].Path))),
+                || !string.Equals(ComputeSha256Hex(definitions[0].Path),
                     definitions[0].Sha256, StringComparison.OrdinalIgnoreCase))
                 return null;
             var end = index + 1;
@@ -283,18 +284,6 @@ public sealed partial class DependencyEvidenceGate
         return result;
     }
 
-    private static string? HostSourcePath(string? native, DependencyEvidence evidence)
-    {
-        const string mount = "/source/";
-        if (native is null || !native.StartsWith(mount, StringComparison.Ordinal)) return native;
-        var relative = evidence.RelativePath.Replace('\\', '/');
-        var original = evidence.OriginalSourcePath.Replace('\\', '/');
-        if (relative.Length == 0 || !original.EndsWith("/" + relative, StringComparison.Ordinal)) return native;
-        var root = Path.GetFullPath(evidence.OriginalSourcePath[..^(relative.Length + 1)]);
-        var host = Path.GetFullPath(Path.Join(root, native[mount.Length..].Replace('/', Path.DirectorySeparatorChar)));
-        return host.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal) ? host : native;
-    }
-
     private static void ValidatePlatformCopies(string identity, DependencyEvidence evidence,
         IReadOnlyList<RuntimeImplementationRequirement> requirements, List<string> issues)
     {
@@ -310,15 +299,14 @@ public sealed partial class DependencyEvidenceGate
             var inputs = evidence.Definitions.Where(definition => definition.Kind == "PLATFORM_INPUT"
                 && definition.Name == requirement.Operation && definition.Sha256 == Text(binding, "outputSha256")).ToArray();
             if (profiles.Length != 1 || inputs.Length != 1
-                || profiles[0].Path != HostSourcePath(Text(binding, "sourcePath"), evidence)
+                || !DependencyEvidencePaths.ExportedSourceMatchesDefinition(Text(binding, "sourcePath"), profiles[0].Path, evidence)
                 || !string.Equals(inputs[0].Sha256, Convert.ToHexString(SHA256.HashData(TerminalProjection(requirement.Operation))),
                     StringComparison.OrdinalIgnoreCase))
             {
                 issues.Add($"{identity}: platform replacement {requirement.Operation} lacks hash-bound profile/projection inputs.");
                 continue;
             }
-            using var document = JsonDocument.Parse(File.ReadAllText(profiles[0].Path));
-            var profile = document.RootElement;
+            var profile = ParseJsonRoot(profiles[0].Path);
             if (!Keys(profile, "schemaVersion", "profileKind", "profileName", "copybooks")
                 || !profile.TryGetProperty("schemaVersion", out var version) || !version.TryGetInt32(out var schema) || schema != 1
                 || Text(profile, "profileKind") != "platform-replacement"
@@ -333,7 +321,7 @@ public sealed partial class DependencyEvidenceGate
                 })
                 || !contracts.TryGetProperty(requirement.Operation, out var recipe)
                 || !JsonElement.DeepEquals(recipe, binding.GetProperty("definition"))
-                || !File.ReadAllBytes(inputs[0].Path).SequenceEqual(TerminalProjection(requirement.Operation)))
+                || !ReadBytesCached(inputs[0].Path).SequenceEqual(TerminalProjection(requirement.Operation)))
                 issues.Add($"{identity}: platform replacement {requirement.Operation} differs from its explicit symbolic recipe.");
 
             var source = requirement.Program == identity ? evidence.OriginalSourcePath

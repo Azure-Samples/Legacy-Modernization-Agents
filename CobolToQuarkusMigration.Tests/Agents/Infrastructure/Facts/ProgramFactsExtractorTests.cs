@@ -119,6 +119,9 @@ public sealed class ProgramFactsExtractorTests : IDisposable
         await File.WriteAllTextAsync(
             Path.Combine(rektDir, "finance", "SENDER.cbl.report", "parse-diagnostics.json"),
             """[{"code":"missing copybook","message":"ABSENT: Copybook not found","severity":"ERROR"}]""");
+        await File.WriteAllTextAsync(
+            Path.Combine(rektDir, "finance", "SENDER.cbl.report", "parse-warnings.json"),
+            """[{"code":"program-id-period-assumed","severity":"WARNING","message":"Period assumed after PROGRAM-ID SENDER at SENDER.cbl line 2"}]""");
         var scanCache = new SqliteRektScanCache(Path.Combine(_root, "scan.db"));
         await scanCache.UpsertAsync(new RektScanEntry
         {
@@ -157,7 +160,8 @@ public sealed class ProgramFactsExtractorTests : IDisposable
         senderFacts.RelativePath.Should().Be("finance/SENDER.cbl");
         senderFacts.PreprocessNotes.Should().ContainSingle();
         senderFacts.Callees.Should().Equal("shared/RECEIVER.cbl");
-        senderFacts.Warnings.Should().Contain("missing-copybook:ABSENT: Copybook not found");
+        senderFacts.Warnings.Should().Contain("missing-copybook:ABSENT: Copybook not found")
+            .And.Contain("parser-warning:Period assumed after PROGRAM-ID SENDER at SENDER.cbl line 2");
         senderFacts.Confidence.Should().Be(FactConfidence.Partial);
         receiverFacts!.RelativePath.Should().Be("shared/RECEIVER.cbl");
         receiverFacts.Callers.Should().Equal("finance/SENDER.cbl");

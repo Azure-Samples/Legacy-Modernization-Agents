@@ -1,6 +1,6 @@
 # Architecture
 
-**Last updated**: 2026-11-18
+**Last updated**: 2026-12-02
 
 > For the overview of what runs where and the Docker containers, see [How it fits together](../README.md#how-it-fits-together) in the README. This page goes deeper into the scan, the conversion loop, storage, agents and concurrency.
 
@@ -10,7 +10,7 @@
 flowchart TB
     SRC["📁 source/<br/>COBOL · copybooks · BMS · JCL"] --> ID["rekt-source-identity<br/>name collisions, shadowed copybooks"]
     ID --> STAGE["rekt-evidence stage<br/>+ rekt-preprocess<br/>BMS symbolic maps, platform copybook contracts"]
-    STAGE --> PARSE["cobol-rekt container<br/>REKT parser (Java), one AST per program"]
+    STAGE --> PARSE["Starforge (.NET, in-process)<br/>one AST, CFG and data model per program"]
     PARSE --> EVID["rekt-evidence validate · quarantine · write<br/>rekt-diagnostics · doctor-report<br/>missing copybooks, call and COMMAREA closure"]
     EVID --> INGEST["graph-ingest<br/>ASTs + JCL facts → Neo4j"]
     INGEST --> DONE["output/rekt/&lt;scan&gt;/scan.json<br/>Full · Partial · Failed per program"]
@@ -24,32 +24,32 @@ Every helper runs through `lma_cli_run` in `tools/lib/lma-cli.sh`. A helper that
 
 ```mermaid
 flowchart TB
-    S["Selected programs<br/>(--program, --job, or a staged slice)"] --> FACTS["Program facts from the REKT parse,<br/>copybooks and call contracts<br/>(deterministic, no model)"]
+    S["Selected programs<br/>(--program, --job, or a staged slice)"] --> FACTS["Program facts from the parse,<br/>copybooks and call contracts<br/>(deterministic, no model)"]
     FACTS --> ANALYZE["CobolAnalyzerAgent<br/>structure and logic"]
     ANALYZE --> DEPS["DependencyMapper<br/>CALL / COPY / file / SQL edges → migration Neo4j"]
     DEPS --> CONV["Java or C# converter agent<br/>(chunked for large programs)"]
     CONV --> GUARD["Output guard<br/>each answer must be complete code,<br/>not truncated or empty"]
-    GUARD --> GATE{"C#: compile gate<br/>dotnet build"}
-    GATE -->|errors| REPAIR["CompileRepairAgent<br/>fixes file by file,<br/>up to CompileGate.MaxRepairRounds,<br/>undoes rounds that make it worse"]
+    GUARD --> GATE{"Compile gate<br/>dotnet build / mvn compile"}
+    GATE -->|errors| REPAIR["CompileRepairAgent (C#) /<br/>ParityRepairAgent (Java)<br/>fixes file by file,<br/>up to CompileGate.MaxRepairRounds,<br/>undoes rounds that make it worse,<br/>retries with the reason"]
     REPAIR --> GATE
     GATE -->|builds, or rounds used up| PARITY["Conversion parity check<br/>procedures · fields · calls · SQL<br/>vs the COBOL (deterministic)"]
     PARITY -->|gaps| PREPAIR["ParityRepairAgent<br/>source-backed fixes, up to PARITY_REPAIR_MAX_ROUNDS;<br/>kept only if rescoring improves"]
     PREPAIR --> PARITY
     PARITY -->|passes, or rounds used up| JOBS["Jobs from JCL, if any<br/>.NET jobs or Spring Batch"]
-    JOBS --> OUT["output/{language}/{run}/<br/>compile-status.json · conversion-parity.json<br/>jobs-manifest.json · migration report"]
+    JOBS --> OUT["output/{language}/{run}/<br/>compile-status.json · java-compile-status.json<br/>conversion-parity.json · jobs-manifest.json<br/>migration report"]
     OUT --> LOOP["Portal: 🔁 AI Loop tab<br/>model calls, retries, gates"]
 ```
 
-Java output has no compile gate yet: build it with `mvn compile` in the output folder. The parity check can stop the run (`ON_LOW_SCORE=stop`); its score is always measured again from the files on disk after repairs. See [Conversion parity](conversion-parity-validation.md) and [Using the generated output](using-generated-output.md).
+Both C# (`dotnet build` → `compile-status.json`) and Java (`mvn compile` → `java-compile-status.json`) run a multi-round compile gate when `CompileGate.Enabled` is set. Rounds that regress compiler diagnostics are rolled back and retried with the failure reason; Java repair also receives the public surface of referenced cross-package classes. The parity check can stop the run (`ON_LOW_SCORE=stop`); its score is always measured again from the files on disk after repairs. See [Conversion parity](conversion-parity-validation.md) and [Working with generated output](using-generated-output.md).
 
-## Hybrid Database Architecture
+## Hybrid Database and Graph Architecture
 
-This project uses a **dual-database approach** for optimal performance, enhanced with Regex-based deep analysis:
+The framework separates deterministic source/graph artifacts, graph databases and AI run history so each subsystem uses the store suited to its workload:
 
 ```mermaid
 flowchart TB
     subgraph INPUT["📁 Input"]
-        COBOL["COBOL Files<br/>source/*.cbl, *.cpy"]
+        COBOL["COBOL, Copybooks, BMS, DDL, JCL<br/>source/"]
     end
     
     subgraph CONFIG["🔧 Configuration"]
@@ -65,7 +65,7 @@ flowchart TB
     end
 
     subgraph PROCESS["⚙️ Processing Pipeline"]
-        REGEX["Regex / Syntax Parsing<br/>(Deep SQL/Variable Extraction)"]
+        STARFORGE["Starforge (.NET) + JCL/BMS/Evidence<br/>(Deterministic, no model)"]
         AGENTS["🤖 AI Agents<br/>(MS Agent Framework)"]
         ANALYZER["CobolAnalyzerAgent"]
         EXTRACTOR["BusinessLogicExtractor"]
@@ -73,18 +73,21 @@ flowchart TB
         MAPPER["DependencyMapper"]
     end
     
-    subgraph STORAGE["💾 Hybrid Storage"]
-        SQLITE[("SQLite<br/>Data/migration.db<br/><br/>• Run metadata<br/>• File content<br/>• Raw AI analysis<br/>• Generated code")]
-        NEO4J[("Neo4j<br/>bolt://localhost:7687<br/><br/>• Dependencies<br/>• Relationship Graph<br/>• Impact Analysis")]
+    subgraph STORAGE["💾 Storage &amp; Graphs"]
+        ESTATE_MEM[("EstateGraphService + output/rekt/<br/><br/>• Between-file architecture graph<br/>• Clusters, hubs &amp; waves<br/>• estate-readiness.json snapshot")]
+        SQLITE[("SQLite<br/>Data/migration.db<br/><br/>• Run metadata &amp; metrics<br/>• AI analyses &amp; business logic<br/>• spec_* &amp; chunk --resume state")]
+        NEO4J[("Neo4j<br/>bolt://localhost:7687<br/><br/>• ASTNode, FOLLOWED_BY, JUMPS_TO<br/>• DataStructure &amp; JclNode<br/>• Per-run DEPENDS_ON graph")]
     end
     
     subgraph OUTPUT["📦 Output"]
         CODE["Java/C# Code<br/>output/java or output/csharp"]
-        PORTAL["Web Portal<br/>localhost:5028<br/><br/>• Model Setup &amp; Discovery<br/>• Mission Control<br/>• Prompt Studio<br/>• Chat &amp; Graph"]
+        PORTAL["Web Portal &amp; MCP Server<br/>localhost:5028<br/><br/>• Estate Mission Control<br/>• AST Explorer &amp; AI Loop<br/>• Graph-aware Chat &amp; MCP tools"]
     end
     
-    COBOL --> REGEX
-    REGEX --> AGENTS
+    COBOL --> STARFORGE
+    STARFORGE --> ESTATE_MEM
+    STARFORGE --> NEO4J
+    STARFORGE --> AGENTS
     PROVIDERS --> AGENTS
     
     AGENTS --> ANALYZER
@@ -98,20 +101,18 @@ flowchart TB
     CONVERTER --> CODE
     MAPPER --> NEO4J
     
+    ESTATE_MEM --> PORTAL
     SQLITE --> PORTAL
     NEO4J --> PORTAL
 ```
 
-### Why Two Databases?
+### How Storage Splits Across Stores
 
-| Aspect | SQLite | Neo4j |
-|--------|--------|-------|
-| **Purpose** | Document storage | Relationship mapping |
-| **Strength** | Fast queries, simple setup | Graph traversal, visualization |
-| **Use Case** | "What's in this file?" | "What depends on this file?" |
-| **Query Style** | SQL SELECT | Cypher graph queries |
-
-**Together:** Fast metadata access + Powerful dependency insights 🚀
+| Store | Purpose | Contents | Query Mechanism |
+|--------|--------|----------|-----------------|
+| **EstateGraphService & `output/rekt/`** | Deterministic architecture & readiness | Between-file graph (programs, copybooks, transactions, maps, tables, datasets, jobs, hubs, clusters, waves) cached in memory; parser exports and `estate-readiness.json` on disk | In-memory C# traversal (`EstateGraphService`, `get_estate_graph`, `get_estate_readiness`) |
+| **Neo4j (`:7687`)** | Inside-file AST/CFG/JCL & run dependency graphs | `ASTNode` syntax trees, `FOLLOWED_BY` and `JUMPS_TO` CFG edges, `DataStructure` layouts, `JclNode` step/DD nodes (`rekt-full`), plus per-run `CobolFile` / `DEPENDS_ON` | Cypher (`RektNeo4j`, `Neo4jMigrationRepository`, `get_ast_cfg_graph`) |
+| **SQLite (`Data/migration.db`)** | AI migration & reverse-engineering run store | `runs`, `metrics`, `cobol_files`, `analyses`, `dependencies`, `copybook_usage`, `business_logic`, `spec_*` tables, and smart-chunking `--resume` tables (`chunk_metadata`, `signatures`, `type_mappings`, `forward_references`) | SQL (`SqliteMigrationRepository`) |
 
 ### Why Dependency Graphs Matter
 
@@ -192,8 +193,8 @@ flowchart TD
   subgraph CONVERT_PHASE["Conversion"]
       CONVERTER["JavaConverterAgent / CSharpConverterAgent<br/>chunk-aware for large programs"]
       OGUARD["Output guard (no model)"]
-      CGATE{"C# compile gate"}
-      CREPAIR["CompileRepairAgent"]
+      CGATE{"Compile gate<br/>dotnet build / mvn compile"}
+      CREPAIR["CompileRepairAgent (C#) /<br/>ParityRepairAgent (Java)"]
       PSCORE{"Parity score (no model)"}
       PREPAIR["ParityRepairAgent"]
   end
@@ -269,6 +270,8 @@ sequenceDiagram
   Portal-->>User: portal UI (chat, graph, reports)
 ```
 
+Every agent that calls the model derives from `AgentBase` (`Agents/Infrastructure/AgentBase.cs`), including `CobolAnalyzerAgent` and the teach-parser's `ParserTeachAgent`. The base sends the call, sets output tokens and reasoning effort, retries rate limits and transient errors, reports content-filter blocks and other failures as a fallback reason, and records each call for the AI Loop view. Adaptive re-chunking splits the COBOL and joins two code halves, so the two agents whose answer is not code (`CobolAnalyzerAgent`, `ParserTeachAgent`) turn it off.
+
 ### CobolAnalyzerAgent
 - **Purpose:** Deep structural analysis of COBOL files (divisions, paragraphs, copybooks, metrics).
 - **Inputs:** COBOL text from `FileHelper` or cached content.
@@ -313,12 +316,17 @@ sequenceDiagram
 ### CompileRepairAgent
 - **Purpose:** Fix C# compiler errors in generated files, one file at a time.
 - **Inputs:** `dotnet build` diagnostics and the affected files.
-- **Outputs:** Repaired files; a round that increases the error count is undone. Limited by `CompileGate.MaxRepairRounds`.
+- **Outputs:** Repaired files; a round that increases the error count is undone. A rejected or undone repair does not end repair: the next round asks again for that file and says why the last answer was not kept. Limited by `CompileGate.MaxRepairRounds`.
 
 ### ParityRepairAgent
 - **Purpose:** Close gaps the deterministic parity check found between the COBOL and the generated code.
-- **Inputs:** The COBOL source, the generated files, the measured gaps and read-only compiler context.
-- **Outputs:** Replacement files, accepted only when rescoring shows higher coverage without loss on another axis. Limited by `PARITY_REPAIR_MAX_ROUNDS` (`0` measures only). See [Conversion parity](conversion-parity-validation.md#bounded-repair-and-final-measurement).
+- **Inputs:** The COBOL source, the generated files, the measured gaps and read-only compiler context. For large Java programs only the gaps, the COBOL lines they name and a Java view (signatures, plus full bodies of related methods) are sent; the reply's members are merged into the whole files.
+- **Outputs:** Replacement files, accepted only when rescoring shows higher coverage without loss on another axis. Limited by `PARITY_REPAIR_MAX_ROUNDS` (`0` measures only); a rejected or empty answer uses up one attempt and the next attempt is told why (`PreviousAttempt`). See [Conversion parity](conversion-parity-validation.md#bounded-repair-and-final-measurement).
+
+### ParserTeachAgent
+- **Purpose:** Sends one pseudonymised excerpt per group from `./doctor.sh teach-parser run` to the person's own endpoint and returns the answer.
+- **Inputs:** The system and user prompts built by `TeachParser`; nothing else is added. The agent is created only after consent, on the first group that is sent.
+- **Outputs:** The answer text. A call that still fails after the base retries is reported as "The AI answer could not be used (…)" and recorded in the run's `teach.json`; the loop continues with the next group.
 
 ## ⚡ Concurrency Notes
 - **Pipeline concurrency (`--max-parallel`)** controls how many files/chunks run simultaneously (e.g., 8).

@@ -88,6 +88,18 @@ public sealed class AiLoopEventsTests : IDisposable
             ExecuteWithFallbackAsync("system", "user prompt", context, maxRetries: 2);
     }
 
+    private sealed class PromptProbe(IChatClient client, AppSettings? settings = null)
+        : AgentBase(client, NullLogger.Instance, "probe-model", rateLimiter: new RecordingLimiter(), settings: settings)
+    {
+        protected override string AgentName => "Probe";
+
+        public Task<(string Response, bool UsedFallback, string? FallbackReason)> Ask(string prompt, bool throwIfTooLarge = false) =>
+            ExecuteWithFallbackAsync("system", prompt, "BIG.cbl", maxRetries: 3, throwIfPromptTooLarge: throwIfTooLarge);
+    }
+
+    private const string ProviderTooLarge = "Execution failed: Request exceeds the model's prompt budget after reserving output "
+        + "(292525 tokens; limit 272000). Reduce context or compact before continuing.";
+
     private static ChatResponse Ok(string text) => new(new ChatMessage(ChatRole.Assistant, text))
     {
         FinishReason = ChatFinishReason.Stop,
@@ -152,6 +164,74 @@ public sealed class AiLoopEventsTests : IDisposable
         var timestamps = events.Select(e => e.GetProperty("ts").GetDateTime()).ToList();
         timestamps.Should().BeInAscendingOrder();
         timestamps.Should().OnlyContain(t => t.Kind == DateTimeKind.Utc);
+    }
+
+    [Fact]
+    public async Task APromptOverAConfiguredWindowIsNotSentAndIsNotRecordedAsACall()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424270, "standard", "Java", _root);
+        var settings = new AppSettings { AISettings = new AISettings { ModelId = "probe-model", ContextWindowSize = 20_000 } };
+        var client = new ScriptedClient(() => Ok("never"));
+
+        var (_, fallback, reason) = await new PromptProbe(client, settings).Ask(new string('x', 200_000));
+
+        client.Invoked.Task.IsCompleted.Should().BeFalse();
+        fallback.Should().BeTrue();
+        reason.Should().StartWith("prompt too large for probe-model: ~");
+        var events = Events(424270);
+        events.Should().NotContain(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCall);
+        var skipped = events.Should().ContainSingle(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCallSkipped).Subject;
+        skipped.GetProperty("reason").GetString().Should().Be(AiLoopEvents.PromptTooLargeReason);
+        skipped.GetProperty("estimatedTokens").GetInt32().Should().BeGreaterThan(skipped.GetProperty("limitTokens").GetInt32());
+    }
+
+    [Fact]
+    public async Task APromptThatFitsIsSentAndWithoutAConfiguredWindowNothingIsStoppedLocally()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424271, "standard", "Java", _root);
+        var configured = new AppSettings { AISettings = new AISettings { ModelId = "probe-model", ContextWindowSize = 20_000 } };
+
+        var small = await new PromptProbe(new ScriptedClient(() => Ok("fits")), configured).Ask(new string('x', 1_000));
+        // Family windows are guesses, so with no configured window the provider decides.
+        var unconfigured = await new PromptProbe(new ScriptedClient(() => Ok("sent"))).Ask(new string('x', 2_000_000));
+
+        (small.Response, unconfigured.Response).Should().Be(("fits", "sent"));
+        Events(424271).Should().NotContain(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCallSkipped);
+    }
+
+    [Fact]
+    public async Task AProviderTooLargeRejectionIsNotRetriedAndIsRecordedAsRejectedWithoutTokens()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424272, "standard", "Java", _root);
+        var sent = 0;
+        var client = new ScriptedClient(() => { sent++; throw new InvalidOperationException(ProviderTooLarge); });
+
+        var (_, fallback, reason) = await new PromptProbe(client).Ask("prompt");
+
+        sent.Should().Be(1);
+        fallback.Should().BeTrue();
+        reason.Should().Be("prompt too large for probe-model: 292,525 tokens, limit 272,000");
+        var events = Events(424272);
+        var call = events.Should().ContainSingle(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCall).Subject;
+        call.GetProperty("outcome").GetString().Should().Be(AiLoopEvents.Rejected);
+        call.GetProperty("reason").GetString().Should().Be(AiLoopEvents.PromptTooLargeReason);
+        call.GetProperty("inputTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        call.GetProperty("outputTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        events.Should().NotContain(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmRetry);
+        events.Should().ContainSingle(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmFallback)
+            .Which.GetProperty("reason").GetString().Should().Be("prompt_too_large");
+    }
+
+    [Fact]
+    public async Task ARepairCallerThatOptsInGetsTheTooLargeFailureInsteadOfAnEmptyAnswer()
+    {
+        var client = new ScriptedClient(() => throw new InvalidOperationException(ProviderTooLarge));
+
+        var thrown = await new PromptProbe(client).Invoking(p => p.Ask("prompt", throwIfTooLarge: true))
+            .Should().ThrowAsync<PromptTooLargeException>();
+
+        thrown.Which.SentToProvider.Should().BeTrue();
+        (thrown.Which.PromptTokens, thrown.Which.LimitTokens).Should().Be((292_525, 272_000));
     }
 
     [Fact]
@@ -244,6 +324,22 @@ public sealed class AiLoopEventsTests : IDisposable
         Events(424253).Select(e => e.GetProperty("attemptId").GetString()).Distinct().Should().ContainSingle();
         File.ReadAllText(Path.Combine(_root, "output", ".metrics", "424253.jsonl"))
             .Should().NotContain("private provider response");
+    }
+
+    [Fact]
+    public async Task AnalyzerContentFilterIsRecordedAsSuchAndNamedInTheFallbackAnalysis()
+    {
+        using var attempt = AiLoopEvents.BeginRun(424259, "reverse-engineering", "analysis", _root);
+        var agent = new CobolAnalyzerAgent(
+            new ScriptedClient(() => throw new InvalidOperationException("blocked by content_filter")),
+            NullLogger<CobolAnalyzerAgent>.Instance, "probe-model", rateLimiter: new RecordingLimiter());
+
+        var analysis = await agent.AnalyzeCobolFileAsync(new CobolFile { FileName = "A.cbl", Content = "STOP RUN." });
+
+        analysis.ProgramDescription.Should().Be(
+            "Analysis skipped because the AI service was unavailable. Reason: Content filter: blocked by content_filter");
+        Events(424259).Where(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmFallback)
+            .Should().ContainSingle().Which.GetProperty("reason").GetString().Should().Be("content_filter");
     }
 
     [Fact]
@@ -428,7 +524,39 @@ public sealed class AiLoopEventsTests : IDisposable
             AiLoopEvents.LlmRequestStarted, AiLoopEvents.LlmCall);
         events[1].GetProperty("error").GetString().Should().Be("ReasoningExhaustionException");
         events[4].GetProperty("requestId").GetString().Should().Be(events[3].GetProperty("requestId").GetString());
-        events[4].GetProperty("inputTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        // The exhausted attempt still consumed tokens; both calls carry what the service reported.
+        events[1].GetProperty("inputTokens").GetInt64().Should().Be(10);
+        events[1].GetProperty("reasoningTokens").GetInt64().Should().Be(100);
+        events[4].GetProperty("inputTokens").GetInt64().Should().Be(10);
+        events[4].GetProperty("outputTokens").GetInt64().Should().Be(3);
+        events[4].GetProperty("reasoningTokens").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task ReportedUsageDetailsAreRecordedAndMissingOnesStayNull()
+    {
+        MetricsSink.CurrentRunId = 424260;
+        var usage = new UsageDetails
+        {
+            InputTokenCount = 120, OutputTokenCount = 30, CachedInputTokenCount = 100, ReasoningTokenCount = 7,
+            AdditionalCounts = new() { [LlmUsage.CopilotCostMicrosKey] = 330_000, [LlmUsage.CopilotNanoAiuKey] = 2_500_000_000 },
+        };
+        var agent = new ProbeAgent(new ScriptedClient(
+            () => new ChatResponse(new ChatMessage(ChatRole.Assistant, "a")) { FinishReason = ChatFinishReason.Stop, Usage = usage },
+            () => new ChatResponse(new ChatMessage(ChatRole.Assistant, "b")) { FinishReason = ChatFinishReason.Stop }));
+
+        await agent.Ask("A.cbl");
+        await agent.Ask("B.cbl");
+
+        var calls = Events(424260).Where(e => e.GetProperty("event").GetString() == AiLoopEvents.LlmCall).ToList();
+        calls.Should().HaveCount(2);
+        calls[0].GetProperty("cacheReadTokens").GetInt64().Should().Be(100);
+        calls[0].GetProperty("reasoningTokens").GetInt64().Should().Be(7);
+        calls[0].GetProperty("cost").GetDouble().Should().Be(0.33);
+        calls[0].GetProperty("nanoAiu").GetInt64().Should().Be(2_500_000_000);
+        calls[0].GetProperty("cacheWriteTokens").ValueKind.Should().Be(JsonValueKind.Null);
+        foreach (var field in new[] { "inputTokens", "outputTokens", "cacheReadTokens", "reasoningTokens", "cost", "nanoAiu" })
+            calls[1].GetProperty(field).ValueKind.Should().Be(JsonValueKind.Null, field);
     }
     [Fact]
     public async Task CancellationIsRecordedWithoutExceptionContentAndPropagates()
@@ -514,5 +642,20 @@ public sealed class AiLoopEventsTests : IDisposable
         var stage = Events(424247).Should().ContainSingle().Subject;
         stage.GetProperty("name").GetString().Should().Be("Convert");
         Directory.GetFiles(Path.Combine(_root, "output", ".metrics")).Should().ContainSingle();
+    }
+
+    [Fact]
+    public void UnchangedFinishDoesNotRecordRunErrorAndScrubsUnrecognizedOutcomes()
+    {
+        AiLoopEvents.Finished(424260, "completed", DateTime.UtcNow, outcome: "unchanged");
+        AiLoopEvents.Finished(424261, "completed", DateTime.UtcNow, outcome: "arbitrary private text");
+
+        var unchanged = Events(424260).Single();
+        unchanged.GetProperty("reason").ValueKind.Should().Be(JsonValueKind.Null);
+        unchanged.GetProperty("outcome").GetString().Should().Be("unchanged");
+
+        var scrubbed = Events(424261).Single();
+        scrubbed.GetProperty("reason").ValueKind.Should().Be(JsonValueKind.Null);
+        scrubbed.GetProperty("outcome").ValueKind.Should().Be(JsonValueKind.Null);
     }
 }

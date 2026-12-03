@@ -46,10 +46,12 @@ public class ChunkingOrchestrator
     /// <summary>
     /// Analyzes a source file and returns chunking plan without executing conversion.
     /// </summary>
+    /// <param name="chunkSizeOverride">Chunk sizes for this file only (e.g. tightened to fit the model's context budget).</param>
     public async Task<ChunkingPlan> AnalyzeFileAsync(
         string filePath,
         string content,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ChunkingSettings? chunkSizeOverride = null)
     {
         var adapter = GetLanguageAdapter(filePath, content);
         var chunker = GetChunker();
@@ -73,7 +75,7 @@ public class ChunkingOrchestrator
         _logger.LogInformation("Found {Count} external references in {File}", externalRefs.Count, filePath);
 
         // Create chunks
-        var chunks = await chunker.ChunkFileAsync(content, filePath, semanticUnits, _chunkingSettings, cancellationToken);
+        var chunks = await chunker.ChunkFileAsync(content, filePath, semanticUnits, chunkSizeOverride ?? _chunkingSettings, cancellationToken);
         _logger.LogInformation("Created {Count} chunks for {File}", chunks.Count, filePath);
 
         var plan = new ChunkingPlan

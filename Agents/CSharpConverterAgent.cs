@@ -13,8 +13,11 @@ namespace CobolToQuarkusMigration.Agents;
 /// <summary>
 /// Implementation of the C# converter agent supporting both Responses API (codex) and Chat Completions API.
 /// </summary>
-public class CSharpConverterAgent : AgentBase, ICodeConverterAgent
+public class CSharpConverterAgent : AgentBase, ICodeConverterAgent, IChunkedFallbackConverter
 {
+    /// <inheritdoc/>
+    public Func<CobolFile, ChunkingSettings, Task<CodeFile?>>? ChunkedConversionFallback { get; set; }
+
     /// <inheritdoc/>
     protected override string AgentName => "CSharpConverterAgent";
 
@@ -106,11 +109,13 @@ public class CSharpConverterAgent : AgentBase, ICodeConverterAgent
                 "CSharpConverter", "System", new Dictionary<string, string>());
 
             // NOTE: Large files are handled by SmartMigrationOrchestrator which routes them
-            // to ChunkedMigrationProcess. Files reaching this agent should fit within API limits.
-            // If a file is unexpectedly large, log a warning but proceed (chunking should have caught it)
+            // to ChunkedMigrationProcess. A program whose assembled prompt still exceeds the model's
+            // context budget is handed to ChunkedConversionFallback below.
             var contentToConvert = cobolFile.Content;
             var estimatedTokens = TokenHelper.EstimateTokens(contentToConvert);
-            if (estimatedTokens > 15000)
+            // Only the router's own decision says a program was misrouted; a fixed token count flagged
+            // programs it had deliberately kept whole because they fit the model's context budget.
+            if (Processes.SmartMigrationOrchestrator.WouldChunk(cobolFile, Settings))
             {
                 Logger.LogWarning(
                     "⚠️ Large file {FileName} ({Tokens} tokens) reached CSharpConverterAgent. " +
@@ -144,6 +149,14 @@ public class CSharpConverterAgent : AgentBase, ICodeConverterAgent
                 ["StructuralContext"] = structuralContextBuilder.ToString()
             });
 
+            var (rerouted, chunkedFile) = await TryConvertOverBudgetInChunksAsync(
+                cobolFile, systemPrompt, userPrompt, ChunkedConversionFallback);
+            if (rerouted)
+            {
+                return chunkedFile ?? CreateFallbackCodeFile(cobolFile, cobolAnalysis,
+                    "prompt exceeds the model context window and chunked conversion failed");
+            }
+
             var (csharpCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
                 systemPrompt,
                 userPrompt,
@@ -153,6 +166,8 @@ public class CSharpConverterAgent : AgentBase, ICodeConverterAgent
             {
                 return CreateFallbackCodeFile(cobolFile, cobolAnalysis, fallbackReason ?? "Unknown error");
             }
+
+            csharpCode = await RetryIfModelDeclinedAsync(systemPrompt, userPrompt, csharpCode, "C#", cobolFile.FileName);
 
             stopwatch.Stop();
             EnhancedLogger?.LogBehindTheScenes("AI_PROCESSING", "CSHARP_CONVERSION_COMPLETE",
@@ -430,6 +445,8 @@ public class {{className}}
                 var trimmedReason =
                     !hasClassFinal && !hasNsFinal && opensFinal == 0
                         ? "EMPTY_LLM_RESPONSE — model returned no usable output (often: hit output-token budget, REKT context missing for deps-only programs, or provider rate-limit)."
+                    : !hasClassFinal && ConversionOutputGuard.StatesRefusal(input)
+                        ? "MODEL_DECLINED — the model refused to convert, also when asked a second time; its reasons are preserved below."
                     : !hasClassFinal
                         ? "NO_CLASS_KEYWORD — model emitted prose or a non-C# code block."
                     : "BRACE_IMBALANCE — opens=" + opensFinal + " closes=" + closesFinal + ".";

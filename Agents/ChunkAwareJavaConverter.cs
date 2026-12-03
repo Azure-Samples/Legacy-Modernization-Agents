@@ -133,15 +133,31 @@ public class ChunkAwareJavaConverter : AgentBase, IChunkAwareConverter
             var systemPrompt = BuildChunkAwareSystemPrompt(chunk, context);
             var userPrompt = await BuildChunkAwareUserPromptAsync(chunk, context);
 
+            if (context.RejectWhenOverContextBudget)
+            {
+                var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+                if (!PromptBudget().Fits(promptTokens))
+                {
+                    return new ChunkConversionResult
+                    {
+                        ChunkIndex = chunk.ChunkIndex,
+                        SourceFile = chunk.SourceFile,
+                        Success = false,
+                        ErrorMessage = $"Prompt (~{promptTokens:N0} tokens) exceeds the context budget of {ModelId}",
+                        PromptTokensOverBudget = promptTokens,
+                        ProcessingTimeMs = stopwatch.ElapsedMilliseconds
+                    };
+                }
+            }
+
             EnhancedLogger?.LogBehindTheScenes("AI_PROCESSING", "CHUNK_CONVERSION_START",
                 $"Converting chunk {chunk.ChunkIndex + 1}/{context.TotalChunks} of {chunk.SourceFile}",
                 new { ChunkIndex = chunk.ChunkIndex, TotalChunks = context.TotalChunks });
 
+            var contextIdentifier = $"{chunk.SourceFile} chunk {chunk.ChunkIndex}";
             var (javaCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
-                systemPrompt, userPrompt, $"{chunk.SourceFile} chunk {chunk.ChunkIndex}");
+                systemPrompt, userPrompt, contextIdentifier);
             rawResponse = javaCode;
-
-            stopwatch.Stop();
 
             if (usedFallback)
             {
@@ -156,14 +172,34 @@ public class ChunkAwareJavaConverter : AgentBase, IChunkAwareConverter
                 };
             }
 
-            javaCode = GeneratedCodeEntities.DecodeInCode(ExtractJavaCode(javaCode));
+            var opensType = chunk.ChunkIndex == 0;
+            var (reply, declinedAgain) = await RetryChunkIfModelDeclinedAsync(
+                systemPrompt, userPrompt, javaCode, "Java", contextIdentifier, opensType,
+                code => IsUsableChunkReply(code, opensType));
+            rawResponse = reply;
+            stopwatch.Stop();
+
+            if (declinedAgain && ConversionOutputGuard.StatesRefusal(reply))
+            {
+                return new ChunkConversionResult
+                {
+                    ChunkIndex = chunk.ChunkIndex,
+                    SourceFile = chunk.SourceFile,
+                    Success = false,
+                    ErrorMessage = ConversionOutputGuard.ChunkDeclinedReason,
+                    ConvertedCode = rawResponse,
+                    ProcessingTimeMs = stopwatch.ElapsedMilliseconds
+                };
+            }
+
+            javaCode = ToJavaCode(reply);
 
             if (!ConversionOutputGuard.IsUsableChunk(
                     javaCode,
                     "package ",
                     "class ",
                     "Java",
-                    requireStructure: chunk.ChunkIndex == 0,
+                    requireStructure: opensType,
                     out var reason))
             {
                 Logger.LogWarning("[ChunkAwareJavaConverter] Empty/unusable chunk output for {File} chunk {Idx} — retaining raw response",
@@ -486,6 +522,21 @@ public class ChunkAwareJavaConverter : AgentBase, IChunkAwareConverter
             ["StructuralContext"] = structuralContextBuilder.ToString()
         });
     }
+
+    // A reply the chunk protocol cannot read (prose around a code fence) is not usable either.
+    private bool IsUsableChunkReply(string reply, bool opensType)
+    {
+        try
+        {
+            return ConversionOutputGuard.IsUsableChunk(ToJavaCode(reply), "package ", "class ", "Java", opensType, out _);
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private string ToJavaCode(string reply) => GeneratedCodeEntities.DecodeInCode(ExtractJavaCode(reply));
 
     private string ExtractJavaCode(string input)
     {

@@ -51,6 +51,24 @@ public static class RektDiagnosticsCommand
         }, diagnosticsArg);
         cmd.AddCommand(missing);
 
+        var parserWarnings = new Command("parser-warnings",
+            "Print the program's parser warnings (source read by an assumption, never blocking) joined by '|'.");
+        var warningsArg = new Argument<string>("warnings-json", "The report's parse-warnings.json.");
+        parserWarnings.AddArgument(warningsArg);
+        parserWarnings.SetHandler((string warningsPath) =>
+        {
+            try
+            {
+                Console.Out.WriteLine(string.Join('|', RektParseDiagnostics.ParserWarnings(warningsPath)));
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"rekt-diagnostics: {ex.Message}");
+                Environment.ExitCode = Unreadable;
+            }
+        }, warningsArg);
+        cmd.AddCommand(parserWarnings);
+
         return cmd;
     }
 }

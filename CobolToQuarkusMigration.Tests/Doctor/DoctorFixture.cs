@@ -28,12 +28,13 @@ public sealed class DoctorFixture : IDisposable
     private static readonly string[] ScrubbedPrefixes =
     [
         "JCL_", "COBOL_", "_REKT_", "NEO4J_", "REKT_", "ApplicationSettings__", "MIGRATION_",
-        "AZURE_OPENAI_", "AISETTINGS__", "COPILOT_", "OPENAI_",
+        "AZURE_OPENAI_", "AISETTINGS__", "COPILOT_", "OPENAI_", "STARFORGE_", "_STARFORGE_",
     ];
 
     private static readonly string[] ScrubbedNames =
     [
         "PROGRAM_SELECTION", "TARGET_LANGUAGE", "JAVA_OUTPUT_FOLDER", "CSHARP_OUTPUT_FOLDER", "GITHUB_TOKEN", "GH_TOKEN",
+        "PARSER_ENGINE",
     ];
 
     private static readonly TimeSpan RunTimeout = TimeSpan.FromSeconds(90);
@@ -43,6 +44,8 @@ public sealed class DoctorFixture : IDisposable
     public static string RepoRoot { get; } = FindRepoRoot();
     public static string Bash { get; } = ResolveBash();
     public static string RealDotnet { get; } = ResolveDotnet();
+    public static string StarforgeAssembly { get; } = Path.Join(AppContext.BaseDirectory, "starforge.dll");
+
     public static string CliAssembly { get; } =
         Environment.GetEnvironmentVariable("JCL_TEST_DLL") is { Length: > 0 } dll
             ? dll
@@ -56,7 +59,9 @@ public sealed class DoctorFixture : IDisposable
 
     public DoctorFixture()
     {
-        Root = Path.Join(_scratch.FullName, "checkout with spaces");
+        // doctor.sh resolves its checkout with `pwd -P`, so compare against the real path
+        // (on macOS the temp folder sits behind the /var -> /private/var symlink).
+        Root = Path.Join(RealPath(_scratch.FullName), "checkout with spaces");
         Bin = Path.Join(Root, "controlled-bin");
         Directory.CreateDirectory(Bin);
         foreach (var relative in CheckoutFiles)
@@ -77,6 +82,9 @@ public sealed class DoctorFixture : IDisposable
 
         File.Exists(CliAssembly).Should().BeTrue("the doctor tests forward parser checks to the built CLI at {0}", CliAssembly);
         Env["LMA_TEST_DLL"] = CliAssembly;
+        // rekt-parse runs the real Starforge parser built beside the tests; the fake dotnet forwards to it.
+        Env["STARFORGE_CLI_ASSEMBLY"] = StarforgeAssembly;
+        Env["STARFORGE_TEST_DLL"] = StarforgeAssembly;
         Env["LMA_REAL_DOTNET"] = Posix(RealDotnet);
         WriteExecutable("docker", $"#!/bin/bash\nkind=docker\n{BoundaryScript}");
         WriteExecutable("dotnet", $"#!/bin/bash\nkind=dotnet\n{BoundaryScript}");
@@ -103,13 +111,6 @@ public sealed class DoctorFixture : IDisposable
         var target = Path.Join(Root, relative);
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         File.Copy(Path.Join(RepoRoot, relative), target);
-    }
-
-    // docker exec calls are handed to this script (arguments after "exec") instead of the canned answers.
-    public void UseParserContainer(string script)
-    {
-        WriteExecutable("parser-container", script);
-        Env["LMA_TEST_PARSER"] = Posix(Path.Join(Bin, "parser-container"));
     }
 
     public void WriteExecutable(string name, string script)
@@ -310,17 +311,8 @@ public sealed class DoctorFixture : IDisposable
             if [[ "${1:-}" == version ]]; then
                 echo "1.45"
             elif [[ "${1:-}" == exec ]]; then
-                [[ -n "${LMA_TEST_PARSER:-}" ]] && exec "$LMA_TEST_PARSER" "${args[@]:1}"
                 if [[ -n "${JCL_TEST_AUTH_FAIL:-}" ]] && has "RETURN 1"; then exit 3; fi
-                if has run && has java; then
-                    report="$root/output/rekt/$(after run).report"
-                    for folder in flow_ast cfg; do
-                        mkdir -p "$report/$folder"
-                        printf '{}' > "$report/$folder/$folder.json"
-                    done
-                else
-                    echo "5"
-                fi
+                echo "5"
             fi
         elif [[ "$kind" == dotnet ]]; then
             if has run && has --source; then
@@ -329,12 +321,22 @@ public sealed class DoctorFixture : IDisposable
                     "$(json_value "${CONVERSION_DEPENDENCY_MODE+set}" "${CONVERSION_DEPENDENCY_MODE-}")" \
                     "$(json_value "${TARGET_LANGUAGE+set}" "${TARGET_LANGUAGE-}")" > "$root/conversion-env.json"
             fi
-            if [[ $# -eq 1 && "$1" == --list-runtimes ]]; then
+            if [[ -n "${STARFORGE_TEST_DLL:-}" && "${1:-}" == "$STARFORGE_TEST_DLL" ]]; then
+                # The model diff would dotnet-run (and build) a project, so tests see it fail instead.
+                [[ "${2:-}" == diff-rekt ]] && exit 1
+                exec "$LMA_REAL_DOTNET" "$@"
+            elif [[ $# -eq 1 && "$1" == --list-runtimes ]]; then
                 echo "Microsoft.NETCore.App 10.0.0"
             elif has -getProperty:TargetPath; then
                 printf '%s\n' "$LMA_TEST_DLL"
             elif offline="$(first_of rekt-diagnostics doctor-report rekt-evidence rekt-activity rekt-source-identity rekt-bms-map rekt-platform-contracts rekt-preprocess)"; then
                 forward_from "$offline" "$LMA_REAL_DOTNET" "$LMA_TEST_DLL"
+            elif has teach-parser && has report; then
+                forward_from teach-parser "$LMA_REAL_DOTNET" "$LMA_TEST_DLL"
+            elif has teach-parser && has run && [[ -n "${STARFORGE_TEST_TEACH_RULES_JSON:-}" ]]; then
+                rules="$(after --rules)"
+                mkdir -p "$(dirname "$rules")"
+                printf '%s\n' "$STARFORGE_TEST_TEACH_RULES_JSON" > "$rules"
             elif has jcl-facts; then
                 [[ -n "${JCL_TEST_FAIL:-}" ]] && exit 7
                 [[ -n "${JCL_REAL_DLL:-}" ]] && forward_from jcl-facts "${JCL_REAL_DOTNET:-}" "$JCL_REAL_DLL"

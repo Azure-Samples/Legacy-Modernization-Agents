@@ -154,9 +154,6 @@ public sealed class RektDependencySearchViewTests : RektEvidenceFixture
         Stage(ProgramPath, Path.Join(_staging, Relative));
         Stage(DefinitionPath, Path.Join(_staging, "REAL.cpy"));
         Stage(_callee, Path.Join(_staging, "estate", "SUBPROG.cbl"), transformed ? actual : null);
-        var isolated = Path.Join(_staging, ".parser-input", Relative, "PROG.cbl");
-        Directory.CreateDirectory(Path.GetDirectoryName(isolated)!);
-        File.Copy(Path.Join(_staging, Relative), isolated);
         _view = RektEvidence.DependencySearchView(_staging, Relative);
         document["sourcePath"] = Path.Join(_view, "PROG.cbl");
         document["dependencyAnalysisComplete"] = true;
@@ -184,7 +181,8 @@ public sealed class RektDependencySearchViewTests : RektEvidenceFixture
             .ToDictionary(item => (string)item["path"]!, item => (string)item["sha256"]!)
             .Should().BeEquivalentTo(new Dictionary<string, string>
             {
-                [_callee] = Digest(_callee), [transformed] = Digest(transformed),
+                [PyCompat.RelPosix(_callee, Source)] = Digest(_callee),
+                [PyCompat.RelPosix(transformed, Source)] = Digest(transformed),
             });
         WriteReport(result);
         Current().Should().BeTrue();
@@ -228,7 +226,7 @@ public sealed class RektRuntimeContractProfileTests : RektEvidenceFixture
 {
     private static readonly string Repo = RepoRoot();
 
-    private static string CardDemoProfile => Path.Join(Repo, "tools", "cobol-rekt", "contracts", "estates", "carddemo.json");
+    private static string CardDemoProfile => Path.Join(Repo, "contracts", "estates", "carddemo.json");
 
     private static JsonObject Contract(string name, JsonNode profile) => new()
     {
@@ -248,8 +246,8 @@ public sealed class RektRuntimeContractProfileTests : RektEvidenceFixture
     {
         var profile = PyJson.ReadFile(CardDemoProfile)!;
         profile["runtimeContracts"]!.AsObject().Select(pair => pair.Key)
-            .Should().BeEquivalentTo("CEE3ABD", "CEEDAYS", "CBLTDLI", "DSNTIAC", "MVSWAIT", "COBDATFT");
-        var bank = PyJson.ReadFile(Path.Join(Repo, "tools", "cobol-rekt", "contracts", "bank-of-z-spring-h2-v2.json"))!;
+            .Should().BeEquivalentTo("CEE3ABD", "CEEDAYS", "CBLTDLI", "DSNTIAC", "MVSWAIT", "COBDATFT", "CEEDATM", "CEEGMT", "CEELOCT");
+        var bank = PyJson.ReadFile(Path.Join(Repo, "contracts", "bank-of-z-spring-h2-v2.json"))!;
         PyJson.PyEquals(bank["runtimeContracts"]!["CEEDAYS"], profile["runtimeContracts"]!["CEEDAYS"]).Should().BeTrue();
         profile.AsObject().ContainsKey("sqlDefaultSchema").Should().BeFalse();
         var node = Contract("CEE3ABD", profile);

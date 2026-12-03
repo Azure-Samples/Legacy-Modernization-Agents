@@ -2,6 +2,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using CobolToQuarkusMigration.Agents;
 using CobolToQuarkusMigration.Agents.Infrastructure;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Agents.Interfaces;
 using CobolToQuarkusMigration.Chunking;
 using CobolToQuarkusMigration.Chunking.Interfaces;
@@ -10,6 +11,7 @@ using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Jcl.Generation;
 using CobolToQuarkusMigration.Models;
 using CobolToQuarkusMigration.Persistence;
+using System.Collections.Concurrent;
 using System.Text;
 
 namespace CobolToQuarkusMigration.Processes;
@@ -41,6 +43,11 @@ public class ChunkedMigrationProcess
         _execution.RepositoryRoot ?? Directory.GetCurrentDirectory(), _sourceRoot!);
     private ICobolAnalyzerAgent? _cobolAnalyzerAgent;
     private IDependencyMapperAgent? _dependencyMapperAgent;
+
+    // Smaller chunk sizes for programs chunked only because a whole-program prompt would not fit
+    // the converter model's context budget.
+    private readonly ConcurrentDictionary<CobolFile, ChunkingSettings> _budgetChunking =
+        new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     /// Initializes a new instance of the ChunkedMigrationProcess class.
@@ -79,7 +86,7 @@ public class ChunkedMigrationProcess
         var loggerFactory = LoggerFactory.Create(builder => builder.AddConsole());
 
         // Initialize chunking orchestrator
-        _enhancedLogger.ShowStep(1, 4, "ChunkingOrchestrator", "Smart file chunking engine");
+        _enhancedLogger.ShowStep(1, 4, "ChunkingOrchestrator", "Smart file chunking engine", recordStage: false);
         
         // Use SQLite database path from settings (consistent with SqliteMigrationRepository)
         var databasePath = _settings.ApplicationSettings.MigrationDatabasePath;
@@ -93,7 +100,7 @@ public class ChunkedMigrationProcess
             targetLang);
 
         // Initialize chunk-aware converter
-        _enhancedLogger.ShowStep(2, 4, "ChunkAwareConverter", "Consistency-aware code conversion");
+        _enhancedLogger.ShowStep(2, 4, "ChunkAwareConverter", "Consistency-aware code conversion", recordStage: false);
         
         if (targetLang == TargetLanguage.CSharp)
         {
@@ -123,14 +130,14 @@ public class ChunkedMigrationProcess
             loggerFactory.CreateLogger<ParityRepairAgent>(), _settings.AISettings.ResolveJavaConverterModelId(), _settings);
 
         // Initialize standard agents
-        _enhancedLogger.ShowStep(3, 4, "CobolAnalyzerAgent", "COBOL structure analysis");
+        _enhancedLogger.ShowStep(3, 4, "CobolAnalyzerAgent", "COBOL structure analysis", recordStage: false);
         _cobolAnalyzerAgent = CobolAnalyzerAgent.Create(
             _responsesApiClient, _chatClient,
             loggerFactory.CreateLogger<CobolAnalyzerAgent>(),
             _settings.AISettings.ResolveCobolAnalyzerModelId(),
             _enhancedLogger, _chatLogger, settings: _settings);
 
-        _enhancedLogger.ShowStep(4, 4, "DependencyMapperAgent", "Cross-file dependency mapping");
+        _enhancedLogger.ShowStep(4, 4, "DependencyMapperAgent", "Cross-file dependency mapping", recordStage: false);
         _dependencyMapperAgent = DependencyMapperAgent.Create(
             _responsesApiClient, _chatClient,
             loggerFactory.CreateLogger<DependencyMapperAgent>(),
@@ -192,7 +199,7 @@ public class ChunkedMigrationProcess
             // Pass run ID to converter for spec lookup
             _chunkAwareConverter.SetRunId(runId);
             var repositoryRoot = _execution.RepositoryRoot
-                ?? Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+                ?? RepositoryRootLocator.ConfiguredOrCurrentDirectory();
             foreach (var agent in new AgentBase?[]
                      {
                          _chunkAwareConverter as AgentBase, _cobolAnalyzerAgent as AgentBase,
@@ -239,8 +246,24 @@ public class ChunkedMigrationProcess
 
             cobolFiles = ConversionEligibility.Select(cobolFiles, _sourceRoot,
                 ConversionEligibility.FactsDirectory(repositoryRoot), outputFolder,
-                _settings.ConversionSettings, _existingDependencyMap);
-            if (ConversionEligibility.IsDraft(_settings.ConversionSettings))
+                _settings.ConversionSettings, _existingDependencyMap, AssistedIncremental.Target(
+                    _settings.ApplicationSettings.TargetLanguage == TargetLanguage.CSharp, JavaGeneration.Framework(_settings.ConversionSettings)));
+            if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { } assistedPlan)
+            {
+                foreach (var line in AssistedRunOutcome.TerminalSummary(assistedPlan))
+                    _enhancedLogger.ShowWarning(line);
+                if (assistedPlan.NothingToConvert)
+                {
+                    var unchanged = AssistedRunOutcome.FinishUnchanged(assistedPlan, outputFolder);
+                    _enhancedLogger.ShowSuccess(unchanged);
+                    _enhancedLogger.ShowDashboardSummary(runId, targetName, "UNCHANGED", "Finished", 100);
+                    var unchangedStatus = AssistedRunOutcome.TerminalStatus(assistedPlan);
+                    await _migrationRepository.CompleteRunAsync(runId, unchangedStatus, unchanged);
+                    AiLoopEvents.Finished(runId, unchangedStatus.ToLowerInvariant(), startTime, outcome: "unchanged");
+                    return;
+                }
+            }
+            if (ConversionEligibility.IsSubset(_settings.ConversionSettings))
             {
                 _existingDependencyMap = null;
                 (smallFiles, largeFiles) = CategorizeBySize(cobolFiles);
@@ -276,8 +299,10 @@ public class ChunkedMigrationProcess
             var smallFileResults = new List<CodeFile>();
             if (smallFiles.Count > 0)
             {
+                var overBudget = new List<CobolFile>();
                 smallFileResults = await ProcessSmallFilesAsync(
-                    runId, smallFiles, progressCallback, cancellationToken);
+                    runId, smallFiles, progressCallback, cancellationToken, overBudget);
+                largeFiles.AddRange(overBudget);
             }
 
             // Step 4: Process large files (chunked conversion) - in parallel
@@ -377,7 +402,7 @@ public class ChunkedMigrationProcess
 
             var allFiles = smallFileResults.Concat(assembledFiles).ToList();
             await SaveOutputFilesAsync(allFiles, outputFolder);
-            if (!ConversionEligibility.IsDraft(_settings.ConversionSettings))
+            if (!ConversionEligibility.IsSubset(_settings.ConversionSettings))
                 JclJobGeneration.Run(_settings.JclJobs, cobolSourceFolder, outputFolder, _settings.ApplicationSettings.TargetLanguage, _logger);
 
             if (_settings.ApplicationSettings.TargetLanguage == TargetLanguage.CSharp)
@@ -404,6 +429,10 @@ public class ChunkedMigrationProcess
                 if (_settings.CompileGate.Enabled && largeFileResults.All(result => result.Success))
                 {
                     progressCallback?.Invoke("Compiling generated code", 6, 6, null);
+                    var beforeCarriedHashes = AssistedIncremental.SnapshotCarriedHashes(
+                        outputFolder, AssistedConversionScope.Plan);
+                    var (compileFiles, compileSources) = AssistedIncremental.WithCarriedCompileInputs(
+                        outputFolder, _sourceRoot, allFiles, cobolFiles);
                     _compileGate = await CSharpCompileGate.RunAsync(
                         outputFolder,
                         ConversionNamespacePolicy.Root("C#"),
@@ -413,9 +442,28 @@ public class ChunkedMigrationProcess
                         _logger,
                         callTargets: SourceCallTargets,
                         cancellationToken: cancellationToken,
-                        generatedFiles: allFiles,
-                        sourceFiles: cobolFiles,
+                        generatedFiles: compileFiles,
+                        sourceFiles: compileSources,
                         sourceDirectory: cobolSourceFolder);
+                    AssistedConversionScope.RecordMutatedCarriedFiles(
+                        AssistedIncremental.FindMutatedCarriedFiles(outputFolder, AssistedConversionScope.Plan, beforeCarriedHashes));
+                }
+            }
+            else
+            {
+                try
+                {
+                    var written = JavaProjectScaffold.WriteCallTargetContracts(
+                        outputFolder, SourceCallTargets, ConversionNamespacePolicy.ForSharedTypes("Java"));
+                    if (written.Count > 0)
+                        _logger.LogInformation("Wrote {Count} call-target interface(s) read from the COBOL", written.Count);
+                    // Validation reads these copies; a parity repair writes them back.
+                    foreach (var file in allFiles.Where(f => File.Exists(f.FilePath)))
+                        file.Content = File.ReadAllText(file.FilePath);
+                }
+                catch (IOException ex)
+                {
+                    _logger.LogWarning("Could not write call-target interfaces: {Message}", ex.Message);
                 }
             }
 
@@ -440,17 +488,28 @@ public class ChunkedMigrationProcess
                 progressCallback?.Invoke(failure, 6, 6, 100);
                 return;
             }
+            var assisted = AssistedRunOutcome.Active(_settings.ConversionSettings);
+            if (assisted is not null)
+            {
+                AssistedRunOutcome.Record(assisted, outputFolder);
+                foreach (var line in AssistedRunOutcome.TerminalSummary(assisted))
+                    _enhancedLogger.ShowWarning(line);
+            }
             _enhancedLogger.ShowDashboardSummary(runId, targetName,
-                ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial — NOT VERIFIED" : "Completed", "Done", 100);
-            var terminalStatus = ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial" : "Completed";
+                ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial — NOT VERIFIED"
+                : assisted is not null ? AssistedRunOutcome.DashboardStatus(assisted) : "Completed", "Done", 100);
+            var terminalStatus = ConversionEligibility.IsDraft(_settings.ConversionSettings) ? "Partial"
+                : assisted is not null ? AssistedRunOutcome.TerminalStatus(assisted) : "Completed";
             await _migrationRepository.CompleteRunAsync(runId, terminalStatus,
-                terminalStatus == "Partial" ? "Draft subset; not verified. See draft-conversion-plan.json." : runType);
+                assisted is { Verified: false } ? AssistedRunOutcome.Message(assisted)
+                : terminalStatus == "Partial" ? "Draft subset; not verified. See draft-conversion-plan.json." : runType);
             AiLoopEvents.Finished(runId, terminalStatus.ToLowerInvariant(), startTime);
 
             _enhancedLogger.ShowSuccess(
                 $"Chunked migration completed: {allFiles.Count} files generated");
 
-            progressCallback?.Invoke(terminalStatus == "Partial" ? "Partial draft — not verified" : "Migration completed successfully", 6, 6, 100);
+            progressCallback?.Invoke(assisted is { Verified: false } ? "Converted with assumptions — not verified"
+                : terminalStatus == "Partial" ? "Partial draft — not verified" : "Migration completed successfully", 6, 6, 100);
         }
         catch (Exception ex)
         {
@@ -469,11 +528,17 @@ public class ChunkedMigrationProcess
             }
             throw;
         }
+        finally
+        {
+            AssistedConversionScope.Clear();
+        }
     }
 
-    private (List<CobolFile> small, List<CobolFile> large) CategorizeBySize(List<CobolFile> files)
+    internal (List<CobolFile> small, List<CobolFile> large) CategorizeBySize(List<CobolFile> files)
     {
         var threshold = _settings.ChunkingSettings.MaxLinesPerChunk;
+        var budget = ContextWindowBudget.For(_settings);
+        _budgetChunking.Clear();
         
         var small = new List<CobolFile>();
         var large = new List<CobolFile>();
@@ -487,6 +552,21 @@ public class ChunkedMigrationProcess
                 _logger.LogInformation(
                     "Large file detected: {File} ({Lines} lines) - will use chunking",
                     file.FileName, lineCount);
+                continue;
+            }
+
+            // The source alone is a lower bound for the whole-program prompt; the converter checks
+            // the assembled prompt again (see ProcessSmallFilesAsync).
+            var sourceTokens = ContextWindowBudget.EstimateTokens(file.Content);
+            var chunking = budget.Fits(sourceTokens)
+                ? null
+                : budget.ChunkingFor(_settings.ChunkingSettings, lineCount, sourceTokens, sourceTokens);
+            if (chunking is not null)
+            {
+                _budgetChunking[file] = chunking;
+                large.Add(file);
+                _logger.LogInformation("{Reroute}", budget.DescribeReroute(
+                    file.FileName, sourceTokens, "source alone, before context is added"));
             }
             else
             {
@@ -542,12 +622,15 @@ public class ChunkedMigrationProcess
         return ordered;
     }
 
+    /// <param name="overBudget">Receives programs whose assembled prompt exceeds the context budget; they are not converted here.</param>
     private async Task<List<CodeFile>> ProcessSmallFilesAsync(
         int runId,
         List<CobolFile> files,
         Action<string, int, int, double?>? progressCallback,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<CobolFile> overBudget)
     {
+        var budget = ContextWindowBudget.For(_settings);
         var results = new List<CodeFile>();
         
         // Use standard analysis and conversion for small files
@@ -579,11 +662,33 @@ public class ChunkedMigrationProcess
             var context = new ChunkContext
             {
                 CurrentChunkIndex = 0,
-                TotalChunks = 1
+                TotalChunks = 1,
+                RejectWhenOverContextBudget = true
             };
 
             var conversionResult = await _chunkAwareConverter!.ConvertChunkAsync(
                 chunk, context, cancellationToken);
+
+            if (conversionResult.PromptTokensOverBudget is int promptTokens)
+            {
+                var sourceTokens = ContextWindowBudget.EstimateTokens(file.Content);
+                var chunking = budget.ChunkingFor(
+                    _settings.ChunkingSettings, chunk.EndLine, sourceTokens, promptTokens);
+                if (chunking is not null)
+                {
+                    _budgetChunking[file] = chunking;
+                    overBudget.Add(file);
+                    _logger.LogInformation("{Reroute}", budget.DescribeReroute(
+                        file.FileName, promptTokens, "assembled prompt"));
+                    continue;
+                }
+
+                _logger.LogWarning(
+                    "📐 Context budget: {File} needs ~{Prompt:N0} prompt tokens but {Model} allows {Max:N0}, and its shared context alone is too large for chunking to help; sending it whole",
+                    file.FileName, promptTokens, budget.ModelId, budget.MaxPromptTokens);
+                context.RejectWhenOverContextBudget = false;
+                conversionResult = await _chunkAwareConverter.ConvertChunkAsync(chunk, context, cancellationToken);
+            }
 
             if (conversionResult.Success)
             {
@@ -611,13 +716,15 @@ public class ChunkedMigrationProcess
     private async Task<ChunkedFileResult> ProcessLargeFileAsync(
         int runId,
         CobolFile file,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChunkingSettings? chunkSizeOverride = null)
     {
         _logger.LogInformation("Processing large file with chunking: {File}", file.FileName);
 
         // Analyze and create chunking plan
         var plan = await _chunkingOrchestrator!.AnalyzeFileAsync(
-            file.FilePath, file.Content, cancellationToken);
+            file.FilePath, file.Content, cancellationToken,
+            chunkSizeOverride ?? _budgetChunking.GetValueOrDefault(file));
 
         _logger.LogInformation(
             "Chunking plan for {File}: {Chunks} chunks, {Lines} lines, {Units} semantic units",
@@ -644,6 +751,34 @@ public class ChunkedMigrationProcess
             Plan = plan,
             Result = chunkingResult
         };
+    }
+
+    /// <summary>
+    /// Chunked conversion of one program whose whole-program prompt exceeds the context budget,
+    /// for the direct path (<see cref="MigrationProcess"/>). Requires <see cref="InitializeAgents"/>.
+    /// Returns the assembled file, or null when chunk conversion or assembly failed.
+    /// </summary>
+    public async Task<CodeFile?> ConvertOversizedProgramAsync(
+        int runId,
+        CobolFile file,
+        ChunkingSettings chunkSizes,
+        string? sourceRoot,
+        string repositoryRoot,
+        CancellationToken cancellationToken = default)
+    {
+        if (_chunkAwareConverter is null)
+            throw new InvalidOperationException("InitializeAgents must be called before ConvertOversizedProgramAsync.");
+
+        _sourceRoot ??= sourceRoot;
+        _chunkAwareConverter.SetRunId(runId);
+        if (_chunkAwareConverter is AgentBase agent)
+        {
+            agent.SourceDirectory ??= sourceRoot;
+            agent.RepositoryRoot ??= repositoryRoot;
+        }
+
+        var result = await ProcessLargeFileAsync(runId, file, cancellationToken, chunkSizes);
+        return AssembleChunkedFiles(new List<ChunkedFileResult> { result }).FirstOrDefault();
     }
 
     internal List<CodeFile> AssembleChunkedFiles(List<ChunkedFileResult> chunkedResults)
@@ -739,6 +874,7 @@ public class ChunkedMigrationProcess
                 _sourceRoot!, outputFolder, _settings.ApplicationSettings.TargetLanguage, _settings.CompileGate, _logger,
                 _parityRepairAgent is null ? null : _parityRepairAgent.RepairAsync, _execution, cancellationToken,
                 _settings.ConversionSettings);
+        AiLoopEvents.SubStageStarted("Writing report");
         var totalTime = DateTime.UtcNow - startTime;
         var reportPath = Path.Combine(outputFolder, "chunked-migration-report.md");
 
@@ -755,12 +891,17 @@ public class ChunkedMigrationProcess
         report.AppendLine("## 📊 Chunking Statistics");
         if (ConversionEligibility.IsDraft(_settings.ConversionSettings))
             report.AppendLine("\n> PARTIAL DRAFT — NOT VERIFIED. Results cover only eligible whole programs. Blocked areas have no generated implementation. See draft-conversion-plan.json; routine impact is not measured. JCL entry points are not generated.\n");
+        else if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { Verified: false } assistedPlan)
+            report.AppendLine($"\n> CONVERTED WITH ASSUMPTIONS — NOT VERIFIED. {AssistedRunOutcome.Message(assistedPlan)} Search the code for `// ASSUMPTION:`.\n");
         report.AppendLine($"- **Total Files**: {cobolFiles.Count}");
         report.AppendLine($"- **Chunked Files**: {chunkedResults.Count}");
         report.AppendLine($"- **Total Chunks Processed**: {chunkedResults.Sum(r => r.Result.TotalChunks)}");
         report.AppendLine($"- **Successful Chunks**: {chunkedResults.Sum(r => r.Result.SuccessfulChunks)}");
         report.AppendLine($"- **Failed Chunks**: {chunkedResults.Sum(r => r.Result.FailedChunks)}");
         report.AppendLine();
+
+        if (AssistedRunOutcome.Active(_settings.ConversionSettings) is { } assistedReport)
+            AssistedRunOutcome.AppendReport(assistedReport, report);
 
         // Per-file breakdown
         if (chunkedResults.Any())

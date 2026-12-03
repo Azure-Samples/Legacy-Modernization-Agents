@@ -143,7 +143,7 @@ async function startRunCommand(command) {
   const targetLanguage = langSelect?.value || 'Java';
   const speedProfile = speedSelect?.value || 'balanced';
   const name = nameInput?.value || '';
-  const dependencyMode = document.getElementById('mc-dependency-mode')?.value || 'strict';
+  const dependencyMode = document.getElementById('mc-dependency-mode')?.value || 'assisted';
   if (dependencyMode === 'draft' && !confirm('Partial draft — NOT VERIFIED. Only independently justified whole programs will be converted. Blocked programs generate no code; see draft-conversion-plan.json for exact evidence deficiencies. This starts paid model work for eligible programs. Continue?')) return;
 
   const request = { command, name, targetLanguage, speedProfile, provider, modelId, dependencyMode };

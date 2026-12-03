@@ -46,6 +46,8 @@ public sealed record RektEstate(
     string RektDir,
     IReadOnlyList<RektProgramRecord> Programs,
     IReadOnlyList<MissingCopybookRow> MissingCopybooks,
-    string? Note);
+    string? Note,
+    // Stems of the *.bms mapsets: preprocessing generates their symbolic map copybooks.
+    IReadOnlySet<string>? BmsMapsets = null);
 
 public sealed record MissingCopybookRow(string Copybook, IReadOnlyList<string> ReferencedBy);

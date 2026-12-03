@@ -1,4 +1,4 @@
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-30
 
 # Jobs generated from JCL
 
@@ -17,6 +17,7 @@ The namespace is `{root}.Jobs` (C#) or `{root}.jobs` (Java), under the same root
 
 - the programs it runs;
 - which of them the converted code already implements through the batch-program contract, and which it does not yet;
+- which of those not yet implemented have no COBOL source in the estate (`programsWithoutSource`): a program in another language, such as PL/I, or one that was never supplied. No conversion produces these; add the source or implement the batch-program contract by hand;
 - the steps that cannot run (a procedure that is not in the source, an unsupported utility, or a condition that could not be read);
 - the parser's diagnostics.
 
@@ -62,7 +63,7 @@ var result = await runner.RunAsync(JclJobs.Find("PAYJOB")!);
 
 `programs` is every `IBatchProgram` in the application, for example from the DI container.
 
-Java: the run folder is a Spring Boot 3 application. `pom.xml` declares Spring Batch, an in-memory H2 job repository, and only the Jakarta and Panache APIs the converted programs import. Build it and run a job by its JCL name:
+Java: the run folder is a Spring Boot 3 application. `pom.xml` declares Spring Batch, an in-memory H2 job repository, and only the Jakarta, MicroProfile and Quarkus APIs (Panache, scheduler, core) the converted programs import. Build it and run a job by its JCL name:
 
 ```bash
 cd output/java/<run>

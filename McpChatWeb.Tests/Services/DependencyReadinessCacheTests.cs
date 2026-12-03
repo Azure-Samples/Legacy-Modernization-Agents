@@ -127,4 +127,25 @@ public sealed class DependencyReadinessCacheTests : IDisposable
         Assert.NotSame(first, await cache.GetAsync(_source, _facts, Assess));
         Assert.Equal(2, _assessments);
     }
+
+    [Fact]
+    public async Task Writing_the_derived_readiness_snapshot_under_facts_does_not_self_invalidate_cache()
+    {
+        using var cache = new DependencyReadinessCache();
+        var first = await cache.GetAsync(_source, _facts, async ct =>
+        {
+            var result = await Assess(ct);
+            await File.WriteAllTextAsync(Path.Combine(_facts, "estate-readiness.json.test.tmp"), "{}");
+            File.Move(
+                Path.Combine(_facts, "estate-readiness.json.test.tmp"),
+                Path.Combine(_facts, "estate-readiness.json"),
+                overwrite: true);
+            return result;
+        });
+
+        await Task.Delay(250);
+        var second = await cache.GetAsync(_source, _facts, Assess);
+        Assert.Same(first, second);
+        Assert.Equal(1, _assessments);
+    }
 }

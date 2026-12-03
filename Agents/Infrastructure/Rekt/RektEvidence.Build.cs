@@ -35,8 +35,11 @@ public static partial class RektEvidence
     }
 
     public static JsonObject BuildEvidence(string sourceRoot, string relativePath, string outputRoot, int exportExitCode,
-        string? stagingRoot = null, string? parserSourceRoot = null, string? dependencyProfile = null, string? sqlDeclarations = null)
+        string? stagingRoot = null, string? parserSourceRoot = null, string? dependencyProfile = null, string? sqlDeclarations = null,
+        string engine = NativeProducer.Rekt)
     {
+        if (engine is not (NativeProducer.Rekt or NativeProducer.Starforge)) throw PyError.Value($"unknown-native-producer:{engine}");
+        using var producer = NativeProducer.Use(engine);
         sourceRoot = PyCompat.Resolve(sourceRoot);
         outputRoot = PyCompat.Resolve(outputRoot);
         var source = PyCompat.Resolve(Path.Join(sourceRoot, relativePath));
@@ -50,7 +53,7 @@ public static partial class RektEvidence
         var result = new JsonObject
         {
             ["schemaVersion"] = 1,
-            ["producer"] = Producer,
+            ["producer"] = NativeProducer.EvidenceProducer,
             ["relativePath"] = relativePath,
             ["originalSourcePath"] = source,
             ["originalSourceSha256"] = PyCompat.Digest(source),
@@ -107,7 +110,13 @@ public static partial class RektEvidence
             try
             {
                 exportDocument = ReadJson(exportPath);
+                // The export must come from the engine the pipeline ran: its syntax is read with that engine's rules.
+                if (NativeProducer.Of(exportDocument) is not { } declared)
+                    throw PyError.Value($"unknown-native-producer:{NativeProducer.Declared(exportDocument)}");
+                if (declared != engine) throw PyError.Value($"native-producer-mismatch:{declared}!={engine}");
                 (copies, calls) = ExportedNames(exportDocument, Path.GetFileName(source));
+                if (engine == NativeProducer.Starforge)
+                    StarforgeSyntaxRoots(exportDocument, PyCompat.Resolve(parserSourceRoot ?? sourceRoot), errors);
                 exportValid = true;
                 coverage["COPY"] = "partial";
                 coverage["CALL"] = "partial";
@@ -156,13 +165,17 @@ public static partial class RektEvidence
             errors.Add("dynamic-CALL-target-unresolved");
 
         var byName = new Dictionary<string, List<string>>();
-        foreach (var path in OriginalFiles(sourceRoot))
-            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb")
+        foreach (var path in OriginalFiles(EstateRoot(sourceRoot, relativePath, stagingRoot) ?? sourceRoot))
+            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".dcl")
             {
                 var stem = PyCompat.Stem(path).ToUpperInvariant();
                 if (!byName.TryGetValue(stem, out var list)) byName[stem] = list = [];
                 list.Add(path);
             }
+        // The parser resolves X.cpy before X.dcl, so a same-named .dcl is neither a candidate nor an ambiguity.
+        foreach (var list in byName.Values)
+            if (list.Any(path => !CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsDclgen(path)))
+                list.RemoveAll(CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsDclgen);
         // Include original references for missing/placeholder diagnostics, never as exported deps.
         var native = false;
         var definitions = (JsonArray)result["definitions"]!;
@@ -171,6 +184,13 @@ public static partial class RektEvidence
             (native, definitions) = NativeBindings(exportDocument, sourceRoot, relativePath, stagingRoot, parserSourceRoot, errors,
                 dependencyProfile, sqlDeclarations);
             result["definitions"] = definitions;
+            // A DECLARE TABLE that differs from CREATE TABLE DDL for the same table is reported, not blocking.
+            var conflicts = Items(exportDocument, "dependencyDialectStatements")
+                .SelectMany(statement => Items(statement, "resourceBindings"))
+                .SelectMany(binding => Items(binding, "declarationConflicts"))
+                .Select(item => item is JsonValue value && value.TryGetValue<string>(out var note) ? note : null)
+                .OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            if (conflicts.Count > 0) result["sqlDeclarationConflicts"] = ToArray(conflicts);
             var (closureDefinitions, closureProblem) = CommareaClosureBindings(exportDocument!, outputRoot, relativePath);
             foreach (var definition in closureDefinitions) definitions.Add(definition);
             if (closureProblem is not null) errors.Add(closureProblem);
@@ -269,6 +289,14 @@ public static partial class RektEvidence
         else if (exportValid)
             errors.Add("exporter-coverage-not-declared:COPY,CALL");
         result["unresolvedDiagnostics"] = ToArray(errors);
+        result["originalSourcePath"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatSourcePath(source, sourceRoot);
+        result["exportPath"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatOutputPath(exportPath, outputRoot);
+        if (result.ContainsKey("parserLogPath"))
+            result["parserLogPath"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatOutputPath(logPath, outputRoot);
+        foreach (var definition in definitions.OfType<JsonObject>())
+            if (Str(definition, "path") is { } definitionPath)
+                definition["path"] = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.FormatDefinitionPath(
+                    definitionPath, sourceRoot, outputRoot);
         return result;
     }
 
@@ -303,6 +331,18 @@ public static partial class RektEvidence
         }
     }
 
+    // A named estate's staging holds only that estate's copybooks, so a same-named copybook in
+    // another estate must not be chosen as the definition; .root and .all keep the whole tree.
+    private static string? EstateRoot(string sourceRoot, string relativePath, string? stagingRoot)
+    {
+        if (stagingRoot is null) return null;
+        var estate = Path.GetFileName(Path.TrimEndingDirectorySeparator(stagingRoot));
+        if (estate.Length == 0 || estate.StartsWith('.') || !relativePath.StartsWith(estate + "/", StringComparison.Ordinal))
+            return null;
+        var root = Path.Join(sourceRoot, estate);
+        return Directory.Exists(root) ? root : null;
+    }
+
     // pathlib orders paths part by part, so "a/b" sorts before "a-c/x".
     internal static readonly Comparer<string> PathOrder = Comparer<string>.Create((left, right) =>
     {
@@ -319,10 +359,10 @@ public static partial class RektEvidence
     });
 
     public static int Write(string sourceRoot, string relativePath, string outputRoot, int exportExitCode, string? stagingRoot,
-        string? parserSourceRoot, string? dependencyProfile, string? sqlDeclarations)
+        string? parserSourceRoot, string? dependencyProfile, string? sqlDeclarations, string engine = NativeProducer.Rekt)
     {
         var evidence = BuildEvidence(sourceRoot, relativePath, outputRoot, exportExitCode, stagingRoot, parserSourceRoot,
-            dependencyProfile, sqlDeclarations);
+            dependencyProfile, sqlDeclarations, engine);
         WriteJson(Path.Join(outputRoot, relativePath + ".report", "dependency-evidence.json"), evidence);
         return Arr(evidence, "unresolvedDiagnostics")!.Any(item => PyJson.Str(item) is { } text
             && (text.StartsWith("dependency-export-failed:", StringComparison.Ordinal) || text.StartsWith("dependency-export-invalid:", StringComparison.Ordinal)))

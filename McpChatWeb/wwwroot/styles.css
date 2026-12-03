@@ -47,6 +47,16 @@
 .dep-panel-blocked { border-left: 4px solid var(--cp-warning); }
 .dep-panel-eligible { border-left: 4px solid var(--cp-success); }
 .dep-panel-unknown { border-left: 4px solid var(--cp-border-strong); }
+.dep-state-verified { color: var(--cp-success); }
+.dep-state-assumptions { color: var(--cp-warning); }
+.dep-state-hard-blocked { color: var(--cp-danger); }
+.dep-state-skipped { color: var(--cp-text-muted); }
+.dep-row-verified, .dep-panel-verified { border-left: 4px solid var(--cp-success); }
+.dep-row-assumptions, .dep-panel-assumptions { border-left: 4px solid var(--cp-warning); }
+.dep-row-hard-blocked, .dep-panel-hard-blocked { border-left: 4px solid var(--cp-danger); }
+.dep-row-skipped, .dep-panel-skipped { border-left: 4px dashed var(--cp-border-strong); }
+.dep-assumptions, .dep-hard-blocks, .dep-top-reasons ul { margin: 4px 0; padding-left: 18px; }
+.dep-assumptions li, .dep-hard-blocks li { margin-bottom: 4px; }
 .dep-readiness summary { cursor: pointer; }
 .dep-input-inventory { margin: 8px 0; }
 .dep-input-inventory > ul { max-height: 320px; overflow: auto; }
@@ -7754,19 +7764,6 @@ main.three-panel-layout {
   max-height: none;
 }
 
-.arch-mode-btn {
-  padding: 5px 10px;
-  background: transparent;
-  color: #94a3b8;
-  border: none;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.arch-mode-btn:hover { background: rgba(59, 130, 246, 0.15); color: #e2e8f0; }
-.arch-mode-btn.active { background: rgba(59, 130, 246, 0.25); color: #60a5fa; font-weight: 600; }
-
 /* ── Modernization Intelligence ─────────────────────────────────────── */
 .mi-shell { display: flex; flex-direction: column; height: 100%; color: #e2e8f0; }
 
@@ -7891,13 +7888,6 @@ main.three-panel-layout {
   background: #0f172a; border: 1px solid #334155; border-radius: 8px;
   padding: 12px; overflow: auto; margin: 8px 0; text-align: center;
 }
-
-/* ── Services view ──────────────────────────────────────────────────── */
-.sv-legend-title { margin: 0 0 10px; color: #60a5fa; font-size: 13px; }
-.sv-legend-row { display: flex; align-items: center; gap: 7px; margin: 4px 0; }
-.sv-swatch { width: 11px; height: 11px; border-radius: 3px; flex: none; }
-.sv-dim { color: #64748b; font-size: 11px; }
-.sv-detail-name { color: #60a5fa; font-weight: 600; margin-bottom: 6px; font-family: ui-monospace, monospace; }
 
 /* ═══════════════════════════════════════════════════════════════════════
    AST Explorer — program tree, source panel and node inspector.

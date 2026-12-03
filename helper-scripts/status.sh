@@ -64,10 +64,10 @@ fi
 echo ""
 
 # Check Database
-DB_PATH="/workspaces/Legacy-Modernization-Agents/Data/migration.db"
+DB_PATH="$SCRIPT_DIR/../Data/migration.db"
 if [ -f "$DB_PATH" ]; then
-    LATEST_RUN=$(sqlite3 "$DB_PATH" "SELECT MAX(Id) FROM MigrationRuns WHERE Status != 'Failed';" 2>/dev/null || echo "0")
-    RUN_COUNT=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM MigrationRuns;" 2>/dev/null || echo "0")
+    LATEST_RUN=$(sqlite3 "$DB_PATH" "SELECT MAX(id) FROM runs WHERE status != 'Failed';" 2>/dev/null || echo "0")
+    RUN_COUNT=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM runs;" 2>/dev/null || echo "0")
     FILE_COUNT=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM cobol_files WHERE run_id = $LATEST_RUN;" 2>/dev/null || echo "0")
     
     echo "📊 Database: ✅ Found"

@@ -10,7 +10,7 @@ public sealed class ProgramFactsExtractor
 {
     private const string CompatibleScanCacheIdentityScheme = "v1-basename";
     private static readonly Regex CopyPattern = new(
-        @"(?<![A-Z0-9_-])COPY\s+['""]?([A-Z][A-Z0-9_-]*)['""]?",
+        @"(?<![A-Z0-9_-])COPY\s+" + CobolToQuarkusMigration.Helpers.CopyStatementSyntax.IdmsPrefix + @"['""]?([A-Z][A-Z0-9_-]*)['""]?",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -123,13 +123,27 @@ public sealed class ProgramFactsExtractor
                 await File.ReadAllTextAsync(diagnosticPath, cancellationToken));
             foreach (var diagnostic in diagnostics.RootElement.EnumerateArray())
             {
-                if (diagnostic.TryGetProperty("code", out var code)
-                    && code.GetString() == "missing copybook")
+                if (diagnostic.TryGetProperty("code", out var code))
                 {
-                    warnings.Add($"missing-copybook:{diagnostic.GetProperty("message").GetString()}");
+                    switch (code.GetString())
+                    {
+                        case "missing copybook":
+                            warnings.Add($"missing-copybook:{diagnostic.GetProperty("message").GetString()}");
+                            break;
+                        case "taught statement":
+                            warnings.Add($"taught-statement:{diagnostic.GetProperty("message").GetString()}");
+                            break;
+                        case "taught exec":
+                            warnings.Add($"taught-exec:{diagnostic.GetProperty("message").GetString()}");
+                            break;
+                    }
                 }
             }
         }
+
+        var warningPath = Path.Combine(Path.GetDirectoryName(diagnosticPath)!, "parse-warnings.json");
+        if (File.Exists(warningPath))
+            warnings.AddRange(RektParseDiagnostics.ParserWarnings(warningPath).Select(warning => $"parser-warning:{warning}"));
 
         RektScanEntry? cacheEntry = null;
         if (_scanCache is not null && catalog.HasUniqueBasename(basename, out var uniqueProgramPath)
@@ -164,12 +178,13 @@ public sealed class ProgramFactsExtractor
                 Redefines: !string.IsNullOrEmpty(d.Redefines)))
             .ToList();
 
-        var callEvidence = TryLoadEvidence(_rektDir, programRelativePath);
+        var evidenceSourceRoot = DependencyEvidencePaths.UnwrapStagingRoot(_stagingDir) ?? _stagingDir;
+        var callEvidence = TryLoadEvidence(_rektDir, programRelativePath, evidenceSourceRoot);
         // A dynamic operand is a data name; only resolved targets (bound via the export) are callees.
         var calleesList = ctx.CallTargets
             .Where(c => !c.IsDynamic)
             .Select(c => DependencyEvidenceGate.ResolveCallTarget(
-                c.TargetProgram, callEvidence, _stagingDir, catalog))
+                c.TargetProgram, callEvidence, evidenceSourceRoot, catalog))
             .Where(n => !string.IsNullOrEmpty(n))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
@@ -200,7 +215,9 @@ public sealed class ProgramFactsExtractor
             RelativePath = programRelativePath,
             SourceHash = sourceHash,
             Confidence = confidence,
-            DependencyEvidence = DependencyEvidenceGate.LoadEvidence(_rektDir, programRelativePath),
+            DependencyEvidence = callEvidence is null
+                ? null
+                : DependencyEvidencePaths.ToPortable(callEvidence, _stagingDir, _rektDir),
             Warnings = warnings.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             PreprocessNotes = preprocessNotes,
             Summary = new ProgramSummary
@@ -310,17 +327,18 @@ public sealed class ProgramFactsExtractor
         string sourceFolder,
         string rektDir)
     {
+        var evidenceSourceRoot = DependencyEvidencePaths.UnwrapStagingRoot(sourceFolder) ?? sourceFolder;
         var map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var caller in programRelativePaths)
         {
             var ctx = loader.Load(caller, sourceFolder);
-            var evidence = TryLoadEvidence(rektDir, caller);
+            var evidence = TryLoadEvidence(rektDir, caller, evidenceSourceRoot);
             foreach (var callee in ctx.CallTargets.Where(c => !c.IsDynamic))
             {
                 var rawTarget = callee.TargetProgram;
                 if (string.IsNullOrEmpty(rawTarget)) continue;
 
-                var key = DependencyEvidenceGate.ResolveCallTarget(rawTarget, evidence, sourceFolder, catalog);
+                var key = DependencyEvidenceGate.ResolveCallTarget(rawTarget, evidence, evidenceSourceRoot, catalog);
 
                 if (!map.TryGetValue(key, out var list))
                 {
@@ -340,9 +358,9 @@ public sealed class ProgramFactsExtractor
     }
 
     // Discovery only: the conversion gate rejects evidence this projection could not trust.
-    private static DependencyEvidence? TryLoadEvidence(string rektDir, string programRelativePath)
+    private static DependencyEvidence? TryLoadEvidence(string rektDir, string programRelativePath, string sourceFolder)
     {
-        try { return DependencyEvidenceGate.LoadEvidence(rektDir, programRelativePath); }
+        try { return DependencyEvidenceGate.LoadEvidence(rektDir, programRelativePath, sourceFolder); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             return null;

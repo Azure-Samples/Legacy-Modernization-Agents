@@ -1,5 +1,6 @@
 namespace CobolToQuarkusMigration.Agents;
 
+using CobolToQuarkusMigration.Helpers;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -14,6 +15,39 @@ internal static class ConversionOutputGuard
 
     internal static bool DeclaresType(string? code) =>
         !string.IsNullOrEmpty(code) && TypeDeclaration.IsMatch(code);
+
+    // How a strict model words a refusal: "conversion is blocked by missing runtime contracts",
+    // "ORDVALID conversion is blocked by two dependencies".
+    private static readonly Regex RefusalStatement = new(
+        @"\bconversion\s+(?:is\s+|was\s+|remains\s+)?blocked\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>The reply says, in so many words, that the model declined to convert.</summary>
+    internal static bool StatesRefusal(string? reply) =>
+        !string.IsNullOrWhiteSpace(reply) && RefusalStatement.IsMatch(reply);
+
+    private const int QuotedRefusalLimit = 4000;
+
+    /// <summary>
+    /// The follow-up appended to the original request when the model declined to convert. A chunk is
+    /// asked for the fragment its chunk instructions describe, not for a complete compilation unit.
+    /// </summary>
+    internal static string RefusalRetryPrompt(string language, string reply, bool chunk = false) =>
+        Environment.NewLine + PromptLoader.LoadSectionValidated("RektContext", "ConversionRefusalRetry",
+            new Dictionary<string, string>
+            {
+                ["Subject"] = chunk ? "THIS CHUNK" : "THIS PROGRAM",
+                ["Deliverable"] = chunk
+                    ? $"the {language} code this chunk requires, exactly as the chunk instructions above describe,"
+                    : $"the complete {language} compilation unit",
+                ["OpenQuestionsPlacement"] = chunk
+                    ? "directly above the class declaration, or at the start of the fragment when this chunk has no class declaration"
+                    : "directly above the class declaration",
+                ["Reply"] = reply.Length <= QuotedRefusalLimit ? reply.Trim() : reply[..QuotedRefusalLimit].TrimEnd() + " …",
+            });
+
+    internal const string ChunkDeclinedReason =
+        "MODEL_DECLINED — the model refused to convert this chunk, also when asked a second time; its reasons are kept in the raw response.";
 
     internal static string ExtractFencedCode(string input, params string[] languageMarkers)
     {

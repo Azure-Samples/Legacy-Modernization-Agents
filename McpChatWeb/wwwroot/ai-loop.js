@@ -22,6 +22,7 @@ class AiLoopView {
     this.processLog = null;
     this.followLatest = true;
     this.nativeProgramFilter = 'all';
+    this.area = 'all';
     this.lastRefreshedAt = null;
     this.nativeLogs = new Map();
     this.displayStates = new Map();
@@ -33,9 +34,14 @@ class AiLoopView {
       const saved = JSON.parse(sessionStorage.getItem('ai-loop-selection') || 'null');
       if (saved?.version === 2 && saved.followLatest === false) {
         if (saved.managedRunId && /^[A-Za-z0-9_-]{1,64}$/.test(saved.managedRunId)) this.managedRunId = saved.managedRunId;
-        else if (saved.selected && /^[A-Za-z0-9_-]{1,64}(~([A-Za-z0-9_-]{1,64}|@[0-9]+))?$/.test(saved.selected)) this.selected = saved.selected;
+        else if (saved.selected && /^(teach:)?[A-Za-z0-9_-]{1,64}(~([A-Za-z0-9_-]{1,64}|@[0-9]+))?$/.test(saved.selected)) {
+          const [rawId, attempt] = saved.selected.split('~');
+          this.selected = this.normalizeRunId(rawId) + (attempt ? '~' + attempt : '');
+        }
       }
       if (this.managedRunId || this.selected) this.followLatest = false;
+      const area = sessionStorage.getItem('ai-loop-area');
+      if (AiLoopView.areas.some(a => a.id === area)) this.area = area;
     } catch { /* Storage is optional. */ }
     document.addEventListener('visibilitychange', () => {
       if (!this.active) return;
@@ -45,6 +51,32 @@ class AiLoopView {
       }
       else if (this.visible) this.loadAndRender();
     });
+  }
+
+  static areas = [
+    { id: 'all', label: 'All' },
+    { id: 'parser', label: 'Parser', title: 'Starforge parser runs and teach-parser sessions' },
+    { id: 'code', label: 'Code', title: 'Code conversion model attempts and managed launches' },
+    { id: 'portal', label: 'Portal AI', title: 'Portal chat and Prompt Studio calls' },
+  ];
+
+  areaOf(run) {
+    if (['native-rekt', 'teach-parser'].includes(run.activityKind)) return 'parser';
+    return run.activityKind === 'portal-ai' ? 'portal' : 'code';
+  }
+
+  get visibleRuns() { return this.area === 'all' ? this.runs : this.runs.filter(r => this.areaOf(r) === this.area); }
+  get visibleManagedRuns() { return ['all', 'code'].includes(this.area) ? this.managedRuns : []; }
+
+  setArea(area) {
+    if (!AiLoopView.areas.some(a => a.id === area) || area === this.area) return;
+    this.area = area;
+    try { sessionStorage.setItem('ai-loop-area', area); } catch { }
+    const pinnedElsewhere = this.managedRunId ? !this.visibleManagedRuns.some(r => r.runId === this.managedRunId)
+      : this.selected ? !this.visibleRuns.some(r => this.runKey(r) === this.selected) : false;
+    // A pinned run outside the chosen area would hide the filter's effect, so follow that area instead.
+    if (this.followLatest || pinnedElsewhere) this.followNewest();
+    else this.render();
   }
 
   get root() { return document.getElementById(this.rootId); }
@@ -66,16 +98,17 @@ class AiLoopView {
         this.get(`/api/ai-loop/runs?offset=${offset}`, controller.signal)));
       const payload = pages[0];
       if (!current()) return;
-      this.runs = pages.flatMap(p => p.runs || []).sort((a, b) => this.activityTime(b) - this.activityTime(a));
-      this.managedRuns = pages.flatMap(p => p.managedRuns || []).sort((a, b) => this.activityTime(b) - this.activityTime(a));
+      this.runs = pages.flatMap(p => p.runs || []).sort((a, b) => this.liveFirst(a, b));
+      this.managedRuns = pages.flatMap(p => p.managedRuns || []).sort((a, b) => this.liveFirst(a, b));
       this.hasMore = pages.at(-1).hasMore;
       this.nextOffset = pages.at(-1).nextOffset;
       this.pollSeconds = Math.max(1, Math.min(60, Number(payload.pollSeconds) || 5));
+      const runs = this.visibleRuns, managedRuns = this.visibleManagedRuns;
       if (this.followLatest) {
-        const newest = this.managedRuns[0];
-        const managedIsNewest = newest && (!this.runs.length || this.activityTime(newest) > this.activityTime(this.runs[0]));
+        const newest = managedRuns[0];
+        const managedIsNewest = newest && (!runs.length || this.liveFirst(newest, runs[0]) < 0);
         const managedId = managedIsNewest ? newest.runId : null;
-        const selected = managedIsNewest ? null : this.runs[0] ? this.runKey(this.runs[0]) : null;
+        const selected = managedIsNewest ? null : runs[0] ? this.runKey(runs[0]) : null;
         if (this.managedRunId !== managedId || (!managedId && this.selected !== selected)) {
           this.detail = null;
           this.processLog = null;
@@ -84,15 +117,15 @@ class AiLoopView {
         this.managedRunId = managedId;
         this.selected = selected;
       }
-      if (!this.selected && !this.managedRunId && this.managedRuns.length) {
-        const newest = this.managedRuns[0];
-        if (!this.runs.length || new Date(newest.startedAt) > new Date(this.runs[0].startedAt)) {
+      if (!this.selected && !this.managedRunId && managedRuns.length) {
+        const newest = managedRuns[0];
+        if (!runs.length || new Date(newest.startedAt) > new Date(runs[0].startedAt)) {
           this.managedRunId = newest.runId;
           this.managedStatus = newest;
         }
       }
       if (!this.managedRunId && !this.selected) {
-        this.selected = this.runs[0] ? this.runKey(this.runs[0]) : null;
+        this.selected = runs[0] ? this.runKey(runs[0]) : null;
         this.detail = null;
       }
       const managedRunId = this.managedRunId;
@@ -115,15 +148,26 @@ class AiLoopView {
           : attemptId ? '?attemptId=' + encodeURIComponent(attemptId) : '';
         detail = runId ? await this.get(`/api/ai-loop/${encodeURIComponent(runId)}${locator}`, controller.signal) : null;
         if (!current() || this.selected !== selection) return;
-        if (detail && detail.summary?.runId !== runId) throw new Error('Run identity mismatch');
+        if (detail && detail.summary?.runId !== runId) {
+          if ((runId.startsWith('teach-') || runId.startsWith('teach:')) && detail.summary?.activityKind === 'teach-parser') {
+            this.selected = this.runKey(detail.summary);
+            this.saveSelection();
+          } else {
+            throw new Error('Run identity mismatch');
+          }
+        }
       }
       const processId = detail?.summary.managedRunId || managedRunId;
       this.processLog = null;
+      this.assistedPlan = null;
       if (processId) {
         const process = await this.get(`/api/runs/managed/${encodeURIComponent(processId)}`, controller.signal, true);
         if (!current()) return;
         this.managedStatus = process?.info ?? this.managedRuns.find(r => r.runId === processId) ?? null;
         this.processLog = process?.log ?? null;
+        const assisted = await this.get(`/api/runs/managed/${encodeURIComponent(processId)}/assisted-plan`, controller.signal, true);
+        if (!current()) return;
+        this.assistedPlan = assisted?.available ? assisted.plan : null;
       }
       this.detail = detail;
       this.lastRefreshedAt = new Date().toISOString();
@@ -253,12 +297,28 @@ class AiLoopView {
     this.timer = setTimeout(() => this.loadAndRender(), seconds * 1000);
   }
 
+  normalizeRunId(id) {
+    const text = String(id || '');
+    if (!text.startsWith('teach:')) return text;
+    const rest = text.slice('teach:'.length);
+    return rest ? (rest.startsWith('teach-') ? rest : 'teach-' + rest) : text;
+  }
+
+  openTokenUsage(runId) {
+    const id = this.normalizeRunId(runId);
+    if (!id) return;
+    if (typeof window.switchDashboard === 'function') window.switchDashboard('tokenusage');
+    if (typeof window.tokenUsageView?.selectRun === 'function') window.tokenUsageView.selectRun(id);
+  }
+
   async select(runId) {
+    const [rawId, attempt] = String(runId || '').split('~');
+    const normalized = this.normalizeRunId(rawId) + (attempt ? '~' + attempt : '');
     this.followLatest = false;
     this.managedRunId = null;
     this.managedStatus = null;
     this.processLog = null;
-    this.selected = runId;
+    this.selected = normalized;
     this.saveSelection();
     this.detail = null;
     this.render();
@@ -290,12 +350,19 @@ class AiLoopView {
       ${this.managedStatus?.error ? `<p>${this.esc(this.managedStatus.error)}</p>` : ''}
       ${this.managedStatus?.historyWarning ? `<p>${this.esc(this.managedStatus.historyWarning)}</p>` : ''}
       ${this.managedStatus?.dependencyMode === 'draft' ? '<p>Draft dependency mode · partial/unverified, not a verified migration.</p>' : ''}
+      ${this.renderAssisted()}
       ${this.renderProcessLog()}</div>`;
   }
 
   runKey(run) { return run.runId + (run.attemptId ? '~' + run.attemptId : run.attemptIndex != null ? '~@' + run.attemptIndex : ''); }
   activityTime(run) { return Date.parse(run.lastEventAt || run.finishedAt || run.completedAt || run.startedAt) || 0; }
-  kindLabel(run) { return run.activityKind === 'native-rekt' ? 'Native REKT'
+  // Work in progress (parse, teach, conversion, portal AI call) first, then newest recorded activity.
+  isLive(run) { return ['running', 'paused', 'starting'].includes(run.status); }
+  liveFirst(a, b) { return (this.isLive(b) - this.isLive(a)) || (this.activityTime(b) - this.activityTime(a)); }
+  // 'native-rekt' is the recorded kind of parser journals (kept so older records load); users see the Starforge parser.
+  kindLabel(run) { return run.activityKind === 'native-rekt' ? (run.mode === 'rekt-ingest' ? 'Graph ingest' : 'Starforge parser')
+    : run.activityKind === 'teach-parser' ? 'Teach parser'
+    : run.activityKind === 'portal-ai' ? 'Portal AI'
     : run.activityKind === 'migration-history' ? 'Migration history (no telemetry)' : 'Model attempt'; }
 
   saveSelection() {
@@ -317,10 +384,20 @@ class AiLoopView {
 
   renderFreshness() {
     return `<div class="emc-dim" role="status">
-      ${this.followLatest ? 'Following newest recorded activity (native, model or managed launch)' : 'Pinned selection · newer work does not replace this history; use Follow newest to resume'}
+      ${this.followLatest ? 'Following newest recorded activity (work in progress first: parser, teach, model, portal AI or managed launch)' : 'Pinned selection · newer work does not replace this history; use Follow newest to resume'}
       · last successful refresh: ${this.esc(this.lastRefreshedAt ? this.when(this.lastRefreshedAt) : 'not yet recorded')}.
       Times shown in ${this.esc(Intl.DateTimeFormat().resolvedOptions().timeZone || 'browser local timezone')}; refresh time is not work time.
-      Native REKT scans, graph reads and other work outside an instrumented migration attempt are not model calls.</div>`;
+      Starforge parser runs, graph reads and other work outside an instrumented migration attempt are not model calls;
+      portal endpoint model calls (chat, Prompt Studio) are listed as Portal AI.</div>`;
+  }
+
+  renderAreaFilter() {
+    return `<div class="ail-segs" role="group" aria-label="Show work">${AiLoopView.areas.map(a =>
+      `<button type="button" class="ail-seg${a.id === this.area ? ' active' : ''}" data-ail-area="${a.id}" aria-pressed="${a.id === this.area}"${a.title ? ` title="${this.esc(a.title)}"` : ''}>${this.esc(a.label)}</button>`).join('')}</div>`;
+  }
+
+  renderAssisted() {
+    return this.assistedPlan && window.ConversionReadiness?.runSummary ? window.ConversionReadiness.runSummary(this.assistedPlan) : '';
   }
 
   renderProcessLog() {
@@ -355,23 +432,24 @@ class AiLoopView {
         <div class="emc-head">
           <div>
             <h2 class="emc-title">AI Loop</h2>
-            <div class="emc-sub">Native REKT activity, model attempts and managed launches · recorded evidence, not inferred success</div>
+            <div class="emc-sub">Starforge parser runs, teach sessions, model attempts, portal AI calls and managed launches · recorded evidence, not inferred success</div>
             <div class="emc-dim">Start conversions using the configured Mission Control or Estate Mission Control controls.</div>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            ${this.renderAreaFilter()}
             <select class="mc-select" id="ail-run">
               ${this.managedRunId && !this.detail
                 && !this.managedRuns.some(r => r.runId === this.managedRunId)
                 ? `<option value="" selected>Managed run ${this.esc(this.managedRunId)} · awaiting telemetry</option>` : ''}
-              ${this.selected && !this.runs.some(r => this.runKey(r) === this.selected)
+              ${this.selected && !this.visibleRuns.some(r => this.runKey(r) === this.selected)
                 ? `<option value="${this.esc(this.selected)}" selected>Run ${this.esc(this.selected)}${this.managedRunId ? ' · managed ' + this.esc(this.managedRunId) : ''}</option>` : ''}
-              ${this.managedRuns.filter(r => !this.runs.some(m => m.managedRunId === r.runId)).map(r => `
+              ${this.visibleManagedRuns.filter(r => !this.runs.some(m => m.managedRunId === r.runId)).map(r => `
                 <option value="managed:${this.esc(r.runId)}" ${r.runId === this.managedRunId ? 'selected' : ''}>
                   Managed ${this.esc(r.runId)} · process ${this.esc(r.status)} · ${this.esc(this.when(r.startedAt))}
                 </option>`).join('')}
-              ${this.runs.map(r => `
+              ${this.visibleRuns.map(r => `
               <option value="${this.esc(this.runKey(r))}" ${this.runKey(r) === this.selected ? 'selected' : ''}>
-                [${this.kindLabel(r)}] ${this.esc(r.activityKind === 'native-rekt' ? r.activityId : 'Run ' + r.runId)}${r.attemptId ? ' · attempt ' + this.esc(r.attemptId.slice(0, 8)) : ''} · ${this.esc(r.status)}${r.telemetryAvailable === false ? ' · telemetry not recorded' : ''} · latest ${this.esc(this.when(r.lastEventAt || r.finishedAt || r.startedAt))}
+                [${this.kindLabel(r)}] ${this.esc(['native-rekt', 'teach-parser', 'portal-ai'].includes(r.activityKind) ? r.activityId : 'Run ' + r.runId)}${r.attemptId ? ' · attempt ' + this.esc(r.attemptId.slice(0, 8)) : ''} · ${this.esc(r.status)}${r.telemetryAvailable === false ? ' · telemetry not recorded' : ''} · latest ${this.esc(this.when(r.lastEventAt || r.finishedAt || r.startedAt))}
               </option>`).join('')}
             </select>
             <button class="emc-btn" data-act="refresh">↻</button>
@@ -382,7 +460,9 @@ class AiLoopView {
         </div>
         ${this.error ? `<div role="alert" class="emc-warn">${this.esc(this.error)}</div>` : ''}
         ${this.detail ? this.renderDetail(this.detail) : this.managedRunId ? this.renderPending()
-          : `<div class="mc-empty">${this.esc(this.error || 'Loading…')}</div>`}
+          : !this.selected && !this.visibleRuns.length && !this.visibleManagedRuns.length
+            ? `<div class="mc-empty">No ${this.esc(AiLoopView.areas.find(a => a.id === this.area)?.label || '')} activity recorded yet. Choose All to see everything.</div>`
+            : `<div class="mc-empty">${this.esc(this.error || 'Loading…')}</div>`}
       </div>`;
 
     root.querySelector('#ail-run')?.addEventListener('change', ev => {
@@ -390,6 +470,7 @@ class AiLoopView {
       if (value.startsWith('managed:')) this.selectManagedRun(value.slice('managed:'.length));
       else if (value) this.select(value);
     });
+    root.querySelectorAll('[data-ail-area]').forEach(button => button.addEventListener('click', () => this.setArea(button.dataset.ailArea)));
     root.querySelector('[data-act="refresh"]')?.addEventListener('click', () => this.loadAndRender());
     root.querySelector('[data-act="latest"]')?.addEventListener('click', () => this.followNewest());
     root.querySelector('[data-act="more"]')?.addEventListener('click', () => {
@@ -397,6 +478,7 @@ class AiLoopView {
       this.loadAndRender();
     });
     root.querySelectorAll('[data-ail-attempt]').forEach(button => button.addEventListener('click', () => this.select(button.dataset.ailAttempt)));
+    root.querySelectorAll('[data-ail-tokens]').forEach(button => button.addEventListener('click', () => this.openTokenUsage(button.dataset.ailTokens)));
     root.querySelector('#ail-native-filter')?.addEventListener('change', event => {
       this.nativeProgramFilter = event.target.value;
       this.render();
@@ -423,6 +505,8 @@ class AiLoopView {
 
   renderDetail(d) {
     if (d.summary.activityKind === 'native-rekt') return this.renderNative(d);
+    if (d.summary.activityKind === 'teach-parser') return this.renderTeach(d);
+    if (d.summary.activityKind === 'portal-ai') return this.renderPortal(d);
     const s = d.summary;
     const suppliedTimes = [...d.events, ...d.contextHandoffs].map(e => e.ts).filter(t => t && !isNaN(new Date(t)));
     const lastEventAt = s.lastEventAt === undefined
@@ -439,6 +523,7 @@ class AiLoopView {
         Started: ${this.esc(this.when(s.startedAt))} · finished: ${this.esc(this.when(s.finishedAt))}<br>
         Last recorded activity: ${this.esc(this.when(lastEventAt))}
         (${s.lastEventAt === undefined ? 'latest supplied record; complete telemetry metadata requires the updated backend' : 'not the polling time'}).<br>
+        ${this.parserEvidence(d.parserEvidence)}
         Request coverage: ${this.esc(s.requestCoverage || 'legacy-outcomes-only')}.
         Counts cover instrumented agent invocations, not provider-internal HTTP retries or uninstrumented tools.
         ${s.startedRequests == null ? 'Request starts and historical in-flight state were not recorded.' : ''}</div>
@@ -474,6 +559,7 @@ class AiLoopView {
         Display limits do not delete JSONL history. Unreadable lines in file: ${this.esc(d.telemetry.unreadableLines)};
         invalid/unrecorded timestamps: ${this.esc(d.telemetry.invalidTimestamps)}.</p>` : ''}
       ${this.renderEvents(d.events)}
+      ${this.renderAssisted()}
       ${this.renderProcessLog()}
       <details><summary>Recorded logs and artifacts</summary>
         ${d.logs?.length ? d.logs.map(log => `<div><code>${this.esc(log.path)}</code> · ${this.esc(log.kind)}
@@ -513,8 +599,9 @@ class AiLoopView {
       : this.nativeProgramFilter === 'dependencies' ? p.strictDependencyComplete === false : true);
     const explain = issue => `<p><strong>${this.esc(window.ConversionReadiness?.diagnosticLabel?.(issue.category) || 'Recorded dependency condition')}</strong>
       ${this.esc(issue.item || '')}<br>${this.esc(issue.reason)}<br><strong>Next:</strong> ${this.esc(issue.action)}</p>`;
-    return `<section aria-label="Native REKT activity">
-      <h3><span class="emc-badge">Native REKT</span> ${this.esc(n.recordedName || s.activityId)}</h3>
+    const ingest = s.mode === 'rekt-ingest';
+    return `<section aria-label="${ingest ? 'Graph ingest activity' : 'Starforge parser activity'}">
+      <h3><span class="emc-badge">${ingest ? 'Graph ingest' : 'Starforge parser'}</span> ${this.esc(n.recordedName || s.activityId)}</h3>
       <div class="ail-meta">Status: ${this.esc(s.status)} · started ${this.esc(this.when(s.startedAt))}
         · finished ${this.esc(this.when(s.finishedAt))}<br>
         Operation: ${this.esc(s.mode || 'native-rekt')}<br>
@@ -524,7 +611,8 @@ class AiLoopView {
         Migration database IDs and graph snapshot IDs are separate namespaces.</div>
       ${d.warning ? `<p class="emc-warn">${this.esc(d.warning)}</p>` : ''}
       ${s.failureReason ? `<p role="alert">${this.esc(s.failureReason)}</p>` : ''}
-      <p>Model calls: not applicable (native tools; no model attempt or migration is fabricated).</p>
+      ${this.renderParserInfo(n.parser, s)}
+      <p>Model calls: not applicable (parser and graph tools; no model attempt or migration is fabricated).</p>
       <div class="ail-loop-layout">
       ${this.renderLoop(d.stages, s, [], [], true)}
       <section><h3>Native stages and program progress</h3>${this.renderStages(d.stages, s)}
@@ -567,15 +655,194 @@ class AiLoopView {
       </section>`;
   }
 
+  // Engine, estates, outcomes and taught rules of one parse; "not recorded" when an older journal lacks them.
+  renderParserInfo(p, s) {
+    if (!p) return '';
+    const engine = p.engineRecorded ? `${this.esc(p.engine)}${p.inProcess ? ' · in-process (.NET)' : ''}` : 'not recorded (journal predates parser recording)';
+    const rules = p.rulesFile ? `<code>${this.esc(p.rulesFile)}</code> · ${this.esc(p.taughtRules ?? 'unknown')} taught rule(s)
+      · ${this.esc(p.notProgramRules ?? 'unknown')} not-program rule(s)` : 'none recorded';
+    return `<div class="ail-parser" aria-label="Parser">
+      <div class="ail-meta">Parser engine: ${engine}<br>
+        Estates parsed: ${(p.estates || []).map(e => `<code>${this.esc(e)}</code>`).join(', ') || 'none recorded'}${p.estatesRecorded ? '' : ' (from program paths)'}<br>
+        Taught rules: ${rules}<br>
+        Duration: ${this.esc(s.durationMs != null ? this.dur(s.durationMs) : s.status === 'running' ? 'in progress' : 'not recorded')}
+        · <a href="/api/ai-loop/${encodeURIComponent(s.runId)}/native-log" target="_blank" rel="noopener">parse log tail</a></div>
+      <div class="emc-kpis">
+        ${this.kpi(p.parsed, 'programs parsed')}
+        ${this.kpi(p.succeeded, 'parsed with output')}
+        ${this.kpi(p.failed, 'failed', p.failed > 0)}
+        ${this.kpi(p.cached, 'cached (unchanged)')}
+        ${this.kpi(p.reducedFidelity, 'reduced fidelity', p.reducedFidelity > 0)}
+        ${this.kpi(p.notPrograms, 'not programs (taught)')}
+        ${p.running ? this.kpi(p.running, 'parsing now') : ''}
+      </div></div>`;
+  }
+
+  parserEvidence(e) {
+    if (!e) return '';
+    const engine = e.engine === 'starforge' ? 'Starforge parser' : e.engine === 'rekt' ? 'legacy REKT parser' : e.engine;
+    return `Parser evidence: ${this.esc(engine)} · parsed ${this.esc(this.when(e.writtenAt))}${e.parseActivityId
+      ? ` · parse run <code>${this.esc(e.parseActivityId)}</code>` : ' · parse run not catalogued'}.<br>`;
+  }
+
+  // Model calls made by portal endpoints (chat, Prompt Studio): metadata only, never prompts or answers.
+  renderPortal(d) {
+    const s = d.summary, p = d.portal || {}, calls = p.calls || [];
+    const tokens = p.callsWithTokens ? `${p.inputTokens} in / ${p.outputTokens} out` : 'not reported';
+    return `<section aria-label="Portal AI activity">
+      <h3><span class="emc-badge">Portal AI</span> ${this.esc(p.label || s.activityId)}</h3>
+      <div class="ail-meta">Status: ${this.esc(this.statusLabel(s.status))} · started ${this.esc(this.when(s.startedAt))}
+        · latest ${this.esc(this.when(s.lastEventAt))}<br>
+        Endpoint(s): ${(p.endpoints || []).map(e => `<code>${this.esc(e)}</code>`).join(', ') || 'not recorded (older records)'}
+        · ${p.group && /^\d{4}-\d{2}-\d{2}$/.test(p.group) ? 'calls without a session on ' + this.esc(p.group) + ' (UTC)' : 'session ' + this.esc(p.group || '')}<br>
+        Recorded in <code>${this.esc(p.recordPath || '')}</code> · metadata only: prompts, answers and source are never recorded.</div>
+      ${d.warning ? `<p class="emc-warn">${this.esc(d.warning)}</p>` : ''}
+      ${s.status === 'running' ? `<p class="ail-native-progress" role="status"><strong>${this.esc(s.currentStage || 'Waiting for the model')}</strong></p>` : ''}
+      <div class="emc-kpis">
+        ${this.kpi(this.statusLabel(s.status), 'status', ['failed', 'interrupted'].includes(s.status))}
+        ${this.kpi(s.calls, 'finished calls')}
+        ${this.kpi(s.outstandingRequests ?? 'not recorded', 'in flight / unresolved', s.outstandingRequests > 0)}
+        ${this.kpi(s.failedCalls, 'failed calls', s.failedCalls > 0)}
+        ${this.kpi(s.durationMs != null ? this.dur(s.durationMs) : 'in progress', 'model time')}
+        ${this.kpi(tokens, 'tokens')}
+      </div>
+      ${p.totalCalls > calls.length ? `<p class="emc-dim">Showing the latest ${calls.length} of ${this.esc(p.totalCalls)} calls.</p>` : ''}
+      <div data-ail-scroll="portal-calls" style="max-height:480px;overflow:auto"><table><thead><tr><th>Endpoint</th><th>Agent</th><th>Model</th><th>Status</th><th>Started / finished</th><th>Duration</th><th>Tokens in / out</th><th>Error</th></tr></thead><tbody>
+      ${calls.slice().reverse().map(c => `<tr><td><code>${this.esc(c.endpoint || 'not recorded')}</code></td><td>${this.esc(c.agent || 'unknown')}</td>
+        <td>${this.esc(c.model || 'not recorded')}</td><td>${this.esc(this.statusLabel(c.status))}</td>
+        <td>${this.esc(this.when(c.startedAt))} / ${this.esc(c.finishedAt ? this.when(c.finishedAt) : c.status === 'running' ? 'in flight' : 'not recorded')}</td>
+        <td>${this.esc(c.durationMs != null ? this.dur(c.durationMs) : '—')}</td>
+        <td>${c.inputTokens != null && c.outputTokens != null ? `${this.esc(c.inputTokens)} / ${this.esc(c.outputTokens)}` : 'not reported'}</td>
+        <td>${this.esc(c.error || '')}</td></tr>`).join('')}</tbody></table></div>
+      </section>`;
+  }
+
+  // One teach-parser session: what Starforge could not read, what was sent, what the AI said, the check and the choice.
+  teachOutcome(g) {
+    if (g.saved) return ['saved', 'Rule saved'];
+    if (g.decision === 'quit') return ['stopped', 'Stopped here'];
+    if (g.decision === 'skipped') return ['skipped', 'Skipped · nothing sent'];
+    if (g.decision === 'asked') return ['waiting', 'Waiting for your answer'];
+    if (g.answerError) return ['failed', 'AI answer not usable'];
+    if (g.check && g.check.passed === false) return ['failed', 'Check failed · not saved'];
+    if (!g.ruleId && g.category) return ['info', 'No rule · ' + g.category];
+    return ['info', g.outcome ? 'Not saved' : 'In progress'];
+  }
+
+  teachCheck(c) {
+    if (!c) return '';
+    const lines = [`Fixes ${this.esc(c.fixed ?? '?')} of ${this.esc(c.places ?? '?')} place(s).`];
+    if (c.excluded) lines.push(`Treats ${this.esc(c.excluded)} file(s) as not programs.`);
+    if (c.remaining) lines.push(`Still not read: ${this.esc(c.remaining)}${c.firstRemaining ? ' · first: ' + this.esc(c.firstRemaining) : ''}.`);
+    if (c.newProblems) lines.push(`New problems: ${this.esc(c.newProblems)}${c.firstNew ? ' · first: ' + this.esc(c.firstNew) : ''}.`);
+    if (c.changedElsewhere) lines.push(`Also changes how ${this.esc(c.changedElsewhere)} other place(s) are read${c.firstChanged ? ' · first: ' + this.esc(c.firstChanged) : ''}.`);
+    if (!c.remaining && !c.newProblems && !c.changedElsewhere) lines.push('Nothing else changed.');
+    return `<div class="ail-teach-check ${c.passed ? 'ail-teach-pass' : 'ail-teach-fail'}">
+      <strong>${c.passed ? '✓ Check passed' : '✕ Check failed'}</strong> · ${lines.join(' ')}</div>`;
+  }
+
+  renderTeach(d) {
+    const s = d.summary, t = d.teach || {}, groups = t.groups || [];
+    const before = t.before || {}, after = t.after || {};
+    const sent = groups.filter(g => g.decision === 'sent').length;
+    const ai = t.endpoint ? `${this.esc(t.endpoint.service ? this.serviceLabel(t.endpoint.service) : 'AI')} · model ${this.esc(t.endpoint.model || 'not recorded')}
+      ${t.endpoint.endpoint ? ` · <code>${this.esc(t.endpoint.endpoint)}</code>` : ''}` : 'not recorded';
+    const counts = (label, b, a) => b == null ? '' : `${this.kpi(a == null ? this.esc(b) : `${this.esc(b)} → ${this.esc(a)}`, label)}`;
+    const step = (label, body) => `<div class="ail-teach-step"><div class="ail-teach-label">${label}</div><div>${body}</div></div>`;
+    const card = (g, i) => {
+      const [kind, label] = this.teachOutcome(g);
+      const title = g.label === "'...'" ? "a literal ('...')" : g.label;
+      return `<article class="ail-teach-card">
+        <div class="ail-teach-head"><span class="ail-teach-num">${i + 1}</span>
+          <div class="ail-teach-title"><code>${this.esc(title)}</code><div class="emc-dim">${this.esc(g.meaning || g.code || '')}</div></div>
+          <span class="ail-teach-chip ail-teach-${kind}">${this.esc(label)}</span></div>
+        ${step('Problem', `${this.esc(g.places ?? '?')} place(s) in ${this.esc(g.programs ?? '?')} program(s)${g.firstFile
+          ? ` · first at <code>${this.esc(g.firstFile)}</code> line ${this.esc(g.firstLine ?? '?')}` : ''}
+          ${g.programsMissingCopybooks ? `<div class="emc-dim">${this.esc(g.programsMissingCopybooks)} of these program(s) miss copybooks; the problem may come from those.</div>` : ''}`)}
+        ${step(g.decision === 'sent' ? 'Sent to your AI' : g.decision === 'reused' ? 'Not sent · answered in an earlier run' : 'Not sent', `<details data-ail-detail="teach-prompt:${i}" data-ail-open="${g.decision === 'sent'}">
+          <summary>Exact text${g.decision === 'sent' ? ' that was sent' : g.decision === 'reused' ? ' your AI answered before' : ' it would have sent'}</summary>
+          <pre class="ail-teach-pre">${this.esc(g.prompt || 'not recorded')}</pre></details>`)}
+        ${g.decision === 'sent' || g.decision === 'reused' ? step(g.decision === 'reused' ? 'Your AI said (earlier run, reused)' : 'Your AI said', `${g.category ? `<span class="ail-teach-chip ail-teach-info">${this.esc(g.category)}</span> ${this.esc(g.explanation || '')}` : ''}
+          ${g.answerError ? `<div class="emc-warn">${this.esc(g.answerError)}</div>` : ''}
+          ${g.answer ? `<details data-ail-detail="teach-answer:${i}"><summary>Full answer</summary><pre class="ail-teach-pre">${this.esc(g.answer)}</pre></details>` : ''}`) : ''}
+        ${g.rule ? step('Proposed rule', `<code>${this.esc(g.ruleId)}</code> · ${this.esc(g.rule)}
+          ${g.ruleJson ? `<details data-ail-detail="teach-rule:${i}"><summary>As written to the rules file</summary><pre class="ail-teach-pre">${this.esc(g.ruleJson)}</pre></details>` : ''}`) : ''}
+        ${g.check ? step('Check', this.teachCheck(g.check)) : ''}
+        ${g.effects ? step('Effects', this.esc(g.effects)) : ''}
+        ${g.outcome ? step('Result', this.esc(g.outcome)) : ''}
+        ${g.note ? step('Note', `A note for the Starforge team is ready: <code>${this.esc(g.note)}</code>. Nothing has been sent;
+          share it only if you want to: <code>./doctor.sh teach-parser share ${this.esc(g.note)}</code>`) : ''}
+        </article>`;
+    };
+    return `<section class="ail-teach" aria-label="Teach the parser session">
+      <h3><span class="emc-badge">Teach parser</span> ${this.esc(s.runId || t.name || s.activityId)}</h3>
+      <div class="ail-meta">Status: ${this.esc(this.statusLabel(s.status))} · ${t.mode === 'automatic'
+        ? 'Automatic: you agreed once for this estate; rules were saved only when their check passed'
+        : 'Reviewed by you, group by group'} · started ${this.esc(this.when(s.startedAt))}
+        · finished ${this.esc(this.when(s.finishedAt))}<br>
+        Your AI endpoint: ${ai}<br>
+        ${this.teachUsage(t.usage, s.runId)}
+        Estate folder(s): ${(t.sources || []).map(x => `<code>${this.esc(x)}</code>`).join(', ') || 'not recorded'}
+        · rules file: <code>${this.esc(t.rulesFile || 'not recorded')}</code></div>
+      ${d.warning ? `<p class="emc-warn">${this.esc(d.warning)}</p>` : ''}
+      ${s.failureReason ? `<p class="emc-warn" role="alert">${this.esc(s.failureReason)}</p>` : ''}
+      <div class="emc-kpis">
+        ${counts('places not read', before.places, after.places)}
+        ${counts('problem groups', before.groups, after.groups)}
+        ${counts('files set aside as not programs', before.excluded, after.excluded)}
+        ${this.kpi(`${sent} of ${groups.length}`, 'groups sent to your AI')}
+        ${this.kpi((t.savedRules || []).length, 'rules saved')}
+      </div>
+      <p class="emc-dim">Each group shows the exact text that was (or would have been) sent. Names from your code were replaced by W1, W2, …;
+        comments and literal contents were removed before anything left this machine. A rule is only saved when it fixes every place
+        in its group and changes nothing else, and only after you said yes. This record stays on this machine in <code>${this.esc(t.manifestPath || '')}</code>.</p>
+      ${t.truncated ? '<p class="emc-warn">Only the first groups are shown; the full record is on disk.</p>' : ''}
+      ${groups.length ? groups.map(card).join('') : '<div class="mc-empty">No group has been looked at yet.</div>'}
+      </section>`;
+  }
+
+  // Calls this session recorded in the usage log; sessions from before that log say nothing here.
+  teachUsage(u, runId) {
+    if (!u?.calls) return '';
+    const missing = u.calls - u.callsWithTokens;
+    const link = runId ? ` · <button type="button" class="emc-btn" data-ail-tokens="${this.esc(runId)}">Token usage</button>` : '';
+    return `Model calls: ${this.esc(u.calls)}${u.callsWithTokens ? ` · tokens ${this.esc(u.inputTokens.toLocaleString('en-US'))} in / ${this.esc(u.outputTokens.toLocaleString('en-US'))} out` : ''}
+      ${missing ? ` · ${this.esc(missing)} without a token count` : ''}${link}<br>`;
+  }
+
+  // Raw service values as recorded (configured ServiceType or a provider name) to the name people know.
+  serviceLabel(raw) {
+    const value = String(raw ?? '').trim();
+    if (value === 'OpenAI') return value;
+    return { azureopenai: 'Azure OpenAI', 'azure openai': 'Azure OpenAI', githubcopilot: 'GitHub Copilot',
+      githubcopilotsdk: 'GitHub Copilot', 'github copilot': 'GitHub Copilot' }[value.toLowerCase()] || value;
+  }
+
+  renderProgress(progress) {
+    if (!progress?.detail) return '';
+    const total = progress.total > 0 ? progress.total : null;
+    const done = total ? Math.min(progress.done, total) : null;
+    const pct = total ? Math.round(100 * done / total) : null;
+    return `<div class="ail-step-progress">
+      ${total ? `<div class="ail-step-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}"
+        aria-label="${this.esc(progress.stage || 'Current step')}: ${done} of ${total}"><span style="width:${pct}%"></span></div>` : ''}
+      <p><strong>${this.esc(progress.stage || 'Current step')}</strong>${total ? ` · ${done} of ${total}` : ''} · ${this.esc(progress.detail)}</p></div>`;
+  }
+
   renderLoop(stages, summary, gates = [], requests = [], native = false) {
+    const agentInitStage = /^(?:CobolAnalyzerAgent|DependencyMapperAgent|ChunkingOrchestrator|ChunkAwareConverter|BusinessLogicExtractorAgent|UnitTestAgent|.+ converter)$/i;
     const phases = native ? [...new Set(stages.map(stage => stage.name))].map(name => [name, null]) : [
-      ['Discover', /discover|initializ/i], ['Analyze', /analy|dependenc|reverse|context/i],
-      ['Convert', /convert|conversion|chunk/i], ['Test', /test/i],
+      ['Discover', /discover|initializ/i], ['Analyze', /analy|dependenc|reverse|context|business logic/i],
+      ['Convert', /convert|conversion|chunk(?!ed analysis)/i], ['Test', /test/i],
       ['Compile', /compil|build|repair/i], ['Parity', /parity|validat|reconcil/i],
       ['Report', /report|document|complet/i]
     ];
-    const phaseIndex = name => phases.findLastIndex(([label, pattern]) => native
-      ? label === name || (name || '').startsWith(label + ': ') : pattern.test(name || ''));
+    const phaseIndex = name => {
+      const text = (name || '').trim();
+      if (!native && agentInitStage.test(text)) return 0;
+      return phases.findLastIndex(([label, pattern]) => native
+        ? label === name || (name || '').startsWith(label + ': ') : pattern.test(text));
+    };
     const active = phaseIndex(summary.currentStage);
     const running = summary.status === 'running';
     const live = running && !this.error;
@@ -611,9 +878,10 @@ class AiLoopView {
     return `<section class="ail-loop"><svg viewBox="0 0 340 320" role="img" aria-label="${this.esc((native ? 'Recorded native stages. ' : 'Recorded conversion phases. ') + descriptions.join('. '))}">
       <circle class="ail-ring" cx="170" cy="160" r="115"></circle>${nodes}
       <text class="ail-loop-status ${['failed', 'terminated'].includes(summary.status) ? 'ail-status-failed' : ''}" x="170" y="155" text-anchor="middle">${this.esc(this.statusLabel(summary.status))}</text>
-      <text x="170" y="177" text-anchor="middle">${native ? 'Native REKT' : 'AI Loop'}</text></svg>
+      <text x="170" y="177" text-anchor="middle">${native ? 'Starforge parser' : 'AI Loop'}</text></svg>
       <div class="ail-activity" role="status" aria-live="polite"><span class="ail-activity-dot" aria-hidden="true"></span>
         ${this.esc(activity)}</div>
+      ${this.renderProgress(summary.progress)}
       ${live && !native ? `<p class="ail-request-activity">${inFlight.length
         ? `${inFlight.length} instrumented request${inFlight.length === 1 ? '' : 's'} in flight · ${inFlight.slice(0, 3).map(r => this.esc(r.agent || 'unknown agent')).join(', ')}${inFlight.length > 3 ? ' …' : ''}`
         : summary.startedRequests == null ? 'Request activity not recorded for this attempt.'
@@ -714,7 +982,7 @@ class AiLoopView {
     return `<div class="emc-kpi${warn ? ' emc-kpi-warn' : ''}"><div class="emc-kpi-num">${this.esc(value)}</div><div class="emc-kpi-label">${this.esc(label)}</div></div>`;
   }
 
-  statusLabel(s) { return { completed: 'done', running: 'running', failed: 'failed', interrupted: 'interrupted', terminated: 'terminated', cancelled: 'cancelled', unknown: 'unknown', no_files: 'no files' }[s] || s; }
+  statusLabel(s) { return { completed: 'done', running: 'running', failed: 'failed', interrupted: 'interrupted', terminated: 'terminated', cancelled: 'cancelled', stopped: 'stopped by you', unknown: 'unknown', no_files: 'no files' }[s] || s; }
   dur(ms) {
     if (ms == null) return 'not recorded';
     if (ms < 1000) return `${ms} ms`;

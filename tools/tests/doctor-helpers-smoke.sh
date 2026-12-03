@@ -15,8 +15,18 @@ eval "$(sed -n \
     -e '/^read_local_config_value()/,/^}/p' \
     -e '/^SETUP_OWNED_KEYS=/p' \
     -e '/^restore_unowned_config_keys()/,/^}/p' \
-    -e '/^ensure_rekt_containers()/,/^}/p' \
+    -e '/^ensure_neo4j_container()/,/^}/p' \
     -e '/^prepare_bind_directories()/,/^}/p' \
+    -e '/^conversion_lock_file()/,/^}/p' \
+    -e '/^conversion_lock_holder()/,/^}/p' \
+    -e '/^release_conversion_lock()/,/^}/p' \
+    -e '/^conversion_process_checkout()/,/^}/p' \
+    -e '/^guard_concurrent_run()/,/^}/p' \
+    -e '/^canonical_file_path()/,/^}/p' \
+    -e '/^portal_health_sqlite_path()/,/^}/p' \
+    -e '/^portal_serves_database()/,/^}/p' \
+    -e '/^pick_free_portal_port()/,/^}/p' \
+    -e '/^launch_portal_background()/,/^}/p' \
     "$REPO_ROOT/doctor.sh")"
 # shellcheck source=../lib/ports.sh
 source "$REPO_ROOT/tools/lib/ports.sh"
@@ -31,6 +41,18 @@ if grep -q $'\r' "$REPO_ROOT/doctor.sh"; then
     fail "doctor.sh is checked out with LF line endings"
 else
     pass "doctor.sh is checked out with LF line endings"
+fi
+
+# A path list reaches .NET split by Path.PathSeparator: ';' and Windows paths on Git Bash.
+# shellcheck source=../lib/lma-cli.sh
+source "$REPO_ROOT/tools/lib/lma-cli.sh"
+list_expected="/c/a b/X.cpy:/c/Y.cpy"
+[[ -z "$_LMA_CLI_CYGPATH" ]] || list_expected='C:\a b\X.cpy;C:\Y.cpy'
+list_actual="$(lma_cli_native_path_list "/c/a b/X.cpy:/c/Y.cpy")"
+if [[ "$list_actual" == "$list_expected" && "$(lma_cli_native_arg "$list_actual")" == "$list_expected" ]]; then
+    pass "path lists convert as a whole and pass through untouched afterwards"
+else
+    fail "path lists convert as a whole and pass through untouched afterwards (got '$list_actual')"
 fi
 
 # Port lookup and cleanup work with lsof or, on Git Bash, netstat/taskkill.
@@ -111,93 +133,130 @@ if (
     REPO_ROOT="$mount_dir"
     NEO4J_PASSWORD="test-only"
     NEO4J_CONTAINER="test-neo4j"
-    REKT_CONTAINER="test-rekt"
     NEO4J_SERVICE="neo4j"
-    REKT_SERVICE="cobol-rekt"
     RED="" GREEN="" YELLOW="" BLUE="" NC=""
     detect_docker_api_version() { :; }
     ensure_neo4j_image() { :; }
     container_exec() { return 0; }
-    run_compose() {
-        [[ "$*" == "up -d neo4j cobol-rekt" ]] || return 1
-        [[ -d "$REPO_ROOT/source" ]] || return 1
-        printf 'host-owned output\n' >"$REPO_ROOT/output/rekt/compose-write"
-    }
-    ensure_rekt_containers >"$mount_dir/startup.log" 2>&1 &&
-        [[ "$(cat "$mount_dir/output/rekt/compose-write")" == "host-owned output" ]]
-); then
-    pass "REKT startup prepares writable bind sources before Compose"
-else
-    fail "REKT startup prepares writable bind sources before Compose"
-fi
-
-if (
-    REPO_ROOT="$mount_dir/blocked"
-    mkdir -p "$REPO_ROOT"
-    printf 'not a directory\n' >"$REPO_ROOT/output"
-    NEO4J_PASSWORD="test-only"
-    RED="" BLUE="" NC=""
-    detect_docker_api_version() { :; }
-    ensure_neo4j_image() { :; }
-    run_compose() { touch "$mount_dir/unexpected-compose"; }
-    if ensure_rekt_containers >"$mount_dir/blocked.log" 2>&1; then
-        exit 1
-    fi
-    [[ ! -e "$mount_dir/unexpected-compose" ]] &&
-        [[ "$(cat "$REPO_ROOT/output")" == "not a directory" ]]
-); then
-    pass "REKT startup rejects invalid bind sources before starting containers"
-else
-    fail "REKT startup rejects invalid bind sources before starting containers"
-fi
-
-if (
-    REPO_ROOT="$mount_dir/root-container"
-    mkdir -p "$REPO_ROOT/source"
-    NEO4J_PASSWORD="test-only"
-    NEO4J_CONTAINER="test-neo4j"
-    REKT_CONTAINER="test-rekt"
-    NEO4J_SERVICE="neo4j"
-    REKT_SERVICE="cobol-rekt"
-    REKT_IMAGE="rekt-test:1"
-    REKT_UID=4242 REKT_GID=4343
-    RED="" GREEN="" YELLOW="" BLUE="" NC=""
-    detect_docker_api_version() { :; }
-    ensure_neo4j_image() { :; }
-    container_exec() { return 0; }
-    docker() {
-        case "$*" in
-            *State.Running*) echo true ;;
-            *Config.Image*) echo "$REKT_IMAGE" ;;
-            *Config.User*) echo "" ;;
-        esac
-    }
+    docker() { echo false; }
     run_compose() { printf '%s\n' "$*" >>"$mount_dir/compose-calls"; }
-    ensure_rekt_containers >"$mount_dir/root-container.log" 2>&1
-    [[ "$(head -1 "$mount_dir/compose-calls")" == "up -d cobol-rekt" ]] &&
-        grep -q "uses 'root'; switching to host user 4242:4343" "$mount_dir/root-container.log"
+    ensure_neo4j_container >"$mount_dir/startup.log" 2>&1 &&
+        [[ "$(cat "$mount_dir/compose-calls")" == "up -d neo4j" ]]
 ); then
-    pass "REKT startup recreates a running parser container whose user is not the host user"
+    pass "graph startup starts only the Neo4j service"
 else
-    fail "REKT startup recreates a running parser container whose user is not the host user"
+    fail "graph startup starts only the Neo4j service"
 fi
 
 if (
     REPO_ROOT="$mount_dir/setup"
     GREEN="" NC=""
-    mkdir -p "$REPO_ROOT"/{Data,Config,tools/cobol-rekt/contracts}
+    mkdir -p "$REPO_ROOT/Data"
     prepare_bind_directories >"$mount_dir/setup-missing.log" 2>&1 && exit 1
-    grep -q "Repository-provided bind directory is missing: $REPO_ROOT/source" "$mount_dir/setup-missing.log" &&
-        [[ ! -e "$REPO_ROOT/source" ]] || exit 1
-    mkdir "$REPO_ROOT/source"
+    grep -q "Repository-provided bind directory is missing: $REPO_ROOT/Config" "$mount_dir/setup-missing.log" &&
+        [[ ! -e "$REPO_ROOT/Config" ]] || exit 1
+    mkdir "$REPO_ROOT/Config"
     prepare_bind_directories >"$mount_dir/setup.log" 2>&1 &&
-        [[ -d "$REPO_ROOT/Logs" && -d "$REPO_ROOT/output/rekt" ]]
+        [[ -d "$REPO_ROOT/Logs" ]]
 ); then
     pass "setup creates runtime bind directories but never replaces repository-provided ones"
 else
     fail "setup creates runtime bind directories but never replaces repository-provided ones"
 fi
 rm -rf "$mount_dir"
+
+# Concurrent-run guard: only a conversion in the same checkout blocks one; each git
+# worktree has its own output folder.
+guard_dir="$(cd "$(mktemp -d)" && pwd -P)"
+mkdir -p "$guard_dir/this/bin/Debug/net10.0" "$guard_dir/other/bin/Debug/net10.0"
+guard_in() {
+    (
+        REPO_ROOT="$1"
+        RED="" NC=""
+        guard_concurrent_run
+    ) >"$guard_dir/guard.log" 2>&1
+}
+# Stands in for a conversion: a process whose command line carries the CLI assembly and
+# --source, started in a checkout root as doctor.sh and the portal do.
+start_fake_process() {
+    printf 'sleep 60;\n' >"$2"
+    (cd "$1" && exec perl "$2" --source "$1/source") &
+    fake_pid=$!
+    for _ in $(seq 1 25); do
+        [[ "$(ps -o args= -p "$fake_pid" 2>/dev/null)" == *"$2"* ]] && break
+        sleep 0.2
+    done
+}
+
+if command -v perl >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
+    start_fake_process "$guard_dir/other" "$guard_dir/other/bin/Debug/net10.0/CobolToQuarkusMigration.dll"
+    if guard_in "$guard_dir/this"; then
+        pass "run guard ignores a conversion in another checkout"
+    else
+        fail "run guard ignores a conversion in another checkout"
+    fi
+    if ! guard_in "$guard_dir/other" && grep -q "PID $fake_pid" "$guard_dir/guard.log"; then
+        pass "run guard blocks a conversion in the same checkout and names its PID"
+    else
+        fail "run guard blocks a conversion in the same checkout and names its PID"
+    fi
+    kill "$fake_pid" 2>/dev/null || true
+    wait "$fake_pid" 2>/dev/null || true
+
+    start_fake_process "$guard_dir/this" "$guard_dir/this/doctor.sh"
+    mkdir -p "$guard_dir/this/output"
+    echo "$fake_pid" >"$guard_dir/this/output/.migration.lock"
+    if ! guard_in "$guard_dir/this" && grep -q "doctor.sh PID $fake_pid" "$guard_dir/guard.log"; then
+        pass "run guard blocks while a live doctor.sh holds this checkout's lock"
+    else
+        fail "run guard blocks while a live doctor.sh holds this checkout's lock"
+    fi
+    kill "$fake_pid" 2>/dev/null || true
+    wait "$fake_pid" 2>/dev/null || true
+fi
+
+sh -c 'exit 0' &
+dead_pid=$!
+wait "$dead_pid" 2>/dev/null
+mkdir -p "$guard_dir/this/output"
+echo "$dead_pid" >"$guard_dir/this/output/.migration.lock"
+if guard_in "$guard_dir/this" && [[ ! -e "$guard_dir/this/output/.migration.lock" ]]; then
+    pass "run guard ignores a stale lock and releases its own on exit"
+else
+    fail "run guard ignores a stale lock and releases its own on exit"
+fi
+rm -rf "$guard_dir"
+
+portal_smoke_dir="$REPO_ROOT/Logs/.portal-smoke-$$"
+mkdir -p "$portal_smoke_dir/Data" "$portal_smoke_dir/Logs"
+if (
+    REPO_ROOT="$portal_smoke_dir"
+    RED="" GREEN="" YELLOW="" BLUE="" CYAN="" BOLD="" NC=""
+    DEFAULT_MCP_HOST="localhost"
+    DEFAULT_MCP_PORT="58740"
+    _DOCTOR_INIT_PORT_CHECKED=1
+    MCP_WEB_PORT_EXPLICIT=""
+    PORTAL_STARTUP_WAIT_SECONDS=0
+    open_url_in_browser() { :; }
+    DOTNET_CMD="fake_dotnet"
+    fake_dotnet() { printf '%s\n' "$MCP_WEB_PORT" >"$portal_smoke_dir/launched-port"; }
+    kill_port_listeners() { printf '%s\n' "$1" >"$portal_smoke_dir/killed-port"; }
+    port_listen_pids() { [[ "$1" == "58740" ]] && echo 9999 || true; }
+    curl() { printf '{"sqlite":{"connected":true,"path":"%s/Data/migration.db"}}' "$portal_smoke_dir"; }
+
+    launch_portal_background "$portal_smoke_dir/Data/migration.db" >"$portal_smoke_dir/reuse.log" 2>&1
+    [[ "$PORTAL_REUSED" == "1" && -z "${PORTAL_PID:-}" && ! -e "$portal_smoke_dir/killed-port" && ! -e "$portal_smoke_dir/launched-port" ]] || exit 1
+
+    curl() { printf '{"sqlite":{"connected":true,"path":"%s/other/migration.db"}}' "$portal_smoke_dir"; }
+    launch_portal_background "$portal_smoke_dir/Data/migration.db" >"$portal_smoke_dir/fallback.log" 2>&1
+    wait "$PORTAL_PID" 2>/dev/null || true
+    [[ "$PORTAL_REUSED" == "0" && "$PORTAL_URL" == "http://localhost:58741" && ! -e "$portal_smoke_dir/killed-port" && "$(cat "$portal_smoke_dir/launched-port")" == "58741" ]]
+); then
+    pass "launch_portal_background reuses matching portal and picks free fallback port without killing existing listener"
+else
+    fail "launch_portal_background reuses matching portal and picks free fallback port without killing existing listener"
+fi
+rm -rf "$portal_smoke_dir"
 
 echo ""
 if [[ $failures -gt 0 ]]; then

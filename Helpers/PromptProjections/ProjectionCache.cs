@@ -132,8 +132,7 @@ public static class ProjectionCache
     private static string ResolveDbPath()
     {
         if (_resolvedDbPath != null) return _resolvedDbPath;
-        var repoRoot = Environment.GetEnvironmentVariable("REPO_ROOT")
-                       ?? Directory.GetCurrentDirectory();
+        var repoRoot = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
         var dir = Path.Combine(repoRoot, "Data");
         Directory.CreateDirectory(dir);
         _resolvedDbPath = Path.Combine(dir, "projection-cache.db");

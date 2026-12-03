@@ -35,9 +35,15 @@ public static partial class RektEvidence
 
     private static bool EvidenceCurrentOrThrow(string sourceRoot, string relativePath, string outputRoot)
     {
+        sourceRoot = PyCompat.Resolve(sourceRoot);
+        outputRoot = PyCompat.Resolve(outputRoot);
         var source = PyCompat.Resolve(Path.Join(sourceRoot, relativePath));
-        var evidence = ReadJson(Path.Join(outputRoot, relativePath + ".report", "dependency-evidence.json"));
-        if (!PyJson.PyEquals(Subscript(evidence, "schemaVersion"), 1) || !StrEquals(Subscript(evidence, "producer"), Producer)
+        var evidence = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.ResolveEvidenceJson(
+            ReadJson(Path.Join(outputRoot, relativePath + ".report", "dependency-evidence.json")),
+            sourceRoot, relativePath, outputRoot);
+        if (NativeProducer.OfEvidence(PyJson.Str(Subscript(evidence, "producer"))) is not { } engine) return false;
+        using var producer = NativeProducer.Use(engine);
+        if (!PyJson.PyEquals(Subscript(evidence, "schemaVersion"), 1)
             || !StrEquals(Subscript(evidence, "relativePath"), relativePath)
             || PyCompat.Resolve(PathArg(Subscript(evidence, "originalSourcePath"))) != source
             || DigestMismatch(Subscript(evidence, "originalSourceSha256"), source)
@@ -69,7 +75,7 @@ public static partial class RektEvidence
         // A non-object export escapes as an error so the activity journal reports it as unverified, not incomplete.
         if (document is not JsonObject)
             throw new PyError("AttributeError", "export is not a JSON object");
-        if (!PyJson.PyEquals(Get(document, "dependencyExportSchemaVersion"), 1)
+        if (!PyJson.PyEquals(Get(document, "dependencyExportSchemaVersion"), 1) || NativeProducer.Of(document) != engine
             || CommareaClosureBindings(document!, outputRoot, relativePath).Problem is not null
             || !PyJson.PyEquals(Get(document, "dependencyCoverage"), Subscript(evidence, "coverage"))
             || MissingNativeOperations(source, document).Count > 0)
@@ -194,20 +200,22 @@ public static partial class RektEvidence
         }
         if (!CicsResourceKinds.Contains(Str(binding, "kind"))) return true;
         var kind = Subscript(binding, "kind");
-        if (!definitions.Any(definition => PyJson.PyEquals(Subscript(definition, "kind"), kind)
-                && PyJson.PyEquals(Subscript(definition, "name"), Get(binding, "name"))
-                && PyJson.PyEquals(Subscript(definition, "sha256"), Get(binding, "sourceSha256"))))
-            return false;
+        var matches = definitions.Where(definition => PyJson.PyEquals(Subscript(definition, "kind"), kind)
+            && PyJson.PyEquals(Subscript(definition, "name"), Get(binding, "name"))
+            && PyJson.PyEquals(Subscript(definition, "sha256"), Get(binding, "sourceSha256"))).ToList();
+        if (matches.Count == 0) return false;
+        if (Str(binding, "definitionScope") == "cics-supplied")
+            return matches.Count == 1 && CicsSuppliedTdQueueCurrent(binding, PathArg(Subscript(matches[0], "path")));
         if (StrEquals(kind, "CICS_FILE") && !Items(binding, "datasetDefinitions").All(dataset => definitions.Any(definition =>
                 StrEquals(Subscript(definition, "kind"), "CICS_DATASET") && PyJson.PyEquals(Subscript(definition, "name"), Get(dataset, "name"))
                 && PyJson.PyEquals(Subscript(definition, "sha256"), Get(dataset, "sourceSha256")))))
             return false;
-        var transfer = ContinuationRules.Contains(Str(statement, "grammarRule"));
+        var transfer = ContinuationRules.Contains(StatementRule(statement));
         return !StrEquals(kind, "CICS_PROGRAM") || (definitions.Any(definition =>
                 StrEquals(Subscript(definition, "kind"), transfer ? "CICS_CONTINUATION" : "CALL")
                 && PyJson.PyEquals(Subscript(definition, "name"), Get(binding, "name"))
                 && PyJson.PyEquals(Subscript(definition, "sha256"), Get(binding, "programSourceSha256")))
-            && (transfer || Items(node, "dependencies").Any(child => Str(child, "dependencyKind") is "CALL" or "CICS_LINK" or "CICS_RUN"
+            && (transfer || Items(node, "dependencies").Any(child => Str(child, "dependencyKind") is "CALL" or "CICS_LINK" or "CICS_RUN" or "IDMS_TRANSFER"
                 && PyJson.PyEquals(Get(GetOr(child, "callTarget", new JsonObject()), "name"), Get(binding, "name"))
                 && PyJson.PyEquals(Get(child, "sourcePath"), Get(binding, "programSourcePath"))
                 && PyJson.PyEquals(Get(child, "sourceSha256"), Get(binding, "programSourceSha256")))));

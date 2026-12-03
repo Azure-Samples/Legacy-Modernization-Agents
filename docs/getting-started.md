@@ -1,6 +1,6 @@
 # Getting started
 
-**Last updated**: 2026-11-19
+**Last updated**: 2026-12-02
 
 Reference for the [Quick Start](../README.md#quick-start) in the README: prerequisites, Windows, AI providers and sign-in, manual setup, the folder layout and what a run generates.
 
@@ -50,7 +50,7 @@ The Copilot SDK runs its own bundled Copilot runtime, which signs in one of two 
 > [!NOTE]
 > **`login` needs a completed `copilot login`.** Setup option 1 runs `copilot login` (with `--host` for a custom host) and waits for the browser sign-in; the model list it shows next comes from that account. Install the Copilot CLI beforehand (`npm install -g @github/copilot`). If the sign-in was skipped, failed or has expired, run `copilot login` and then `./doctor.sh setup` again. Running only `gh auth login` is not enough.
 
-If a Copilot call fails with `SDK protocol version mismatch`, the SDK started a different Copilot CLI from the one it bundles. This happens when `COPILOT_CLI_PATH` is set, for example in a shell opened from a Copilot CLI session. Unset it, or start `doctor.sh` and the portal from a normal terminal.
+If a Copilot call fails with `SDK protocol version mismatch`, the SDK started a different Copilot CLI from the one it bundles. This happens when `COPILOT_CLI_PATH` is set, for example in a shell opened from a Copilot CLI session. Unset it, or start `doctor.sh` and the portal from a normal terminal. `./doctor.sh setup` and `./doctor.sh doctor` show your Copilot CLI version next to the one this app is built for, warn when it is older (update with `copilot update`), and warn when `COPILOT_CLI_PATH` points to another version. Keep both current: `git pull` brings the app's Copilot SDK updates.
 
 Runs print the credential they use (`🔐 GitHub Copilot auth: ...`), and `dotnet run -- list-models` shows it before listing the models your account can use. `GITHUB_COPILOT_TOKEN`, written by older versions of setup, is still read.
 
@@ -96,9 +96,9 @@ This project uses **Microsoft Agent Framework** (`Microsoft.Agents.AI.*`), **not
 ## Setup details
 
 Setup first prepares the Docker bind folders: it creates missing runtime folders
-(`Logs`, `output`, `output/rekt`) and asks before repairing a folder you do not own
+(`Logs`) and asks before repairing a folder you do not own
 (`sudo` only when ownership must change; files inside are not touched). Tracked
-folders (`Data`, `Config`, `source`, `tools/cobol-rekt/contracts`) must already exist.
+folders (`Data`, `Config`) must already exist.
 
 <details>
 <summary>Manual setup without the setup wizard</summary>
@@ -112,7 +112,7 @@ cp Config/ai-config.env.example Config/ai-config.local.env
 
 # 3. Start Neo4j (the password is configured in ai-config.local.env)
 export NEO4J_PASSWORD="$(sed -n 's/^NEO4J_PASSWORD=//p' Config/ai-config.local.env | tr -d '"')"
-docker-compose up -d neo4j
+docker compose up -d neo4j
 
 # 4. Build
 dotnet build
@@ -134,13 +134,15 @@ Legacy-Modernization-Agents/
 │   ├── NIGHTLY.jcl            # JCL jobs
 │   └── PAYPROC.proc           # catalogued procedures / INCLUDE members
 │
+├── samples/quickstart/        # MIT demo estate: cp -R samples/quickstart source/quickstart
+│
 ├── output/                    # ⬅️ GENERATED CODE APPEARS HERE
-│   ├── java/                  # Java Quarkus output (+ <root>/jobs/ from JCL)
+│   ├── java/                  # Java Quarkus or Spring Boot output (+ <root>/jobs/ from JCL)
 │   │   └── com/example/generated/
 │   ├── csharp/                # C# .NET output
 │   │   ├── Generated/
 │   │   └── Jobs/              # jobs generated from JCL
-│   └── rekt/                  # REKT and JCL analysis facts
+│   └── rekt/                  # Starforge AST/evidence exports, estate-readiness.json & JCL facts
 │
 ├── Agents/                    # AI agent implementations
 ├── Config/                    # Configuration files
@@ -149,7 +151,7 @@ Legacy-Modernization-Agents/
 ```
 
 **Workflow:**
-1. Drop COBOL files (`.cbl`, `.cpy`) and any JCL (`.jcl`, `.proc`, `.prc`, `.inc`) into `source/`
+1. Drop COBOL files (`.cbl`, `.cpy`, Db2 DCLGEN `.dcl`) and any JCL (`.jcl`, `.proc`, `.prc`, `.inc`) into `source/`, or copy the demo estate (see the [demo guide](demo-guide.md))
 2. Run `./doctor.sh rekt-full` to parse the COBOL and JCL before converting
 3. Run `./doctor.sh run`
 4. Choose target language (Java or C#)

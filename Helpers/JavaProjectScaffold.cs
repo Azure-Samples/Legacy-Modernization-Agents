@@ -2,12 +2,13 @@
 //
 // The jobs generated from JCL are Spring Batch jobs, so the build is a Spring Boot application
 // whose main class is the generated JclBatchApplication. The converted programs beside them
-// import Jakarta APIs and Quarkus Panache; as with the C# scaffold, a dependency is declared only
+// import Jakarta, MicroProfile and Quarkus APIs; as with the C# scaffold, a dependency is declared only
 // when the generated code imports it.
 
 namespace CobolToQuarkusMigration.Helpers;
 
 using System.Text;
+using System.Text.RegularExpressions;
 
 /// <summary>An import prefix the generated Java uses, and the artifact that supplies it.</summary>
 public sealed record JavaDependency(string ImportPrefix, string GroupId, string ArtifactId, string? Version, string? Scope = null);
@@ -17,6 +18,7 @@ public static class JavaProjectScaffold
     public const string PomFile = "pom.xml";
     public const string PropertiesFile = "application.properties";
     public const string SpringBootVersion = "3.5.16";
+    public const string QuarkusVersion = "3.40.1";
     private const string Marker = "Generated beside the code in this run folder";
 
     public static readonly JavaDependency[] Known =
@@ -35,8 +37,15 @@ public static class JavaProjectScaffold
         new("jakarta.inject", "jakarta.inject", "jakarta.inject-api", "2.0.1"),
         new("jakarta.annotation", "jakarta.annotation", "jakarta.annotation-api", "2.1.1"),
         new("jakarta.ws.rs", "jakarta.ws.rs", "jakarta.ws.rs-api", "3.1.0"),
-        // Compile only: Panache's runtime is Quarkus, not the Spring Boot application the jobs run in.
-        new("io.quarkus.hibernate.orm.panache", "io.quarkus", "quarkus-hibernate-orm-panache", "3.40.1", "provided"),
+        // Standard Quarkus APIs the converter prompts ask for, such as @ConfigProperty; versions match QuarkusVersion.
+        new("org.eclipse.microprofile.config", "org.eclipse.microprofile.config", "microprofile-config-api", "3.1.1"),
+        new("org.eclipse.microprofile.rest.client", "org.eclipse.microprofile.rest.client", "microprofile-rest-client-api", "4.0"),
+        new("org.eclipse.microprofile.faulttolerance", "org.eclipse.microprofile.fault-tolerance", "microprofile-fault-tolerance-api", "4.1.2"),
+        new("io.smallrye.mutiny", "io.smallrye.reactive", "mutiny", "3.3.0"),
+        // Compile only: Quarkus APIs run in Quarkus, not the Spring Boot application the jobs run in.
+        new("io.quarkus.hibernate.orm.panache", "io.quarkus", "quarkus-hibernate-orm-panache", QuarkusVersion, "provided"),
+        new("io.quarkus.scheduler", "io.quarkus", "quarkus-scheduler-api", QuarkusVersion, "provided"),
+        new("io.quarkus.runtime", "io.quarkus", "quarkus-core", QuarkusVersion, "provided"),
     ];
 
     /// <summary>
@@ -88,6 +97,64 @@ public static class JavaProjectScaffold
         }
         return written;
     }
+
+    /// <summary>
+    /// Writes one interface per called program whose signature the COBOL states into the shared
+    /// package, removes declarations of the same names the models wrote elsewhere, and imports the
+    /// interface where it is used. Returns the interface files written.
+    /// </summary>
+    public static IReadOnlyList<string> WriteCallTargetContracts(string runFolder, CallTargetRegistry callTargets,
+        string sharedPackage)
+    {
+        if (!Directory.Exists(runFolder)) return [];
+        var sharedFolder = Path.Join(runFolder, sharedPackage.Replace('.', Path.DirectorySeparatorChar));
+        // The CICS runtime types are written only when the converted code uses them.
+        var cicsRuntime = CicsRuntimeServices.Detect(Directory
+            .EnumerateFiles(runFolder, "*.java", SearchOption.AllDirectories)
+            .Where(f => Path.GetRelativePath(runFolder, f).Split(Path.DirectorySeparatorChar)[0] != "target"
+                        && !(Path.GetDirectoryName(Path.GetFullPath(f)) == Path.GetFullPath(sharedFolder)
+                             && CicsRuntimeServices.AllTypeNames.Contains(Path.GetFileNameWithoutExtension(f))))
+            .Select(File.ReadAllText));
+        var interfaces = callTargets.RenderJavaInterfaces(sharedPackage, cicsRuntime);
+        if (interfaces.Count == 0) return [];
+        var names = interfaces.Keys.Select(Path.GetFileNameWithoutExtension).ToList();
+        var generated = interfaces.Keys.Select(file => Path.GetFullPath(Path.Join(sharedFolder, file)))
+            .ToHashSet(StringComparer.Ordinal);
+
+        foreach (var file in Directory.EnumerateFiles(runFolder, "*.java", SearchOption.AllDirectories)
+                     .Where(f => Path.GetRelativePath(runFolder, f).Split(Path.DirectorySeparatorChar)[0] != "target"
+                                 && !generated.Contains(Path.GetFullPath(f))))
+        {
+            var text = File.ReadAllText(file);
+            var updated = GeneratedInterfaceDeclarations.RemoveFrom(text, names);
+            if (updated != text && !TypeDeclaration.IsMatch(updated))
+            {
+                // The file held nothing but a model's copy of a generated interface. A file that never
+                // declared a type, such as a diagnostic stub, is the visible record of a failed conversion.
+                File.Delete(file);
+                continue;
+            }
+            var package = PackageLine.Match(updated);
+            if (package.Success && package.Groups["name"].Value != sharedPackage
+                && !updated.Contains($"import {sharedPackage}.*;", StringComparison.Ordinal))
+            {
+                var imports = names
+                    .Where(name => Regex.IsMatch(updated, $@"\b{name}\b")
+                                   && !updated.Contains($"import {sharedPackage}.{name};", StringComparison.Ordinal))
+                    .Select(name => $"\nimport {sharedPackage}.{name};");
+                updated = updated.Insert(package.Index + package.Length, string.Concat(imports));
+            }
+            if (updated != text) File.WriteAllText(file, updated);
+        }
+
+        Directory.CreateDirectory(sharedFolder);
+        foreach (var (file, content) in interfaces)
+            File.WriteAllText(Path.Join(sharedFolder, file), content);
+        return generated.OrderBy(path => path, StringComparer.Ordinal).ToList();
+    }
+
+    private static readonly Regex PackageLine = new(@"^\s*package\s+(?<name>[\w.]+)\s*;", RegexOptions.Multiline);
+    private static readonly Regex TypeDeclaration = new(@"\b(?:class|interface|enum|record)\s+[A-Za-z_]\w*");
 
     /// <summary>The dependencies the Java sources under runFolder import.</summary>
     public static IReadOnlyList<JavaDependency> Detect(string runFolder)
@@ -143,7 +210,9 @@ public static class JavaProjectScaffold
         sb.Append("    <plugins>\n");
         sb.Append("      <plugin>\n        <groupId>org.apache.maven.plugins</groupId>\n        <artifactId>maven-compiler-plugin</artifactId>\n");
         sb.Append("        <version>3.14.1</version>\n");
-        sb.Append("        <configuration>\n          <excludes>\n            <exclude>target/**</exclude>\n          </excludes>\n        </configuration>\n      </plugin>\n");
+        // javac lists at most 100 errors by default; the compile gate needs the real count to judge a repair round.
+        sb.Append("        <configuration>\n          <compilerArgs>\n            <arg>-Xmaxerrs</arg>\n            <arg>10000</arg>\n          </compilerArgs>\n");
+        sb.Append("          <excludes>\n            <exclude>target/**</exclude>\n          </excludes>\n        </configuration>\n      </plugin>\n");
         if (mainClass is not null)
         {
             sb.Append("      <plugin>\n        <groupId>org.springframework.boot</groupId>\n        <artifactId>spring-boot-maven-plugin</artifactId>\n");

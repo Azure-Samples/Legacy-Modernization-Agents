@@ -17,7 +17,7 @@ public static class NativeRunActivity
         "resolvedDefinitionsTruncated", "reportPath", "dependencyEvidencePath", "parseLogPath",
     ];
 
-    private static readonly HashSet<string> CompleteStatuses = ["Full", "NoDialect", "cached"];
+    private static readonly HashSet<string> CompleteStatuses = ["Full", "NoDialect", "cached", "NotProgram"];
 
     private static void Write(string path, JsonNode data)
     {
@@ -132,6 +132,74 @@ public static class NativeRunActivity
         Write(path, data);
     });
 
+    // Which parser ran and with which taught rules; the portal's AI Loop shows it with the parse.
+    // Only the rules file name(s) and rule counts are kept, never the rules or any source.
+    public static void Parser(string path, string engine, IReadOnlyList<string> estates, string? rulesFile)
+        => Parser(path, engine, estates, rulesFile is null ? Array.Empty<string>() : [rulesFile]);
+
+    public static void Parser(string path, string engine, IReadOnlyList<string> estates, IReadOnlyList<string> rulesFiles)
+    {
+        var files = rulesFiles.Where(f => !string.IsNullOrWhiteSpace(f)).ToList();
+        int? rules = null, notProgramRules = null;
+        var seenById = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var unnamedTotal = 0;
+        var unnamedNotProgram = 0;
+        var anyLoaded = false;
+        foreach (var rulesFile in files.Where(File.Exists))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(rulesFile));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("rules", out var list) && list.ValueKind == JsonValueKind.Array)
+                {
+                    anyLoaded = true;
+                    foreach (var rule in list.EnumerateArray())
+                    {
+                        var isNotProgram = rule.ValueKind == JsonValueKind.Object
+                            && rule.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String
+                            && kind.GetString() == "notProgram";
+                        if (rule.ValueKind == JsonValueKind.Object
+                            && rule.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String
+                            && idProp.GetString() is { Length: > 0 } id)
+                        {
+                            seenById[id] = isNotProgram;
+                        }
+                        else
+                        {
+                            unnamedTotal++;
+                            if (isNotProgram) unnamedNotProgram++;
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Starforge rejects an unreadable rules file itself; the journal just leaves the counts unrecorded.
+            }
+        }
+        if (anyLoaded)
+        {
+            rules = seenById.Count + unnamedTotal;
+            notProgramRules = seenById.Values.Count(v => v) + unnamedNotProgram;
+        }
+        Locked(path, () =>
+        {
+            var data = Load(path);
+            data["updatedAt"] = PyCompat.UtcNowIso();
+            data["parser"] = new JsonObject
+            {
+                ["engine"] = engine,
+                ["inProcess"] = engine == "starforge",
+                ["estates"] = new JsonArray(estates.Distinct(StringComparer.Ordinal).Take(256).Select(e => (JsonNode?)JsonValue.Create(e)).ToArray()),
+                ["rulesFile"] = files.Count == 0 ? null : string.Join(", ", files.Select(Path.GetFileName)),
+                ["taughtRules"] = rules,
+                ["notProgramRules"] = notProgramRules,
+            };
+            Write(path, data);
+        });
+    }
+
     public static void Finish(string path, int? exitCode) => Locked(path, () =>
     {
         var data = Load(path);
@@ -225,10 +293,13 @@ public static class NativeRunActivity
     private static void MeasureEvidence(string sourceRoot, string outputRoot, string relativePath, string evidencePath,
         JsonObject result, JsonObject reasons)
     {
-        var evidence = PyJson.Parse(PyCompat.ReadText(evidencePath));
+        sourceRoot = PyCompat.Resolve(sourceRoot);
+        outputRoot = PyCompat.Resolve(outputRoot);
+        var evidence = CobolToQuarkusMigration.Agents.Infrastructure.Facts.DependencyEvidencePaths.ResolveEvidenceJson(
+            PyJson.Parse(PyCompat.ReadText(evidencePath)), sourceRoot, relativePath, outputRoot);
         JsonNode? Field(string key) => RektEvidence.Subscript(evidence, key);
         var source = PyCompat.Resolve(Path.Join(sourceRoot, relativePath));
-        if (!PyJson.PyEquals(Field("schemaVersion"), 1) || PyJson.Str(Field("producer")) != RektEvidence.Producer
+        if (!PyJson.PyEquals(Field("schemaVersion"), 1) || NativeProducer.OfEvidence(PyJson.Str(Field("producer"))) is null
             || PyJson.Str(Field("relativePath")) != relativePath
             || PyCompat.Resolve(RektEvidence.PathArg(Field("originalSourcePath"))) != source
             || !PyJson.PyEquals(Field("originalSourceSha256"), PyCompat.Digest(source)))

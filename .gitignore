@@ -37,6 +37,9 @@ project.fragment.lock.json
 artifacts/
 
 # NuGet
+# Site-local feed settings (proxy or private feed) used by local restores and the image build
+/NuGet.Config
+/nuget.config
 *.nupkg
 *.snupkg
 **/[Pp]ackages/*
@@ -92,9 +95,13 @@ source/*
 *.CBL
 *.cpy
 *.CPY
+*.dcl
+*.DCL
 *.cob
 *.COB
 *.cobol
+# The Starforge library folder ends in ".Cobol", which *.cobol matches on case-insensitive file systems.
+!Parser/Starforge.Cobol/
 *.jcl
 *.JCL
 *.prc
@@ -112,6 +119,10 @@ source/*
 *.mfs
 *.MFS
 !tools/system-copybooks/*.cpy
+# The project's own MIT demo estate (no third-party code). Exact folders only.
+!samples/quickstart/cbl/*.cbl
+!samples/quickstart/cpy/*.cpy
+!samples/quickstart/jcl/*.jcl
 
 # Other places estate code is commonly staged
 cobol-source/

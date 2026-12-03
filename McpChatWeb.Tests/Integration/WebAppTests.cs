@@ -57,6 +57,36 @@ public class WebAppTests : IClassFixture<WebAppFactory>
     }
 
     [Fact]
+    public async Task ChatEndpoint_IncludesEstateDependencyGraphWhenSourceExists()
+    {
+        var source = Path.Combine(_factory.ManagedRunRoot, "source", "graph-chat-test");
+        Directory.CreateDirectory(source);
+        try
+        {
+            File.WriteAllText(Path.Combine(source, "CALLER.cbl"),
+                "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. CALLER.\n       PROCEDURE DIVISION.\n           CALL 'CALLEE'.\n           STOP RUN.\n");
+            File.WriteAllText(Path.Combine(source, "CALLEE.cbl"),
+                "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. CALLEE.\n       PROCEDURE DIVISION.\n           STOP RUN.\n");
+
+            var client = _factory.CreateClient();
+            var response = await client.PostAsJsonAsync("/api/chat", new ChatRequest("What does CALLER call in the graph?"));
+            response.EnsureSuccessStatusCode();
+
+            var payload = await response.Content.ReadFromJsonAsync<ChatResponse>();
+            Assert.NotNull(payload);
+            Assert.Contains("[Estate Dependency Graph]", payload!.Response);
+            Assert.Contains("CALLER", payload.Response);
+            Assert.Contains("CALLEE", payload.Response);
+        }
+        finally
+        {
+            var sourceParent = Path.Combine(_factory.ManagedRunRoot, "source");
+            if (Directory.Exists(sourceParent))
+                Directory.Delete(sourceParent, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task PromptScoreEndpoint_ValidPromptId_ReturnsSuccess()
     {
         var client = _factory.CreateClient();
@@ -121,6 +151,8 @@ public sealed class WebAppFactory : WebApplicationFactory<Program>
             services.AddSingleton<IMcpClient, FakeMcpClient>();
             services.RemoveAll<ProcessManager>();
             services.AddSingleton(_ => new ProcessManager(ManagedRunRoot));
+            services.RemoveAll<RektNeo4j>();
+            services.AddSingleton(RektNeo4j.Disabled);
         });
     }
 

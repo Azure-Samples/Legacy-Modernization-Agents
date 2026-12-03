@@ -7,6 +7,9 @@ on:
       - "**/*.cs"
       - "**/*.csproj"
       - "tools/**"
+      - "Parser/**"
+      - "McpChatWeb/wwwroot/**"
+      - "McpChatWeb.Tests/**"
       - ".gitattributes"
       - ".github/workflows/cross-platform.yml"
   push:
@@ -58,7 +61,22 @@ jobs:
       - name: REKT preprocessing and dependency export scripts
         run: >-
           dotnet test CobolToQuarkusMigration.Tests -p:CopilotSkipCliDownload=true --nologo
-          --filter "FullyQualifiedName~CobolToQuarkusMigration.Tests.Rekt.PreprocessForRektScriptTests|FullyQualifiedName~CobolToQuarkusMigration.Tests.Doctor.DoctorRektDependencyExportTests"
+          --filter "FullyQualifiedName~CobolToQuarkusMigration.Tests.Rekt.PreprocessForRektScriptTests|FullyQualifiedName~CobolToQuarkusMigration.Tests.Doctor.DoctorRektDependencyExportTests|FullyQualifiedName~CobolToQuarkusMigration.Tests.Doctor.DoctorParserEngineTests.LooseRootProgram_EmitsAloneAndDoesNotResolveCopybooksFromAnEstateFolder"
+
+      - name: Starforge parser
+        run: |
+          dotnet test Parser/Starforge.Cobol.Tests --nologo
+          dotnet test Parser/Starforge.Cobol.Contract.Tests --nologo
+
+      - name: Teach the parser and Starforge evidence
+        run: >-
+          dotnet test CobolToQuarkusMigration.Tests -p:CopilotSkipCliDownload=true --nologo
+          --filter "FullyQualifiedName~CobolToQuarkusMigration.Tests.Cli.TeachParserTests|FullyQualifiedName~DoctorTeachParserTests|FullyQualifiedName~StarforgeEvidenceTests|FullyQualifiedName~RektPreprocessorTests|FullyQualifiedName~EstateEvidenceScopeTests|FullyQualifiedName~PortableDependencyEvidenceTests"
+
+      - name: Portal AI Loop
+        run: |
+          dotnet test McpChatWeb.Tests -p:CopilotSkipCliDownload=true --nologo --filter "FullyQualifiedName~AiLoopReaderTests"
+          node --test McpChatWeb.Tests/JavaScript/ai-loop.test.cjs McpChatWeb.Tests/Frontend/ai-loop.test.cjs
 
       - name: Portal process control
         run: >-

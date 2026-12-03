@@ -10,7 +10,7 @@ public static class RektActivityCommand
     public static Command Build()
     {
         var cmd = new Command("rekt-activity", "Start and update the native REKT scan lifecycle journal (scan.json).");
-        var operation = new Argument<string>("operation", "start, program, stage or finish.").FromAmong("start", "program", "stage", "finish");
+        var operation = new Argument<string>("operation", "start, program, stage, parser or finish.").FromAmong("start", "program", "stage", "parser", "finish");
         var path = new Argument<string>("path", "Scans folder for start; the scan.json journal otherwise.");
         var program = new Option<string?>("--program", "Program path relative to the source root.");
         var status = new Option<string?>("--status", "Program status (running, Full, NoDialect, cached, ...).");
@@ -19,10 +19,13 @@ public static class RektActivityCommand
         var expectedPrograms = new Option<int?>("--expected-programs", "Number of programs the scan will parse.");
         var sourceRoot = new Option<string?>("--source-root", "Source root, to measure a finished program.");
         var outputRoot = new Option<string?>("--output-root", "REKT output root, to measure a finished program.");
+        var engine = new Option<string>("--engine", () => "starforge", "Parser engine (parser operation).");
+        var estates = new Option<string[]>("--estate", "Estate parsed (parser operation; repeatable).") { AllowMultipleArgumentsPerToken = false };
+        var rules = new Option<string[]>("--rules", "Taught rules file(s) the parser reads (parser operation; repeatable).") { AllowMultipleArgumentsPerToken = false };
         var command = new Option<string>("--command", () => "rekt-parse", "Native command being journalled.").FromAmong(NativeRunActivity.Commands);
         cmd.AddArgument(operation);
         cmd.AddArgument(path);
-        foreach (var option in new Option[] { program, status, stage, exitCode, expectedPrograms, sourceRoot, outputRoot, command })
+        foreach (var option in new Option[] { program, status, stage, exitCode, expectedPrograms, sourceRoot, outputRoot, command, engine, estates, rules })
             cmd.AddOption(option);
 
         cmd.SetHandler(context =>
@@ -42,6 +45,10 @@ public static class RektActivityCommand
                         break;
                     case "stage":
                         NativeRunActivity.Stage(target, parse.GetValueForOption(stage), parse.GetValueForOption(expectedPrograms));
+                        break;
+                    case "parser":
+                        NativeRunActivity.Parser(target, parse.GetValueForOption(engine)!,
+                            parse.GetValueForOption(estates) ?? [], parse.GetValueForOption(rules) ?? []);
                         break;
                     default:
                         NativeRunActivity.Finish(target, parse.GetValueForOption(exitCode));

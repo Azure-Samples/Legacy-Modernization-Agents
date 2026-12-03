@@ -360,7 +360,7 @@ async function updateDatabaseStatus() {
     const neo4jIndicator = document.getElementById('neo4j-status');
     if (neo4jIndicator) {
       neo4jIndicator.className = 'status-indicator ' + (data.neo4j.connected ? 'connected' : 'disconnected');
-      neo4jIndicator.title = `Neo4j: ${data.neo4j.status}`;
+      neo4jIndicator.title = `Neo4j: ${data.neo4j.status}` + (data.neo4j.hint ? `\n${data.neo4j.hint}` : '');
     }
 
     // Update AI Model status (Chat)

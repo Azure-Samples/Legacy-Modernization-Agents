@@ -212,6 +212,28 @@ test('dependency graph counts and details are hidden on other dashboards', () =>
   assert.equal(elements.get('node-details').style.display, '');
 });
 
+test('a removed dashboard tab falls back to the dependency graph', () => {
+  const elements = new Map([
+    ['dependency-graph', { style: { display: 'none' } }],
+    ['services-container', { style: {} }]
+  ]);
+  const context = vm.createContext({
+    window: {},
+    document: {
+      addEventListener() {},
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      getElementById: id => elements.get(id) || null
+    }
+  });
+  vm.runInContext(readFileSync(
+    join(__dirname, '../../McpChatWeb/wwwroot/dashboard-tabs.js'), 'utf8'), context);
+
+  vm.runInContext("switchDashboard('services')", context);
+  assert.equal(elements.get('dependency-graph').style.display, '');
+  assert.equal(elements.get('services-container').style.display, undefined);
+});
+
 test('scan coverage includes programs without AST and lists their names collapsed, scoped to their snapshot', async () => {
   const metadata = {
     expectedProgramCount: 117, astProgramCount: 78,
@@ -516,4 +538,22 @@ test('raw inspector does not present generic embedded dialect nodes as SQL', () 
     assert.ok(html.includes(originalText), 'The native text must remain visible without reinterpretation.');
     if (nodeType !== 'SQL') assert.doesNotMatch(html, /class="inspector-header"[^>]*>SQL<\/div>/);
   }
+});
+
+test('graph labels show a node name only when it says more than its type', () => {
+  const sets = [];
+  const vis = {
+    DataSet: class { constructor(items) { this.items = items; sets.push(items); } get() {} },
+    Network: class { on() {} destroy() {} }
+  };
+  const f = fixture(() => reply({}), {}, { vis });
+  f.view.renderVisNetwork({ nodes: [
+    { id: 'n1', nodeType: 'MOVE', name: 'MOVE', startLine: 1, endLine: 1 },
+    { id: 'n2', nodeType: 'PARAGRAPH', name: 'MAIN-PARA', startLine: 2, endLine: 3 },
+    { id: 'n3', nodeType: 'IF_BRANCH', name: 'IF', startLine: 4, endLine: 5 }
+  ], edges: [] }, { innerHTML: '' });
+  const labels = sets[0].map(n => n.label);
+  assert.equal(labels[0], f.view._humanType('MOVE'));
+  assert.equal(labels[1], `${f.view._humanType('PARAGRAPH')}\nMAIN-PARA`);
+  assert.doesNotMatch(labels.join('|'), /MOVE\nMOVE/i);
 });

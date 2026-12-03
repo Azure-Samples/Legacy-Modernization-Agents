@@ -1,13 +1,12 @@
-      *>───────────────────────────────────────────────────────────────
-      *> SQLCA — SQL Communication Area
-      *> Standard IBM Db2 layout (public, documented in the Db2 Application
-      *> Programming and SQL Guide). Ships with this repository because
-      *> Eclipse-LSP-COBOL does NOT auto-inject SQLCA in CLI mode, which
-      *> causes smojol to abort 30+ programs as MISSING_COPYBOOK errors.
-      *> Bundled so the parser can resolve `EXEC SQL INCLUDE SQLCA` and
-      *> any `COPY SQLCA` reference to a real definition.
-      *> Source: https://www.ibm.com/docs/en/db2-for-zos/12?topic=programs-sqlca
-      *>───────────────────────────────────────────────────────────────
+      *----------------------------------------------------------------
+      * SQLCA - Db2 SQL Communication Area (COBOL reference layout).
+      * Copyright (c) 2026 Microsoft Corporation and contributors.
+      * MIT License; see LICENSE in the repository root.
+      * Written from public IBM Db2 for z/OS SQL documentation so
+      * Starforge can resolve EXEC SQL INCLUDE SQLCA when the estate
+      * does not supply its own SQLCA copybook:
+      * https://www.ibm.com/docs/en/db2-for-zos/13.0.0?topic=programs-sqlca
+      *----------------------------------------------------------------
        01  SQLCA.
            05  SQLCAID         PIC  X(8).
            05  SQLCABC         PIC  S9(9) COMP-5.

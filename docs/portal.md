@@ -1,17 +1,17 @@
 # Portal
 
-**Last updated**: 2026-11-18
+**Last updated**: 2026-12-03
 
-`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028. Related deep dives: [Estate Mission Control and the AI Loop](estate-mission-control.md), [Ask the Report](ask-the-report.md), [Dependency Health and Semantic Flow Explorer](dependency-health-and-flow-explorer.md).
+`./doctor.sh portal` (or the end of `./doctor.sh run`) opens the portal at http://localhost:5028 by default. Port precedence is explicit `MCP_WEB_PORT` first, then `ASPNETCORE_URLS` / `ASPNETCORE_HTTP_PORTS`, then `http://localhost:5028`. Related deep dives: [Estate Mission Control and the AI Loop](estate-mission-control.md), [Ask the Report](ask-the-report.md), [Dependency Health and Semantic Flow Explorer](dependency-health-and-flow-explorer.md).
 
 ## Tabs
 
 | Tab | What it shows |
 |---|---|
 | 🕸 Dependency Graph | Programs and copybooks with their CALL, COPY and file dependencies |
-| 🏗️ Architecture | The REKT graph as layers, components, a technology map, dependencies, modules and reachability |
 | 🛰 Estate Mission Control | The whole estate as one graph, and the carve-out plan |
 | 🔁 AI Loop | Model calls, retries, fallbacks and quality gates per run |
+| 📊 Token usage | Tokens the AI provider reported, per run, per agent and per hour, day or week |
 | 🧭 Modernization Intelligence | Measured facts per program from the parse, each with its source |
 | 🌳 AST Explorer | What the parser recovered for one program, next to its source |
 | 🎯 Convert Programs | Choose programs and get the conversion command |
@@ -32,8 +32,12 @@ Open **🛰 Estate Mission Control**. The panel expands to full width. Screensho
 - **Rebuild graph** rescans the source. Use it after adding files to `source/`.
 
 The graph renders without waiting for the full dependency-readiness assessment.
-**Refresh readiness** updates evidence statuses and details without rebuilding or
-relaying out the graph. Pending checks are not displayed as passed.
+`./doctor.sh rekt-parse` and `rekt-full` write a portable, stamp-validated readiness
+snapshot (`output/rekt/estate-readiness.json`), so cold loads return readiness in
+milliseconds when all source, copybook, contract, dialect-rule and evidence file
+stamps match, and automatically fall back to full SHA-256 verification whenever any
+file changes. **Refresh readiness** forces a live SHA-256 recheck without rebuilding
+or relaying out the graph. Pending checks are not displayed as passed.
 
 **Input availability** in the overview and program details distinguishes present
 hash-matching bindings, shared source paths, configured inputs outside the source
@@ -78,6 +82,37 @@ Shown here with the public IBM Bank-of-Z sample in `source/`.
 **Stage slice:** the programs to convert, what they also need, what is missing from `source/`, and the command to run.
 
 ![Estate Mission Control staged slice with convert-only command](images/estate-mission-control-slice.png)
+
+## Token usage
+
+The **📊 Token usage** tab shows how many tokens the AI provider reported, so you can see what a run, an agent or a day of work used. It only shows counts the provider sent back; nothing is estimated.
+
+- **Cards**: total tokens (input and output), calls and how many of them reported a count, tokens read from the provider's cache, reasoning tokens, and, for GitHub Copilot, premium requests and AI credits when Copilot reports them.
+- **Chart**: input and output tokens per hour (last 48 hours), day (last 30 days) or week (last 12 weeks, starting Monday), in your browser's time zone. Hover a bar for the numbers. An orange mark under a bar means some calls in it had no count; a grey mark means some calls were rejected before the model ran (no tokens used).
+- **Parser · Code · Portal**: calls and tokens in the period for teach-parser (Parser), conversion runs (Code) and portal chat and Prompt Studio (Portal).
+- **Runs**: one row per conversion run, teach-parser session, chat or Prompt Studio, with status, language, AI service and models (for example `Azure OpenAI · gpt-4.1`), calls and tokens. Click a row to show only that run's agents and chart.
+- **Agents**: calls, input, output and total tokens, the mean, median (p50), p95 and largest tokens per call over the calls that reported a count, and the AI service and models.
+
+**AI service.** Each `llm_call` line has a `provider`. Conversion runs write `Azure OpenAI` or `GitHub Copilot`. Teach-parser writes the configured `ServiceType` (`AzureOpenAI` is shown as Azure OpenAI, `GitHubCopilot`/`GitHubCopilotSDK` as GitHub Copilot, `OpenAI` as OpenAI) and `endpoint` = `teach-parser run`; the endpoint URL stays in the session's `teach.json`. Portal chat and Prompt Studio write what the client reports; `openai` is the OpenAI client library, used for Azure OpenAI too, so it is shown as it is. Lines written before the service was recorded show "not recorded".
+- **Period**: last 24 hours, 7 days, 30 days, 90 days or all time. The page refreshes itself every 15 seconds while a run is in progress.
+
+**Calls without a count.** These calls are listed apart, never counted as zero, and the banner shows their text size in characters (not tokens). It says why there is no count:
+
+- **Older runs**: calls recorded before this version; the app did not save the GitHub Copilot usage event then.
+- **Failed before an answer**: the call failed and no answer came back, so there was nothing to count.
+- **No count sent**: an answer came back but the provider sent no count.
+
+**Rejected before the model ran.** When the provider refuses a prompt as too large for the model (`llm_call` with `outcome: rejected`, `reason: prompt-too-large`), the model never ran and no tokens were used. These calls are not counted as calls without a count; a separate note says so, and the Calls card, chart, Runs (`+N rejected`) and Agents tables show them apart. When `AISettings.ContextWindowSize` is set, a prompt clearly over that window is not sent at all; it writes an `llm_call_skipped` line and the note counts it as a prompt that was not sent, not as a call.
+
+**Where the numbers come from.** Every model call writes an `llm_call` line to `output/.metrics/<runId>.jsonl` with `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `cost` and `nanoAiu`; a field is `null` when the provider did not report it.
+
+- GitHub Copilot sends one usage event per model call; the app adds up the events of one request. `cost` is the Copilot premium-request multiplier. `nanoAiu` is the billed AI units in nano units, shown as AI credits (`nanoAiu / 1,000,000,000`).
+- Azure OpenAI reports input, output, cached and reasoning tokens. It has no cost or AI credits.
+- Calls made outside a conversion run (teach-parser, portal and MCP chat, Prompt Studio) go to `output/.metrics/usage/<source>.jsonl`. Each call writes an `llm_request_started` line before it is sent and its `llm_call` line when it ends, both with a `requestId` and the portal `endpoint`. The AI Loop shows chat and Prompt Studio calls as **Portal AI** activities; teach-parser calls appear with their teach session.
+
+API: `GET /api/token-usage?window=24h|7d|30d|90d|all&runId=<id>&tzOffsetMinutes=<minutes east of UTC>` (default `7d`). The window limits the totals and tables; the chart always covers its own range.
+
+Both `./doctor.sh portal` and the optional `portal` container in `docker-compose.yml` (which bind-mounts `./source` and `./output`) read `output/.metrics`.
 
 ## AST Explorer
 
@@ -150,6 +185,7 @@ Add `--dry-run` to see what would be converted without calling a model. Running 
 - ✅ **AST Explorer** — the parse tree of one program beside its source ([details](#ast-explorer))
 - ✅ **Convert Programs** — choose programs by parse fidelity and call closure, and get the `convert-only` command ([details](#convert-programs))
 - ✅ **AI Loop** — per-run model calls, retries, fallbacks, stages and quality gates ([details](estate-mission-control.md#ai-loop))
+- ✅ **Token usage** — reported tokens per run, agent, hour, day and week ([details](#token-usage))
 
 ## Three-Panel Portal UI
 
@@ -159,18 +195,21 @@ Add `--dry-run` to see what would be converted without calling a model. Running 
 │                 │                           │                     │
 │  MCP Resources  │  Ask about your COBOL:   │  Interactive        │
 │  • Run summary  │  "What does CUSTOMER.cbl │  dependency graph   │
-│  • File lists   │   do?"                   │                     │
-│  • Dependencies │                           │  • Zoom/pan         │
-│  • Analyses     │  AI responses with        │  • Filter by type   │
-│                 │  SQLite + Neo4j data      │  • Click nodes      │
+│  • Readiness    │   call, and how many AST  │                     │
+│  • Estate graph │   nodes does it have?"   │  • Zoom/pan         │
+│  • AST/CFG/JCL  │                           │  • Filter by type   │
+│  • Analyses     │  SQLite + Readiness +     │  • Click nodes      │
+│                 │  Estate Graph + Neo4j     │                     │
 └─────────────────┴───────────────────────────┴─────────────────────┘
 ```
+
+**Chat and MCP access (`POST /api/chat` and `dotnet run -- mcp`):** default chat combines SQLite run history (when runs exist), Estate Mission Control readiness (`get_estate_readiness`), the in-memory Estate Dependency Graph (`get_estate_graph`), and the live Neo4j AST/CFG/JCL graph (`get_ast_cfg_graph`). Chat works immediately after `./doctor.sh rekt-full` even before any AI conversion run; toggle **Chat with RE Report** to scope answers strictly to a reverse-engineering report ([Ask the Report](ask-the-report.md)).
 
 **Portal URL:** http://localhost:5028
 
 ## Portal demo
 
-The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what the agents did, and what the parser saw. The three demos below use the public Bank-of-Z sample.
+The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what the agents did, and what the parser saw. The Bank-of-Z demos use the public Bank-of-Z sample, and the Teach-the-parser demo uses a small synthetic COBOL estate (`SYNINC1`, `SYNINC2`, `SYNLOG1`).
 
 ### Estate Mission Control: Bank-of-Z
 
@@ -196,8 +235,12 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 >
 > - **Pick a run** from the dropdown. Model runs show the loop: Discover, Analyze, Convert, Test, Compile, Parity and Report, with a gate result on each stage.
 > - **Context handoffs** list which source files and copybooks each agent received, and whether earlier context was reused.
-> - **Native REKT scans** (parse only) appear too, with real stage timings and no model calls.
+> - **Starforge parser** runs appear too, with real stage timings, no model calls and the parser details: engine (Starforge, in-process), estates parsed, programs parsed, succeeded, failed, cached, at reduced fidelity and taught as not programs, the taught rules file and a link to the parse log. A conversion shows which parse wrote the parser evidence it read.
+> - **Portal AI** lists the model calls the portal makes for its own endpoints (`POST /api/chat`, `POST /api/prompts/enhance-all`, `POST /api/prompts/score/{promptId}`), per chat session or per day: endpoint, agent, model, status, timing and tokens. Prompts and answers are never recorded.
+> - Work in progress (a parse, teach session, conversion or portal AI call) is listed first and shown as running while it lasts.
 > - **Follow newest** switches to the live run so you can watch a conversion as it happens.
+> - **All · Parser · Code · Portal AI** narrows the list: Parser is Starforge parser runs and teach sessions, Code is conversion model attempts and managed launches, Portal AI is chat and Prompt Studio. Follow newest stays inside the chosen part; the choice is kept for the browser tab.
+> - A **Teach parser** session names the AI service, model and endpoint it used, and the model calls and tokens it made (from `output/.metrics/usage/teach.jsonl`). Both **AI Loop** and **Token usage** use the same human-readable teach run ID (for example `teach-20261130-181424-bb693a`), cross-link to each other, and still resolve legacy `teach:<name>` and SHA-256 `teach-<hash>` URLs.
 
 ### AST Explorer: Structure and Raw AST
 
@@ -211,6 +254,19 @@ The portal (`./doctor.sh portal`, http://localhost:5028) shows your estate, what
 > - **Why it matters:** check for parse gaps before you convert. A statement missing from the AST was not parsed, so structure-based evidence (call graphs, readiness checks, structural context) cannot account for it. The conversion prompt still carries the source text, so a gap is a verification risk rather than proof the model never saw the line.
 >
 > See [AST Explorer](#ast-explorer).
+
+### Teach the parser: rekt-full to portal
+
+![Teach the parser end-to-end walkthrough from rekt-full to the portal](images/teach-the-parser-demo.gif)
+
+> [!NOTE]
+> **What you are seeing:** an end-to-end walkthrough on a synthetic COBOL estate (`SYNINC1`, `SYNINC2`, `SYNLOG1`) containing site-specific dialect syntax (`SITELOG`, library includes).
+>
+> - **`./doctor.sh rekt-full`:** Starforge detects unread site words, builds a masked seven-line excerpt (`W1`, `W2`, `'...'` with comments and literals stripped), asks once for estate/endpoint consent, queries your configured AI model, and verifies each candidate rule across the entire estate (`Fixes 2 of 2 place(s). Nothing else changed.`) before saving it to `Config/starforge-dialect.local.json`, re-parsing to `Full` and loading Neo4j.
+> - **🔁 AI Loop (`Parser` filter):** inspects the recorded **Teach parser** session (masked excerpt sent, AI classification, estate-wide verification result and token count) beside the **Starforge parser** scan.
+> - **🛰 Estate Mission Control & 🌳 AST Explorer:** shows `SYNINC1` and `SYNINC2` calling `SYNLOG1` with assisted readiness (`// ASSUMPTION:` boundary tagged for unknown site verb runtime behavior) and inspects the newly parsed `STMT SITELOG` node in the Raw AST view.
+>
+> See [Teach the parser](teach-the-parser.md).
 
 ### Converted Bank-of-Z: 80s terminal and side-by-side code
 

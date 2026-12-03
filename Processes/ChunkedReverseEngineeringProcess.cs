@@ -89,7 +89,7 @@ public class ChunkedReverseEngineeringProcess
             cancellationToken.ThrowIfCancellationRequested();
             await LoadGlossaryAsync();
 
-            var totalSteps = 5; // Step 4 = dependency mapping, Step 5 = documentation
+            var totalSteps = 6; // Step 2 = parser facts, Step 5 = dependency mapping, Step 6 = documentation
 
             // Step 1: Scan for COBOL files
             _enhancedLogger.ShowStep(1, totalSteps, "File Discovery", "Scanning for COBOL files");
@@ -117,6 +117,13 @@ public class ChunkedReverseEngineeringProcess
                 await _migrationRepository.SaveCobolFilesAsync(runId.Value, cobolFiles);
             }
 
+            // Step 2: Parser facts (Starforge evidence; parses programs whose evidence is missing or stale)
+            _enhancedLogger.ShowStep(2, totalSteps, "Parser Facts", "Reading Starforge parser evidence");
+            progressCallback?.Invoke("Reading parser facts", 2, totalSteps);
+            var parserFacts = await ParserFactsReport.RunStepAsync(
+                cobolSourceFolder, cobolFiles, _enhancedLogger, _businessLogicExtractorAgent, cancellationToken);
+            result.ParserFacts = parserFacts;
+
             // Separate small files from large files needing chunking
             var smallFiles = new List<CobolFile>();
             var largeFiles = new List<CobolFile>();
@@ -140,11 +147,11 @@ public class ChunkedReverseEngineeringProcess
 
             _enhancedLogger.ShowSuccess($"Small files (direct): {smallFiles.Count}, Large files (chunked): {largeFiles.Count}");
 
-            // Step 2: Process small files directly
+            // Step 3: Process small files directly
             if (smallFiles.Count > 0)
             {
-                _enhancedLogger.ShowStep(2, totalSteps, "Technical Analysis (Direct)", $"Analyzing {smallFiles.Count} small files");
-                progressCallback?.Invoke("Analyzing small files", 2, totalSteps);
+                _enhancedLogger.ShowStep(3, totalSteps, "Technical Analysis (Direct)", $"Analyzing {smallFiles.Count} small files");
+                progressCallback?.Invoke("Analyzing small files", 3, totalSteps);
 
                 var smallAnalyses = await _cobolAnalyzerAgent.AnalyzeCobolFilesAsync(
                     smallFiles,
@@ -161,11 +168,11 @@ public class ChunkedReverseEngineeringProcess
                 result.BusinessLogicExtracts.AddRange(smallBusinessLogic);
             }
 
-            // Step 3: Process large files with chunking (in parallel)
+            // Step 4: Process large files with chunking (in parallel)
             if (largeFiles.Count > 0)
             {
-                _enhancedLogger.ShowStep(3, totalSteps, "Chunked Analysis", $"Processing {largeFiles.Count} large files with smart chunking");
-                progressCallback?.Invoke("Processing large files with chunking", 3, totalSteps);
+                _enhancedLogger.ShowStep(4, totalSteps, "Chunked Analysis", $"Processing {largeFiles.Count} large files with smart chunking");
+                progressCallback?.Invoke("Processing large files with chunking", 4, totalSteps);
 
                 var maxParallel = Math.Min(_chunkingSettings.MaxParallelAnalysis, largeFiles.Count);
                 var enableParallel = _chunkingSettings.EnableParallelProcessing;
@@ -250,13 +257,12 @@ public class ChunkedReverseEngineeringProcess
                 result.RunId = runId.Value;
             }
 
-            // Step 4: Map dependencies
-            _enhancedLogger.ShowStep(4, totalSteps, "Dependency Mapping", "Analyzing inter-program dependencies and copybook usage");
-            progressCallback?.Invoke("Mapping dependencies", 4, totalSteps);
+            // Step 5: Map dependencies
+            _enhancedLogger.ShowStep(5, totalSteps, "Dependency Mapping", "Analyzing inter-program dependencies and copybook usage");
+            progressCallback?.Invoke("Mapping dependencies", 5, totalSteps);
 
-            if (_dependencyMapperAgent is Agents.Infrastructure.AgentBase dependencyAgent)
-                dependencyAgent.SourceDirectory = Path.GetFullPath(cobolSourceFolder);
-            var dependencyMap = await _dependencyMapperAgent.AnalyzeDependenciesAsync(cobolFiles, result.TechnicalAnalyses);
+            var dependencyMap = await ParserFactsReport.MapDependenciesAsync(
+                _dependencyMapperAgent, parserFacts, cobolFiles, result.TechnicalAnalyses, _enhancedLogger);
             _enhancedLogger.ShowSuccess($"Dependency analysis complete - {dependencyMap.Dependencies.Count} relationships found");
             result.DependencyMap = dependencyMap;
 
@@ -265,9 +271,9 @@ public class ChunkedReverseEngineeringProcess
                 await _migrationRepository.SaveDependencyMapAsync(runId.Value, dependencyMap);
             }
 
-            // Step 5: Generate documentation
-            _enhancedLogger.ShowStep(5, totalSteps, "Documentation Generation", "Generating reverse engineering report");
-            progressCallback?.Invoke("Generating documentation", 5, totalSteps);
+            // Step 6: Generate documentation
+            _enhancedLogger.ShowStep(6, totalSteps, "Documentation Generation", "Generating reverse engineering report");
+            progressCallback?.Invoke("Generating documentation", 6, totalSteps);
 
             await GenerateOutputAsync(outputFolder, result, dependencyMap);
 
@@ -675,6 +681,9 @@ ON CONFLICT(run_id, source_file, chunk_index) DO NOTHING;";
             result.TotalFeatures,
             result.TotalBusinessRules);
         sb.AppendLine();
+        sb.AppendLine("---");
+        sb.AppendLine();
+        ParserFactsReport.AppendSections(sb, result.ParserFacts, result.TechnicalAnalyses);
         sb.AppendLine("---");
         sb.AppendLine();
         sb.AppendLine("## Business Logic");

@@ -98,7 +98,7 @@ public static class BmsSymbolicMap
                 if (!EndsInsideQuote(current)) current = current.TrimEnd();
                 continue;
             }
-            if (strict && EndsInsideQuote(current)) throw PyError.Value("Unterminated quoted BMS operand");
+            if (strict && EndsInsideQuote(OperandField(OperandText(current)))) throw PyError.Value("Unterminated quoted BMS operand");
             result.Add(current.TrimEnd());
             current = null;
         }
@@ -134,7 +134,16 @@ public static class BmsSymbolicMap
         return parts;
     }
 
-    // The operand field ends at the first blank outside quotes and parentheses.
+    private static string OperandText(string line)
+    {
+        var rest = line.StartsWith(' ') ? line : line.IndexOf(' ') is var space and >= 0 ? line[space..] : "";
+        rest = rest.TrimStart();
+        var macroEnd = rest.IndexOf(' ');
+        return macroEnd < 0 ? "" : rest[macroEnd..].TrimStart();
+    }
+
+    // The operand field ends at the first blank outside quotes and parentheses; the rest is a remark,
+    // so a quote there (as in IBM's GenApp mapset) does not leave the operand unterminated.
     private static string OperandField(string text)
     {
         var depth = 0;
@@ -465,7 +474,7 @@ public static class BmsSymbolicMap
                       "DSATTS", "MAPATTS", "COLOR", "HILIGHT", "OUTLINE", "PS", "SOSI", "TRANSP", "VALIDN"],
         ["DFHMDI"] = ["SIZE", "COLUMN", "LINE", "CTRL", "TIOAPFX", "EXTATT", "DSATTS", "MAPATTS",
                       "COLOR", "HILIGHT", "OUTLINE", "PS", "SOSI", "TRANSP", "VALIDN"],
-        ["DFHMDF"] = ["POS", "LENGTH", "OCCURS", "PICIN", "PICOUT", "INITIAL", "ATTRB",
+        ["DFHMDF"] = ["POS", "LENGTH", "OCCURS", "PICIN", "PICOUT", "INITIAL", "XINIT", "ATTRB",
                       "JUSTIFY", "COLOR", "HILIGHT", "OUTLINE", "PS", "SOSI", "TRANSP", "VALIDN"],
         ["END"] = [],
     };

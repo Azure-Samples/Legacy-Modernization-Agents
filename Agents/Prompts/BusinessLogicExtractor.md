@@ -48,6 +48,8 @@ Extract the business logic from the following COBOL program.
 ## Glossary Context
 {{GlossaryContext}}
 
+{{ParserFacts}}
+
 ## Source File: {{FileName}}
 The numeric prefixes below are source line references, not part of the COBOL syntax.
 ```cobol

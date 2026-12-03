@@ -8,16 +8,18 @@ public static class VerifiedRuntimeContext
 {
     public static IReadOnlyList<RuntimeImplementationRequirement> Load(string factsDirectory, string sourceRoot, string program)
     {
-        if (DependencyEvidenceGate.LoadEvidence(factsDirectory, program) is null) return [];
+        if (DependencyEvidenceGate.LoadEvidence(factsDirectory, program, sourceRoot) is null) return [];
         var sourcePath = Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(program));
         var source = new CobolFile { FileName = Path.GetFileName(sourcePath), FilePath = sourcePath };
         return new DependencyEvidenceGate(factsDirectory).RequireVerified([source], sourceRoot).RuntimeRequirements;
     }
 
-    public static string Build(string factsDirectory, string sourceRoot, string program)
+    public static string Build(string factsDirectory, string sourceRoot, string program, string? targetLanguage = null)
     {
         var requirements = Load(factsDirectory, sourceRoot, program);
         if (requirements.Count == 0) return "";
+        var cicsRuntime = targetLanguage is null ? ""
+            : CicsRuntimeServices.PromptBlock(CicsRuntimeServices.Required(requirements, program), targetLanguage);
         return "\n## Source-backed runtime implementation requirements\n" +
             "These operations, bindings and supplied documented platform contracts come from the current " +
             "hash-verified native export, including supporting callees. Explicit target-port profiles " +
@@ -48,7 +50,7 @@ public static class VerifiedRuntimeContext
                   "do not infer their bytes or treat a literal 'A' as a protection flag. Implement their " +
                   "original CICS/character-encoding semantics explicitly in the target adapter and test edit/protect transitions.\n"
                 : "") +
-            JsonSerializer.Serialize(requirements.Select(Compact)) + "\n";
+            JsonSerializer.Serialize(requirements.Select(Compact)) + "\n" + cicsRuntime;
     }
 
     // The export carries every statement and host-variable definition as a full parse tree, which

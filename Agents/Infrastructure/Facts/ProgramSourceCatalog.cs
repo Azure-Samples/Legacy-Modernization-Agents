@@ -293,7 +293,7 @@ public static class ProgramFactsArtifactLocator
 
             var facts = TryLoadFromPath(candidate);
             if (facts is null) continue;
-            if (basename.EndsWith(".cpy", StringComparison.OrdinalIgnoreCase)
+            if (CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsCopybook(basename)
                 && !Describes(facts, normalizedIdentity)) continue;
             if (!namesADirectory || Describes(facts, normalizedIdentity)) return facts;
         }

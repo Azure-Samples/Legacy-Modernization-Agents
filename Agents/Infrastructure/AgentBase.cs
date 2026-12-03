@@ -30,6 +30,9 @@ public abstract class AgentBase
 
     protected abstract string AgentName { get; }
 
+    // Re-chunking splits the COBOL in the prompt and stitches two code halves; agents whose answer is not code opt out.
+    protected virtual bool AllowsAdaptiveRechunk => true;
+
     // Keyed by context identifier because one agent instance converts several files concurrently.
     private readonly ConcurrentDictionary<string, bool> _endedNormally = new(StringComparer.Ordinal);
 
@@ -65,6 +68,9 @@ public abstract class AgentBase
 
     /// <summary>The model profile controlling reasoning effort tiers and token limits.</summary>
     protected ModelProfileSettings Profile { get; }
+
+    // Reasoning tier fixed by the caller of ExecuteWithFallbackAsync; null keeps the complexity-based tier.
+    private static readonly AsyncLocal<string?> FixedReasoningTier = new();
 
     // Pre-compiled config-driven indicator regexes (built at construction)
     private readonly List<(Regex regex, int weight)> _compiledIndicators;
@@ -139,6 +145,7 @@ public abstract class AgentBase
         var estimatedInputTokens = TokenHelper.EstimateTokens(systemPrompt + userPrompt);
         var cancellationToken = AiLoopEvents.CancellationToken;
         cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfPromptCannotFit(systemPrompt, userPrompt, contextIdentifier);
         using var reservation = RateLimiter is null ? null : await RateLimiter.AcquireAsync(estimatedInputTokens, cancellationToken);
 
         Logger.LogDebug("[{Agent}] Executing {ApiType} for {Context}",
@@ -152,6 +159,8 @@ public abstract class AgentBase
         var requestId = AiLoopEvents.RequestStarted(AgentName, ProviderName, ModelId, contextIdentifier, systemPrompt, userPrompt);
         ChatLogger?.LogUserMessage(AgentName, contextIdentifier, userPrompt, systemPrompt, requestId);
         long? inputTokens = null, outputTokens = null;
+        UsageDetails? usage = null;
+        int? requestedOutputTokens = null;
         var outcomeRecorded = false;
         try
         {
@@ -160,13 +169,16 @@ public abstract class AgentBase
             if (UseResponsesApi && ResponsesClient != null)
             {
                 // Use Responses API for codex models with auto-optimized token settings
-                responseText = await ResponsesClient.GetResponseAutoAsync(systemPrompt, userPrompt, cancellationToken);
+                responseText = await ResponsesClient.GetResponseAutoAsync(systemPrompt, userPrompt, cancellationToken,
+                    reported => (usage, inputTokens, outputTokens) = (reported, reported.InputTokenCount, reported.OutputTokenCount),
+                    FixedReasoningTier.Value);
                 _endedNormally.TryRemove(contextIdentifier, out _);
             }
             else if (ChatClient != null)
             {
                 // Use Chat Completions API with content-aware token/reasoning optimization
                 var (maxTokens, reasoningEffort) = CalculateTokenSettings(systemPrompt, userPrompt);
+                requestedOutputTokens = maxTokens;
 
                 var messages = new List<AIChatMessage>
                 {
@@ -187,6 +199,7 @@ public abstract class AgentBase
                 responseText = ExtractResponseText(response);
                 inputTokens = response.Usage?.InputTokenCount;
                 outputTokens = response.Usage?.OutputTokenCount;
+                usage = response.Usage;
 
                 // ── Truncation detection ──
                 DetectTruncation(response, responseText, maxTokens, reasoningEffort, contextIdentifier);
@@ -198,7 +211,8 @@ public abstract class AgentBase
             }
 
             AiLoopEvents.Call(AgentName, ProviderName, ModelId, contextIdentifier, stopwatch.ElapsedMilliseconds,
-                true, systemPrompt.Length + userPrompt.Length, responseText.Length, inputTokens, outputTokens, null, requestId);
+                true, systemPrompt.Length + userPrompt.Length, responseText.Length, inputTokens, outputTokens, null, requestId,
+                usage: usage);
             outcomeRecorded = true;
             reservation?.Commit((int)((inputTokens ?? estimatedInputTokens) + (outputTokens ?? TokenHelper.EstimateTokens(responseText))));
             ChatLogger?.LogAIResponse(AgentName, contextIdentifier, responseText, requestId: requestId);
@@ -210,14 +224,46 @@ public abstract class AgentBase
         {
             if (LlmErrorClassifier.IsRateLimit(ex))
                 RateLimiter?.NoteRateLimitResponse(LlmErrorClassifier.GetRetryAfter(ex) ?? LlmErrorClassifier.DefaultRateLimitCooldown);
+            var tooLarge = !outcomeRecorded && LlmErrorClassifier.IsPromptTooLarge(ex);
             if (!outcomeRecorded)
                 AiLoopEvents.Call(AgentName, ProviderName, ModelId, contextIdentifier, stopwatch.ElapsedMilliseconds,
                     false, systemPrompt.Length + userPrompt.Length, 0, inputTokens, outputTokens,
-                    ex.GetType().Name, requestId, ex is OperationCanceledException);
+                    ex.GetType().Name, requestId, ex is OperationCanceledException, usage,
+                    tooLarge ? AiLoopEvents.PromptTooLargeReason : null);
+            if (tooLarge)
+                throw ProviderRejectedPrompt(ex, estimatedInputTokens, requestedOutputTokens);
             Logger.LogError(ex, "[{Agent}] Error executing {ApiType} for {Context}",
                 AgentName, UseResponsesApi ? "Responses API" : "Chat Completions", contextIdentifier);
             throw;
         }
+    }
+
+    // Only an operator-set or provider-stated limit can stop a call here; see ContextWindowBudget.CertainlyTooLarge.
+    private void ThrowIfPromptCannotFit(string systemPrompt, string userPrompt, string contextIdentifier)
+    {
+        var budget = PromptBudget();
+        var estimated = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+        if (!budget.CertainlyTooLarge(estimated)) return;
+        AiLoopEvents.CallSkipped(AgentName, ProviderName, ModelId, contextIdentifier, AiLoopEvents.PromptTooLargeReason,
+            estimated, budget.SendLimitTokens, systemPrompt.Length + userPrompt.Length);
+        throw new PromptTooLargeException(ModelId, estimated, budget.SendLimitTokens, tokensEstimated: true,
+            sentToProvider: false);
+    }
+
+    // The prompt budget for this agent's provider and model, including limits learned from earlier rejections.
+    protected ContextWindowBudget PromptBudget() => ContextWindowBudget.For(Settings, ModelId, ProviderName);
+
+    private PromptTooLargeException ProviderRejectedPrompt(Exception ex, int estimatedTokens, int? requestedOutputTokens)
+    {
+        var (tokens, limit) = LlmErrorClassifier.PromptTooLargeSize(ex);
+        if (LlmErrorClassifier.StatedPromptLimit(ex, requestedOutputTokens) is { } promptLimit)
+        {
+            LearnedModelLimits.Record(ProviderName, ModelId, promptLimit);
+            Logger.LogWarning("[{Agent}] {Provider} stated a {Limit:N0}-token prompt limit for {Model}; using it from now on",
+                AgentName, ProviderName, promptLimit, ModelId);
+        }
+        return new PromptTooLargeException(ModelId, tokens ?? estimatedTokens, limit, tokensEstimated: tokens is null,
+            sentToProvider: true, ex);
     }
 
     private async Task<string> ExecuteEscalationAsync(string systemPrompt, string userPrompt, string context,
@@ -231,13 +277,15 @@ public abstract class AgentBase
         ChatLogger?.LogUserMessage(AgentName, context, userPrompt, systemPrompt, requestId);
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         long? input = null, output = null;
+        UsageDetails? usage = null;
         var outcomeRecorded = false;
         try
         {
             string text;
             if (UseResponsesApi && ResponsesClient is not null)
             {
-                text = await ResponsesClient.GetResponseAsync(systemPrompt, userPrompt, maxTokens, effort, cancellationToken);
+                text = await ResponsesClient.GetResponseAsync(systemPrompt, userPrompt, maxTokens, effort, cancellationToken,
+                    reported => (usage, input, output) = (reported, reported.InputTokenCount, reported.OutputTokenCount));
                 _endedNormally.TryRemove(context, out _);
             }
             else
@@ -250,11 +298,12 @@ public abstract class AgentBase
                 text = ExtractResponseText(response);
                 input = response.Usage?.InputTokenCount;
                 output = response.Usage?.OutputTokenCount;
+                usage = response.Usage;
                 DetectTruncation(response, text, maxTokens, effort, context);
                 _endedNormally[context] = response.FinishReason == ChatFinishReason.Stop;
             }
             AiLoopEvents.Call(AgentName, ProviderName, ModelId, context, stopwatch.ElapsedMilliseconds, true,
-                systemPrompt.Length + userPrompt.Length, text.Length, input, output, null, requestId);
+                systemPrompt.Length + userPrompt.Length, text.Length, input, output, null, requestId, usage: usage);
             outcomeRecorded = true;
             reservation?.Commit((int)((input ?? estimated) + (output ?? TokenHelper.EstimateTokens(text))));
             ChatLogger?.LogAIResponse(AgentName, context, text, requestId: requestId);
@@ -264,12 +313,96 @@ public abstract class AgentBase
         {
             if (LlmErrorClassifier.IsRateLimit(ex))
                 RateLimiter?.NoteRateLimitResponse(LlmErrorClassifier.GetRetryAfter(ex) ?? LlmErrorClassifier.DefaultRateLimitCooldown);
+            var tooLarge = !outcomeRecorded && LlmErrorClassifier.IsPromptTooLarge(ex);
             if (!outcomeRecorded)
                 AiLoopEvents.Call(AgentName, ProviderName, ModelId, context, stopwatch.ElapsedMilliseconds, false,
                     systemPrompt.Length + userPrompt.Length, 0, input, output, ex.GetType().Name, requestId,
-                    ex is OperationCanceledException);
+                    ex is OperationCanceledException, usage, tooLarge ? AiLoopEvents.PromptTooLargeReason : null);
+            if (tooLarge)
+                throw ProviderRejectedPrompt(ex, estimated, maxTokens);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Checks an assembled whole-program prompt against the model's context budget. When it does not fit
+    /// and chunking can help, logs one re-route line and converts the program through
+    /// <paramref name="chunkedFallback"/>. Rerouted is false when the prompt fits or no chunked path is
+    /// available, in which case the caller sends the prompt as before.
+    /// </summary>
+    protected async Task<(bool Rerouted, CodeFile? File)> TryConvertOverBudgetInChunksAsync(
+        CobolFile cobolFile,
+        string systemPrompt,
+        string userPrompt,
+        Func<CobolFile, ChunkingSettings, Task<CodeFile?>>? chunkedFallback)
+    {
+        var budget = PromptBudget();
+        var promptTokens = ContextWindowBudget.EstimateTokens(systemPrompt, userPrompt);
+        if (budget.Fits(promptTokens))
+            return (false, null);
+
+        var chunking = chunkedFallback is null
+            ? null
+            : budget.ChunkingFor(Settings?.ChunkingSettings ?? new ChunkingSettings(),
+                cobolFile.Content.Split('\n').Length, ContextWindowBudget.EstimateTokens(cobolFile.Content), promptTokens);
+        if (chunking is null)
+        {
+            Logger.LogWarning(
+                "📐 Context budget: {File} needs ~{Prompt:N0} prompt tokens but {Model} allows {Max:N0}; no chunked path can fit it, sending it whole",
+                cobolFile.FileName, promptTokens, budget.ModelId, budget.MaxPromptTokens);
+            return (false, null);
+        }
+
+        Logger.LogInformation("{Reroute}", budget.DescribeReroute(cobolFile.FileName, promptTokens, "assembled prompt"));
+        return (true, await chunkedFallback!(cobolFile, chunking));
+    }
+
+    /// <summary>
+    /// Asks once more when the model declined to convert, quoting its reply back with the platform
+    /// semantics it treated as missing. Returns the retry only when it is a conversion; otherwise the
+    /// original reply, which then becomes the visible diagnostic stub.
+    /// </summary>
+    protected async Task<string> RetryIfModelDeclinedAsync(
+        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier) =>
+        (await RetryOnceIfDeclinedAsync(systemPrompt, userPrompt, reply, language, contextIdentifier,
+            chunk: false, retryUnusable: true, ConversionOutputGuard.DeclaresType)).Reply;
+
+    /// <summary>
+    /// The chunk form of <see cref="RetryIfModelDeclinedAsync"/>. Only the chunk that opens the type
+    /// (the first or only one) is asked again for a reply that <paramref name="isUsable"/> rejects; a
+    /// later chunk legitimately holds only members, so it is asked again only when it states a refusal.
+    /// The retry is accepted only when it states no refusal and passes <paramref name="isUsable"/>, the
+    /// check the original reply faces. <c>DeclinedAgain</c> is true when a retry was not accepted.
+    /// </summary>
+    protected Task<(string Reply, bool DeclinedAgain)> RetryChunkIfModelDeclinedAsync(
+        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier,
+        bool opensType, Func<string, bool> isUsable) =>
+        RetryOnceIfDeclinedAsync(systemPrompt, userPrompt, reply, language, contextIdentifier,
+            chunk: true, retryUnusable: opensType, isUsable);
+
+    private async Task<(string Reply, bool DeclinedAgain)> RetryOnceIfDeclinedAsync(
+        string systemPrompt, string userPrompt, string reply, string language, string contextIdentifier,
+        bool chunk, bool retryUnusable, Func<string, bool> isUsable)
+    {
+        // A reply cut off before its type declaration is truncated, not declined; continuation handles it.
+        // An empty reply is a budget or provider failure, which the fallback path handles.
+        if (!ConversionOutputGuard.StatesRefusal(reply)
+            && !(retryUnusable && !string.IsNullOrWhiteSpace(reply) && !isUsable(reply)
+                 && ProviderReportedNormalEnd(contextIdentifier)))
+            return (reply, false);
+
+        Logger.LogWarning("[{Agent}] {File}: the model declined to convert; asking once more", AgentName, contextIdentifier);
+        var (retry, usedFallback, _) = await ExecuteWithFallbackAsync(
+            systemPrompt, userPrompt + ConversionOutputGuard.RefusalRetryPrompt(language, reply, chunk), contextIdentifier);
+        if (!usedFallback && !string.IsNullOrWhiteSpace(retry) && !ConversionOutputGuard.StatesRefusal(retry) && isUsable(retry))
+        {
+            Logger.LogInformation("[{Agent}] {File}: converted on the second request", AgentName, contextIdentifier);
+            return (retry, false);
+        }
+
+        Logger.LogWarning("[{Agent}] {File}: the model declined again; keeping its reasons as a diagnostic stub",
+            AgentName, contextIdentifier);
+        return (reply, true);
     }
 
     /// <summary>
@@ -280,8 +413,12 @@ public abstract class AgentBase
         string systemPrompt,
         string userPrompt,
         string contextIdentifier,
-        int maxRetries = 3)
+        int maxRetries = 3,
+        string? reasoningTier = null,
+        bool throwIfPromptTooLarge = false)
     {
+        // Async-local, so it covers only this call even when one agent instance serves parallel calls.
+        FixedReasoningTier.Value = reasoningTier;
         int attempt = 0;
         Exception? lastException = null;
 
@@ -297,6 +434,15 @@ public abstract class AgentBase
             catch (OperationCanceledException)
             {
                 throw;
+            }
+            // The same prompt cannot fit on another attempt, so it is never retried.
+            catch (PromptTooLargeException tooLarge)
+            {
+                Logger.LogWarning("[{Agent}] {Context} not retried: {Reason}{Where}", AgentName, contextIdentifier,
+                    tooLarge.Message, tooLarge.SentToProvider ? " (rejected by the provider before the model ran)" : " (not sent)");
+                AiLoopEvents.Fallback(AgentName, contextIdentifier, "prompt_too_large", tooLarge.Message);
+                if (throwIfPromptTooLarge) throw;
+                return (string.Empty, true, tooLarge.Message);
             }
             // ── Reasoning exhaustion catch (before transient error catch) ──
             catch (ReasoningExhaustionException rex) when (UseResponsesApi && ResponsesClient != null)
@@ -655,6 +801,12 @@ public abstract class AgentBase
         int maxOutputTokens,
         string reasoningEffort)
     {
+        if (!AllowsAdaptiveRechunk)
+        {
+            Logger.LogWarning("[{Agent}] Adaptive re-chunking skipped: this agent's answer is not code.", AgentName);
+            return null;
+        }
+
         // Step 1 — Extract COBOL source from user prompt
         var (cobolContent, beforeCobol, afterCobol) = ExtractCobolFromPrompt(userPrompt);
 
@@ -1078,19 +1230,21 @@ ADAPTIVE RE-CHUNK INSTRUCTIONS (PART 2 of 2):
         string systemPrompt,
         string userPrompt)
     {
+        var fixedTier = FixedReasoningTier.Value;
         var (maxOutputTokens, reasoningEffort) = ContentAwareReasoning.CalculateTokenSettings(
-            systemPrompt, userPrompt, Profile, Capabilities, _compiledIndicators);
+            systemPrompt, userPrompt, Profile, Capabilities, _compiledIndicators, fixedTier);
 
         var cobolSource = ContentAwareReasoning.ExtractCobolSourceFromPrompt(userPrompt);
-        var complexityScore = ContentAwareReasoning.CalculateComplexityScore(cobolSource, Profile, _compiledIndicators);
+        var measuredScore = ContentAwareReasoning.CalculateComplexityScore(cobolSource, Profile, _compiledIndicators);
+        var complexityScore = ContentAwareReasoning.ApplyFixedTier(measuredScore, fixedTier, Profile);
         var inputTokens = ContentAwareReasoning.EstimateTokens(systemPrompt) + ContentAwareReasoning.EstimateTokens(userPrompt);
 
         Logger.LogInformation(
             "[{Agent}] Token settings ({Model}/{Family}): Input ~{Input}, complexity={Score} → {Tier} " +
             "(effort='{Effort}', multiplier={Mult:F1}×), max_output_tokens={MaxOutput}",
-            AgentName, ModelId, Capabilities.Family, inputTokens, complexityScore,
-            complexityScore >= Profile.HighThreshold ? "HIGH" :
-            complexityScore >= Profile.MediumThreshold ? "MEDIUM" : "LOW",
+            AgentName, ModelId, Capabilities.Family, inputTokens, measuredScore,
+            (complexityScore >= Profile.HighThreshold ? "HIGH" :
+            complexityScore >= Profile.MediumThreshold ? "MEDIUM" : "LOW") + (fixedTier is null ? "" : " (fixed)"),
             reasoningEffort,
             complexityScore >= Profile.HighThreshold ? Profile.HighMultiplier :
             complexityScore >= Profile.MediumThreshold ? Profile.MediumMultiplier : Profile.LowMultiplier,

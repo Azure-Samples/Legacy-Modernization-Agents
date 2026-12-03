@@ -1,6 +1,7 @@
 using CobolToQuarkusMigration.Agents;
 using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Helpers;
+using CobolToQuarkusMigration.Models;
 using FluentAssertions;
 using Xunit;
 
@@ -534,6 +535,35 @@ public class ConversionParityValidatorTests
     }
 
     [Fact]
+    public void Evaluate_CopybookOfOnlyConditionNamesIsMeasuredOnThoseNames()
+    {
+        var context = new StructuralContext
+        {
+            Program = "FEEDBACK.cpy",
+            Provenance = StructuralProvenance.SourceDeclared,
+            Confidence = 0.8,
+            Context = new RektContext
+            {
+                IsCopybook = true,
+                DataStructure =
+                {
+                    new RektDataItem { Level = 88, Name = "FBK-TOKEN-OK" },
+                    new RektDataItem { Level = 88, Name = "FBK-TOKEN-BAD" },
+                },
+            },
+        };
+
+        const string java = "public class Feedback { boolean fbkTokenOk; }";
+
+        var result = ConversionParityValidator.Evaluate("FEEDBACK.cpy", "Feedback.java", java, context, null);
+
+        result.Outcome.Should().Be(ParityOutcome.Evaluated);
+        result.Score.Should().Be(0.5);
+        result.Gaps.Should().ContainSingle(g => g.Symbol == "FBK-TOKEN-BAD")
+            .Which.Detail.Should().Contain("Condition name");
+    }
+
+    [Fact]
     public void Evaluate_ProcedureDivisionRegistersAreExcluded()
     {
         var context = new StructuralContext
@@ -638,6 +668,36 @@ public class ConversionParityValidatorTests
         catalog.Contains("STUB-FIELD").Should().BeTrue();
         catalog.Contains("REAL-FIELD").Should().BeFalse("a real copybook must never have its fields excluded");
         catalog.Copybooks.Should().ContainSingle().Which.Should().Be("STUBBED");
+    }
+
+    [Fact]
+    public void Load_ReadsOnlyTheEstatesTheConversionSelected()
+    {
+        using var estate = new TempEstate();
+        var mine = Path.Combine(estate.Root, "source", "mine");
+        var other = Path.Combine(estate.Root, "source", "other");
+        foreach (var (dir, name) in new[] { (mine, "MINE"), (other, "OTHER") })
+        {
+            Directory.CreateDirectory(Path.Combine(dir, ".preprocessed"));
+            File.WriteAllText(Path.Combine(dir, "PROG.cbl"), "       PROGRAM-ID. PROG.\n");
+            File.WriteAllText(Path.Combine(dir, ".preprocessed", name + ".cpy"),
+                $"      *> {StubCopybookCatalog.Marker}\n       01 {name}-STUB PIC X.\n");
+        }
+
+        StubCopybookCatalog.Load(estate.Root, "source").Copybooks.Should().BeEquivalentTo("MINE", "OTHER");
+
+        try
+        {
+            ConversionSourceScope.Set([new CobolFile { FileName = "PROG.cbl", FilePath = Path.Combine(mine, "PROG.cbl") }]);
+            var catalog = StubCopybookCatalog.Load(estate.Root, "source");
+
+            catalog.Copybooks.Should().ContainSingle().Which.Should().Be("MINE");
+            catalog.Contains("OTHER-STUB").Should().BeFalse();
+        }
+        finally
+        {
+            ConversionSourceScope.Clear();
+        }
     }
 
     private sealed class TempEstate : IDisposable
@@ -904,4 +964,573 @@ public class ConversionParityValidatorTests
         Io = new IoFacts(),
         Callees = callees,
     };
+
+    [Fact]
+    public void Evaluate_ProgramWithSharedCopybook_ExcludesUnreferencedCopybookFieldsAndRecordsEvidenceNote()
+    {
+        var context = BuildSharedCommareaProgramContext(unreferencedCount: 20);
+
+        const string java = """
+            public class Lgacvs01Service {
+                private int wsResp;
+                private int wsCustomerLen;
+
+                public Lgcmarea mainline(Lgcmarea dfhcommarea) {
+                    long num = dfhcommarea.getCaCustomerNum();
+                    if (wsResp != 0) {
+                        dfhcommarea.setCaReturnCode(80);
+                        writeErrorMessage();
+                    }
+                    lgstsqService.invoke();
+                    return dfhcommarea;
+                }
+
+                private void writeErrorMessage() {}
+            }
+            """;
+
+        var result = ConversionParityValidator.Evaluate(
+            "genapp/cbl/lgacvs01.cbl", "Lgacvs01Service.java", java, context, null);
+
+        result.Outcome.Should().Be(ParityOutcome.Evaluated);
+        result.Score.Should().Be(1.0);
+        result.Gaps.Should().BeEmpty();
+
+        var dataAxis = result.Axes.Single(a => a.Name == "dataFields");
+        dataAxis.Expected.Should().Be(5);
+        dataAxis.MatchedInCode.Should().Be(5);
+        dataAxis.Missing.Should().Be(0);
+        dataAxis.Excluded.Should().Be(20);
+        dataAxis.Coverage.Should().Be(1.0);
+
+        result.EvidenceNotes.Should().ContainSingle()
+            .Which.Should().Be(
+                "20 unreferenced copybook data field(s) excluded (declared in included copybooks and not referenced in lgacvs01.cbl).");
+    }
+
+    [Fact]
+    public void Evaluate_ReferencedCopybookFieldMissingFromGeneratedCode_StillReportsMissingGap()
+    {
+        var context = BuildSharedCommareaProgramContext(unreferencedCount: 20);
+
+        const string javaMissingReturnCode = """
+            public class Lgacvs01Service {
+                private int wsResp;
+                private int wsCustomerLen;
+
+                public Lgcmarea mainline(Lgcmarea dfhcommarea) {
+                    long num = dfhcommarea.getCaCustomerNum();
+                    writeErrorMessage();
+                    lgstsqService.invoke();
+                    return dfhcommarea;
+                }
+
+                private void writeErrorMessage() {}
+            }
+            """;
+
+        var result = ConversionParityValidator.Evaluate(
+            "genapp/cbl/lgacvs01.cbl", "Lgacvs01Service.java", javaMissingReturnCode, context, null);
+
+        var dataAxis = result.Axes.Single(a => a.Name == "dataFields");
+        dataAxis.Expected.Should().Be(5);
+        dataAxis.MatchedInCode.Should().Be(4);
+        dataAxis.Missing.Should().Be(1);
+        dataAxis.Excluded.Should().Be(20);
+
+        var gap = result.Gaps.Should().ContainSingle().Subject;
+        gap.Axis.Should().Be("dataFields");
+        gap.Symbol.Should().Be("CA-RETURN-CODE");
+        gap.Kind.Should().Be(ParityGapKind.Missing);
+        gap.Detail.Should().Contain("LINKAGE SECTION");
+    }
+
+    [Fact]
+    public void Evaluate_CopybookArtifactItself_ScoresAllDeclaredFields()
+    {
+        var ctx = new RektContext
+        {
+            Program = "LGCMAREA.cpy",
+            IsCopybook = true,
+        };
+
+        var declaredFields = Enumerable.Range(1, 22)
+            .Select(i => $"CA-POLICY-FIELD-{i:D2}")
+            .Append("CA-MOTOR-MAKE")
+            .ToList();
+        foreach (var f in declaredFields)
+            ctx.DataStructure.Add(new RektDataItem { Level = 5, Name = f });
+
+        var context = new StructuralContext
+        {
+            Program = "LGCMAREA.cpy",
+            Provenance = StructuralProvenance.SourceDeclared,
+            Confidence = 0.8,
+            Context = ctx,
+            UnexpandedSource = "           COPY NESTEDCPY.\n           05 CA-POLICY-FIELD-01 PIC X(10).",
+        };
+
+        var javaFields = string.Join("\n    ", Enumerable.Range(1, 22)
+            .Select(i => $"private String caPolicyField{i:D2};"));
+        var java = $"public class Lgcmarea {{\n    {javaFields}\n}}";
+
+        var result = ConversionParityValidator.Evaluate("LGCMAREA.cpy", "Lgcmarea.java", java, context, null);
+
+        var dataAxis = result.Axes.Single(a => a.Name == "dataFields");
+        dataAxis.Expected.Should().Be(23);
+        dataAxis.MatchedInCode.Should().Be(22);
+        dataAxis.Missing.Should().Be(1);
+        dataAxis.Excluded.Should().Be(0);
+        result.Gaps.Should().ContainSingle(g => g.Symbol == "CA-MOTOR-MAKE" && g.Kind == ParityGapKind.Missing);
+        result.EvidenceNotes.Should().NotContain(n => n.Contains("unreferenced copybook", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Evaluate_CommentedOutOrLiteralCopybookFieldMention_DoesNotCountAsReference()
+    {
+        var context = BuildSharedCommareaProgramContext(unreferencedCount: 0, extraCopybookFields: new[]
+        {
+            "CA-MOTOR-MAKE",
+            "CA-HOUSE-VALUE",
+            "CA-ENDOW-FUND",
+            "CA-CLAIM-CAUSE",
+            "CA-BROKER-REF",
+        });
+
+        context.UnexpandedSource = """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. LGACVS01.
+                   DATA DIVISION.
+                   WORKING-STORAGE SECTION.
+                   01  WS-RESP               PIC S9(8) COMP.
+                   01  WS-CUSTOMER-LEN       PIC S9(4) COMP.
+                   LINKAGE SECTION.
+                   01  DFHCOMMAREA.
+                     COPY LGCMAREA.
+                   PROCEDURE DIVISION.
+                   MAINLINE SECTION.
+                  *     MOVE CA-MOTOR-MAKE TO WS-RESP.
+                  /     MOVE CA-HOUSE-VALUE TO WS-RESP.
+                  D     MOVE CA-BROKER-REF TO WS-RESP.
+                       DISPLAY 'CA-CLAIM-CAUSE'.
+                       MOVE CA-CUSTOMER-NUM TO WS-CUSTOMER-LEN *> CA-ENDOW-FUND
+                       MOVE '80' TO CA-RETURN-CODE
+                       PERFORM WRITE-ERROR-MESSAGE
+                       CALL 'LGSTSQ' USING DFHCOMMAREA.
+                   WRITE-ERROR-MESSAGE.
+                       EXIT.
+            """;
+
+        const string java = """
+            public class Lgacvs01Service {
+                private int wsResp;
+                private int wsCustomerLen;
+                public void mainline(Lgcmarea dfhcommarea) {
+                    dfhcommarea.getCaCustomerNum();
+                    dfhcommarea.setCaReturnCode(80);
+                    writeErrorMessage();
+                    lgstsq();
+                }
+                private void writeErrorMessage() {}
+                private void lgstsq() {}
+            }
+            """;
+
+        var result = ConversionParityValidator.Evaluate("lgacvs01.cbl", "Lgacvs01Service.java", java, context, null);
+
+        var dataAxis = result.Axes.Single(a => a.Name == "dataFields");
+        dataAxis.Expected.Should().Be(5);
+        dataAxis.Excluded.Should().Be(5);
+        result.Score.Should().Be(1.0);
+        result.Gaps.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Evaluate_CopyReplacing_ScoresReferencedFieldAndExcludesUnreferencedField()
+    {
+        var ctx = new RektContext { Program = "CUSTPGM.cbl" };
+        ctx.Sections.Add(new RektSection { Name = "1000-MAIN" });
+        ctx.DataStructure.Add(new RektDataItem { Level = 1, Name = "WS-CUST-REC" });
+        ctx.DataStructure.Add(new RektDataItem { Level = 5, Name = "WS-CUST-ID" });
+        ctx.DataStructure.Add(new RektDataItem { Level = 5, Name = "WS-CUST-SECRET" });
+
+        var context = new StructuralContext
+        {
+            Program = "CUSTPGM.cbl",
+            Provenance = StructuralProvenance.RektNative,
+            Confidence = 0.95,
+            Context = ctx,
+            UnexpandedSource = """
+                       IDENTIFICATION DIVISION.
+                       PROGRAM-ID. CUSTPGM.
+                       DATA DIVISION.
+                       WORKING-STORAGE SECTION.
+                       COPY CUSTREC REPLACING ==:CUST:== BY ==WS-CUST==.
+                       PROCEDURE DIVISION.
+                       1000-MAIN.
+                           MOVE 42 TO WS-CUST-ID.
+                           GOBACK.
+                """,
+        };
+
+        const string javaComplete = """
+            public class CustpgmService {
+                private int wsCustId;
+                void main() { wsCustId = 42; }
+            }
+            """;
+
+        var passing = ConversionParityValidator.Evaluate("CUSTPGM.cbl", "CustpgmService.java", javaComplete, context, null);
+        var passingAxis = passing.Axes.Single(a => a.Name == "dataFields");
+        passingAxis.Expected.Should().Be(1);
+        passingAxis.MatchedInCode.Should().Be(1);
+        passingAxis.Excluded.Should().Be(2);
+        passing.Score.Should().Be(1.0);
+
+        const string javaMissingReferenced = """
+            public class CustpgmService {
+                void main() {}
+            }
+            """;
+
+        var failing = ConversionParityValidator.Evaluate("CUSTPGM.cbl", "CustpgmService.java", javaMissingReferenced, context, null);
+        failing.Gaps.Should().ContainSingle(g => g.Axis == "dataFields" && g.Symbol == "WS-CUST-ID");
+        failing.Gaps.Should().NotContain(g => g.Symbol == "WS-CUST-SECRET" || g.Symbol == "WS-CUST-REC");
+    }
+
+    [Fact]
+    public void Evaluate_CopybookFieldReferencedOnlyViaConditionName_StaysExpectedAndMatchesConditionHelper()
+    {
+        var ctx = new RektContext { Program = "READPGM.cbl" };
+        ctx.Sections.Add(new RektSection { Name = "1000-READ" });
+        ctx.DataStructure.Add(new RektDataItem
+        {
+            Level = 5,
+            Name = "EOF-SWITCH",
+            Children =
+            {
+                new RektDataItem { Level = 88, Name = "END-OF-FILE" },
+            },
+        });
+        ctx.DataStructure.Add(new RektDataItem
+        {
+            Level = 5,
+            Name = "UNUSED-SWITCH",
+            Children =
+            {
+                new RektDataItem { Level = 88, Name = "UNUSED-CONDITION" },
+            },
+        });
+
+        var context = new StructuralContext
+        {
+            Program = "READPGM.cbl",
+            Provenance = StructuralProvenance.RektNative,
+            Confidence = 0.95,
+            Context = ctx,
+            UnexpandedSource = """
+                       IDENTIFICATION DIVISION.
+                       PROGRAM-ID. READPGM.
+                       DATA DIVISION.
+                       WORKING-STORAGE SECTION.
+                       COPY IOFLAGS.
+                       PROCEDURE DIVISION.
+                       1000-READ.
+                           IF END-OF-FILE
+                               GOBACK
+                           END-IF.
+                """,
+        };
+
+        const string javaWithConditionMethod = """
+            public class ReadpgmService {
+                void read(Ioflags flags) {
+                    if (flags.isEndOfFile()) {
+                        return;
+                    }
+                }
+            }
+            """;
+
+        var matched = ConversionParityValidator.Evaluate("READPGM.cbl", "ReadpgmService.java", javaWithConditionMethod, context, null);
+        var matchedAxis = matched.Axes.Single(a => a.Name == "dataFields");
+        matchedAxis.Expected.Should().Be(1);
+        matchedAxis.MatchedInCode.Should().Be(1);
+        matchedAxis.Excluded.Should().Be(1);
+        matched.Score.Should().Be(1.0);
+
+        const string javaDropped = """
+            public class ReadpgmService {
+                void read() {}
+            }
+            """;
+
+        var dropped = ConversionParityValidator.Evaluate("READPGM.cbl", "ReadpgmService.java", javaDropped, context, null);
+        dropped.Gaps.Should().ContainSingle(g => g.Axis == "dataFields" && g.Symbol == "EOF-SWITCH");
+    }
+
+    [Fact]
+    public void Evaluate_ProgramWithNoCopyDirectives_KeepsAllDataStructureFieldsExpected()
+    {
+        var context = Context(
+            sections: new[] { "1000-MAIN" },
+            fields: new[] { "WS-ACTIVE-TOTAL", "WS-DECLARED-UNUSED" },
+            calls: Array.Empty<string>(),
+            tables: Array.Empty<string>());
+
+        context.UnexpandedSource = """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. SELFCONT.
+                   DATA DIVISION.
+                   WORKING-STORAGE SECTION.
+                   01  WS-ACTIVE-TOTAL       PIC 9(5).
+                   PROCEDURE DIVISION.
+                   1000-MAIN.
+                       ADD 1 TO WS-ACTIVE-TOTAL.
+                       GOBACK.
+            """;
+
+        const string java = """
+            public class SelfcontService {
+                private int wsActiveTotal;
+                void main() { wsActiveTotal++; }
+            }
+            """;
+
+        var result = ConversionParityValidator.Evaluate("SELFCONT.cbl", "SelfcontService.java", java, context, null);
+
+        var dataAxis = result.Axes.Single(a => a.Name == "dataFields");
+        dataAxis.Expected.Should().Be(2);
+        dataAxis.Excluded.Should().Be(0);
+        result.Gaps.Should().ContainSingle(g => g.Symbol == "WS-DECLARED-UNUSED");
+    }
+
+    [Fact]
+    public void Evaluate_WrapperProgramReferencingZeroCopybookFields_SetsDataFieldsCoverageNullAndRenormalizes()
+    {
+        var ctx = new RektContext { Program = "WRAPPER.cbl" };
+        ctx.Sections.Add(new RektSection { Name = "1000-DISPATCH" });
+        ctx.CallTargets.Add(new RektCallTarget { TargetProgram = "TARGETPGM" });
+        ctx.DataStructure.Add(new RektDataItem { Level = 5, Name = "CA-MOTOR-MAKE" });
+        ctx.DataStructure.Add(new RektDataItem { Level = 5, Name = "CA-HOUSE-VALUE" });
+        ctx.DataStructure.Add(new RektDataItem { Level = 5, Name = "CA-CLAIM-CAUSE" });
+
+        var context = new StructuralContext
+        {
+            Program = "WRAPPER.cbl",
+            Provenance = StructuralProvenance.RektNative,
+            Confidence = 0.95,
+            Context = ctx,
+            UnexpandedSource = """
+                       IDENTIFICATION DIVISION.
+                       PROGRAM-ID. WRAPPER.
+                       DATA DIVISION.
+                       WORKING-STORAGE SECTION.
+                       EXEC SQL INCLUDE LGCMAREA END-EXEC.
+                       PROCEDURE DIVISION.
+                       1000-DISPATCH.
+                           CALL 'TARGETPGM'.
+                           GOBACK.
+                """,
+        };
+
+        const string java = """
+            public class WrapperService {
+                void dispatch() { targetpgm(); }
+                void targetpgm() {}
+            }
+            """;
+
+        var result = ConversionParityValidator.Evaluate("WRAPPER.cbl", "WrapperService.java", java, context, null);
+
+        var dataAxis = result.Axes.Single(a => a.Name == "dataFields");
+        dataAxis.Expected.Should().Be(0);
+        dataAxis.Excluded.Should().Be(3);
+        dataAxis.Coverage.Should().BeNull();
+        dataAxis.Note.Should().Contain("unreferenced copybook fields");
+        result.Score.Should().Be(1.0);
+        result.EvidenceNotes.Should().ContainSingle()
+            .Which.Should().Contain("3 unreferenced copybook data field(s) excluded");
+    }
+
+    [Fact]
+    public async Task StructuralContextProvider_LoadsUnexpandedProgramSourceForCopybookFieldFiltering()
+    {
+        var root = Path.Combine(AppContext.BaseDirectory, "test-artifacts", $"copybook-parity-{Guid.NewGuid():N}");
+        try
+        {
+            var cblDir = Path.Combine(root, "source", "cbl");
+            var rektDir = Path.Combine(root, "output", "rekt");
+            Directory.CreateDirectory(cblDir);
+            Directory.CreateDirectory(rektDir);
+
+            await File.WriteAllTextAsync(Path.Combine(cblDir, "lgacvs01.cbl"), """
+                       IDENTIFICATION DIVISION.
+                       PROGRAM-ID. LGACVS01.
+                       DATA DIVISION.
+                       WORKING-STORAGE SECTION.
+                       01  WS-RESP               PIC S9(8) COMP.
+                       LINKAGE SECTION.
+                       01  DFHCOMMAREA.
+                         COPY LGCMAREA.
+                       PROCEDURE DIVISION.
+                       MAINLINE SECTION.
+                           MOVE '80' TO CA-RETURN-CODE.
+                           GOBACK.
+                """);
+
+            var reportDir = Path.Combine(rektDir, "cbl", "lgacvs01.cbl.report");
+            Directory.CreateDirectory(Path.Combine(reportDir, "flow_ast"));
+            Directory.CreateDirectory(Path.Combine(reportDir, "data_structures"));
+
+            await File.WriteAllTextAsync(Path.Combine(reportDir, "flow_ast", "flow-ast-lgacvs01.cbl.json"), """
+                {
+                  "nodeType": "SECTION",
+                  "name": "MAINLINE"
+                }
+                """);
+
+            await File.WriteAllTextAsync(Path.Combine(reportDir, "data_structures", "lgacvs01.cbl-data.json"), """
+                [
+                  { "level": 1, "name": "WS-RESP", "sourceSection": "WORKING_STORAGE" },
+                  {
+                    "level": 1,
+                    "name": "DFHCOMMAREA",
+                    "sourceSection": "LINKAGE",
+                    "children": [
+                      { "level": 3, "name": "CA-RETURN-CODE", "sourceSection": "LINKAGE" },
+                      { "level": 3, "name": "CA-MOTOR-MAKE", "sourceSection": "LINKAGE" },
+                      { "level": 3, "name": "CA-ENDOW-FUND", "sourceSection": "LINKAGE" }
+                    ]
+                  }
+                ]
+                """);
+
+            var provider = new StructuralContextProvider(root, "source", fallbackToAi: false);
+            var structuralContext = await provider.GetAsync("cbl/lgacvs01.cbl");
+            var byBasename = await provider.GetAsync("lgacvs01.cbl");
+
+            structuralContext.UnexpandedSource.Should().NotBeNullOrWhiteSpace();
+            byBasename.UnexpandedSource.Should().Be(structuralContext.UnexpandedSource);
+
+            Directory.CreateDirectory(Path.Combine(root, "source", "billing"));
+            Directory.CreateDirectory(Path.Combine(root, "source", "claims"));
+            await File.WriteAllTextAsync(Path.Combine(root, "source", "billing", "dup.cbl"), "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DUP.");
+            await File.WriteAllTextAsync(Path.Combine(root, "source", "claims", "dup.cbl"), "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DUP.");
+            var providerWithDupes = new StructuralContextProvider(root, "source", fallbackToAi: false);
+            (await providerWithDupes.GetAsync("dup.cbl")).UnexpandedSource.Should().BeNull();
+            (await providerWithDupes.GetAsync("billing/dup.cbl")).UnexpandedSource.Should().NotBeNullOrWhiteSpace();
+
+            const string java = """
+                public class Lgacvs01Service {
+                    private int wsResp;
+                    public void mainline(Lgcmarea dfhcommarea) {
+                        dfhcommarea.setCaReturnCode(80);
+                    }
+                }
+                """;
+
+            var result = ConversionParityValidator.Evaluate(
+                "cbl/lgacvs01.cbl", "Lgacvs01Service.java", java, structuralContext, null);
+
+            var dataAxis = result.Axes.Single(a => a.Name == "dataFields");
+            dataAxis.Expected.Should().Be(3);
+            dataAxis.MatchedInCode.Should().Be(3);
+            dataAxis.Excluded.Should().Be(2);
+            result.Score.Should().Be(1.0);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static StructuralContext BuildSharedCommareaProgramContext(
+        int unreferencedCount,
+        IEnumerable<string>? extraCopybookFields = null)
+    {
+        var ctx = new RektContext { Program = "genapp/cbl/lgacvs01.cbl" };
+        ctx.Sections.Add(new RektSection
+        {
+            Name = "MAINLINE",
+            Paragraphs = { new RektParagraph { Name = "WRITE-ERROR-MESSAGE" } },
+        });
+        ctx.CallTargets.Add(new RektCallTarget { TargetProgram = "LGSTSQ" });
+
+        ctx.DataStructure.Add(new RektDataItem { Level = 1, Name = "WS-RESP", SourceSection = "WORKING_STORAGE" });
+        ctx.DataStructure.Add(new RektDataItem { Level = 1, Name = "WS-CUSTOMER-LEN", SourceSection = "WORKING_STORAGE" });
+
+        var commarea = new RektDataItem
+        {
+            Level = 1,
+            Name = "DFHCOMMAREA",
+            SourceSection = "LINKAGE",
+            Children =
+            {
+                new RektDataItem { Level = 3, Name = "CA-CUSTOMER-NUM", SourceSection = "LINKAGE" },
+                new RektDataItem { Level = 3, Name = "CA-RETURN-CODE", SourceSection = "LINKAGE" },
+            },
+        };
+
+        for (var i = 1; i <= unreferencedCount; i++)
+        {
+            commarea.Children.Add(new RektDataItem
+            {
+                Level = 5,
+                Name = $"CA-POLICY-UNUSED-{i:D2}",
+                SourceSection = "LINKAGE",
+            });
+        }
+
+        if (extraCopybookFields is not null)
+        {
+            foreach (var field in extraCopybookFields)
+            {
+                commarea.Children.Add(new RektDataItem
+                {
+                    Level = 5,
+                    Name = field,
+                    SourceSection = "LINKAGE",
+                });
+            }
+        }
+
+        ctx.DataStructure.Add(commarea);
+
+        return new StructuralContext
+        {
+            Program = "genapp/cbl/lgacvs01.cbl",
+            Provenance = StructuralProvenance.RektNative,
+            Confidence = 0.95,
+            Context = ctx,
+            UnexpandedSource = """
+                       IDENTIFICATION DIVISION.
+                       PROGRAM-ID. LGACVS01.
+                       DATA DIVISION.
+                       WORKING-STORAGE SECTION.
+                       01  WS-RESP               PIC S9(8) COMP.
+                       01  WS-CUSTOMER-LEN       PIC S9(4) COMP.
+                       LINKAGE SECTION.
+                       01  DFHCOMMAREA.
+                         COPY LGCMAREA.
+                       PROCEDURE DIVISION.
+                       MAINLINE SECTION.
+                           EXEC CICS WRITE FILE('KSDSCUST')
+                                     FROM(CA-CUSTOMER-NUM)
+                                     LENGTH(WS-CUSTOMER-LEN)
+                                     RIDFLD(CA-CUSTOMER-NUM)
+                                     RESP(WS-RESP)
+                           END-EXEC.
+                           IF WS-RESP NOT = 0
+                             MOVE '80' TO CA-RETURN-CODE
+                             PERFORM WRITE-ERROR-MESSAGE
+                           END-IF.
+                           CALL 'LGSTSQ' USING DFHCOMMAREA.
+                           GOBACK.
+                       WRITE-ERROR-MESSAGE.
+                           EXIT.
+                """,
+        };
+    }
 }

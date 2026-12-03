@@ -54,20 +54,32 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         Path.Combine(factsDirectory, SourcePathHelper.ToOsRelativePath(relativePath) + ".report",
             "dependency-evidence.json");
 
-    public static DependencyEvidence? LoadEvidence(string factsDirectory, string relativePath)
+    public static DependencyEvidence? LoadRawEvidence(string factsDirectory, string relativePath)
     {
         var path = GetEvidencePath(factsDirectory, relativePath);
+        if (VerificationCache.Current is { } cache)
+            return cache.GetOrAddRawEvidence(path, static p => File.Exists(p)
+                ? JsonSerializer.Deserialize<DependencyEvidence>(File.ReadAllText(p))
+                : null);
         return File.Exists(path)
             ? JsonSerializer.Deserialize<DependencyEvidence>(File.ReadAllText(path))
             : null;
     }
 
-    /// <summary>
-    /// Name-based selection can carry same-named copybooks the parser never resolved, such as another
-    /// estate's copy or a stale generated map. A copybook is dropped only when no selected program binds
-    /// its exact path and a selected program binds that name to a different exact path; every other
-    /// unbound copybook stays selected so the gate still rejects it. The gate verifies the bound path.
-    /// </summary>
+    public static DependencyEvidence? LoadEvidence(string factsDirectory, string relativePath, string? sourceRoot = null)
+    {
+        if (VerificationCache.Current is { } cache)
+            return cache.GetOrAddResolvedEvidence(factsDirectory, relativePath, sourceRoot, () =>
+            {
+                var cachedRaw = LoadRawEvidence(factsDirectory, relativePath);
+                return cachedRaw is null ? null : DependencyEvidencePaths.Resolve(cachedRaw, factsDirectory, relativePath, sourceRoot);
+            });
+        var raw = LoadRawEvidence(factsDirectory, relativePath);
+        return raw is null ? null : DependencyEvidencePaths.Resolve(raw, factsDirectory, relativePath, sourceRoot);
+    }
+
+    // Name-based selection can carry same-named copybooks the parser never resolved, such as another
+    // estate's copy or a stale generated map; unbound copybooks stay selected so the gate rejects them.
     public List<CobolFile> ExcludeSupersededCopybooks(
         IReadOnlyList<CobolFile> files, string sourceRoot, ICollection<string>? excluded = null)
     {
@@ -76,7 +88,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         {
             try
             {
-                if (LoadEvidence(factsDirectory, Identity(program, sourceRoot)) is { } evidence)
+                if (LoadEvidence(factsDirectory, Identity(program, sourceRoot), sourceRoot) is { } evidence)
                     bound.AddRange(evidence.Definitions.Where(definition => definition.Kind is "COPY" or "PLATFORM_INPUT"));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -104,10 +116,16 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         IReadOnlyList<CobolFile> files, string sourceRoot, DependencyMap? reusedMap = null) =>
         RequireVerified(files, sourceRoot, reusedMap, ProgramSourceCatalog.FromStagingDirectory(sourceRoot));
 
+    // accept lets assisted mode pass issues the planner recorded as explicit assumptions; accepted issues do
+    // not stop the remaining checks, so a hidden hard block still surfaces. Null keeps strict behaviour.
     internal DependencyMap RequireVerified(
-        IReadOnlyList<CobolFile> files, string sourceRoot, DependencyMap? reusedMap, ProgramSourceCatalog catalog)
+        IReadOnlyList<CobolFile> files, string sourceRoot, DependencyMap? reusedMap, ProgramSourceCatalog catalog,
+        Func<string, bool>? accept = null, ICollection<string>? accepted = null)
     {
+        using var scope = VerificationCache.EnsureScope();
+        accept ??= AssistedConversionScope.Accepts;
         var issues = new List<string>();
+        bool Rejected(int from) => issues.Skip(from).Any(issue => accept is null || !accept(issue));
         var map = new DependencyMap();
         var copyContexts = new List<(string Program, DependencyDefinition Definition)>();
         foreach (var file in files.Where(file => SourceTypeRegistry.IsCobolProgram(file.FileName)))
@@ -115,7 +133,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             var identity = Identity(file, sourceRoot);
             try
             {
-                var evidence = LoadEvidence(factsDirectory, identity);
+                var evidence = LoadEvidence(factsDirectory, identity, sourceRoot);
                 if (evidence is null)
                 {
                     issues.Add($"{identity}: missing dependency-evidence.json; legacy High confidence is not dependency coverage.");
@@ -124,9 +142,16 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
 
                 var startIssues = issues.Count;
                 Validate(evidence, identity, file.FilePath, issues);
-                if (issues.Count != startIssues) continue;
+                if (Rejected(startIssues)) continue;
 
-                var tree = ReadExportTree(evidence.ExportPath, identity, requireIdentity: true);
+                using var producer = NativeProducer.Use(NativeProducer.OfEvidence(evidence.Producer)!);
+                // With an accept hook, export diagnostics become issues (classified like the evidence's own)
+                // instead of stopping every later check for this program.
+                var exportDiagnostics = accept is null ? null : new List<string>();
+                var tree = ReadExportTree(evidence.ExportPath, identity, requireIdentity: true, exportDiagnostics);
+                foreach (var diagnostic in (exportDiagnostics ?? []).Distinct(StringComparer.Ordinal))
+                    if (!evidence.UnresolvedDiagnostics.Contains("native:" + diagnostic, StringComparer.Ordinal))
+                        issues.Add($"{identity}: unresolved dependency: native:{diagnostic}");
                 var export = tree.Direct;
                 FindContradictions(file.FilePath, identity, export,
                     tree.RuntimeRequirements.Where(requirement => requirement.Program == identity).ToArray(), issues);
@@ -157,7 +182,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                             && SameTarget(definition.Name, edge.Name)))
                         issues.Add($"{identity}: resolved {definition.Kind} {definition.Name} is absent from the bound parser export.");
                 }
-                if (issues.Count == startIssues)
+                if (!Rejected(startIssues))
                 {
                     copyContexts.AddRange(evidence.Definitions.Where(definition => definition.Kind == "COPY")
                         .Select(definition => (identity, definition)));
@@ -194,6 +219,13 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 || !CopyUsage(map).SequenceEqual(CopyUsage(reusedMap), StringComparer.OrdinalIgnoreCase)
                 || !RuntimeRequirements(map).SequenceEqual(RuntimeRequirements(reusedMap), StringComparer.Ordinal))
                 issues.Add("Reused dependency map differs from the current hash-verified parser export; regenerate the map.");
+        }
+        if (accept is not null)
+        {
+            var assumed = issues.Where(accept).ToList();
+            foreach (var issue in assumed) accepted?.Add(issue);
+            issues.RemoveAll(issue => accept(issue));
+            map.EvidenceDiagnostics.AddRange(assumed.Select(issue => "Accepted as an explicit assumption: " + issue));
         }
         if (issues.Count > 0)
             throw new InvalidDataException("Required REKT dependency evidence rejected before model conversion:\n- "
@@ -244,11 +276,11 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
     private void Validate(DependencyEvidence evidence, string identity, string sourcePath, List<string> issues)
     {
         void Issue(string message) => issues.Add($"{identity}: {message}");
-        if (evidence.SchemaVersion != 1 || evidence.Producer != "cobol-rekt/dependency")
+        if (evidence.SchemaVersion != 1 || NativeProducer.OfEvidence(evidence.Producer) is null)
             Issue("unsupported dependency evidence schema or producer.");
         if (!string.Equals(evidence.RelativePath, identity, StringComparison.Ordinal)
             || !Path.IsPathFullyQualified(evidence.OriginalSourcePath)
-            || Path.GetFullPath(evidence.OriginalSourcePath) != Path.GetFullPath(sourcePath))
+            || !SameLocalFile(evidence.OriginalSourcePath, sourcePath))
             Issue("source-relative identity or original source path mismatch.");
         CheckHash(sourcePath, evidence.OriginalSourceSha256, "original source", Issue);
         if (evidence.ExportExitCode != 0) Issue("dependency exporter did not complete successfully.");
@@ -288,21 +320,37 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             Issue("original source contains generated placeholder/stub evidence.");
     }
 
+    private static bool SameLocalFile(string left, string right)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), comparison)) return true;
+        return File.Exists(left) && File.Exists(right)
+            && string.Equals(PyCompat.Resolve(left), PyCompat.Resolve(right), comparison);
+    }
+
     private void ValidateFacts(
         string identity, DependencyEvidence evidence, IReadOnlyList<(string Kind, string Name)> export,
         string sourceRoot, ProgramSourceCatalog catalog, List<string> issues)
     {
         var facts = ProgramFactsArtifactLocator.TryLoad(factsDirectory, identity, () => factsFiles.Value);
         if (facts is null) return; // A verified disk dependency export does not require a facts projection.
-        var snapshot = facts.DependencyEvidence;
+        var snapshot = facts.DependencyEvidence is null
+            ? null
+            : DependencyEvidencePaths.Resolve(facts.DependencyEvidence, factsDirectory, identity, sourceRoot);
         if (snapshot is null || snapshot.RelativePath != identity
-            || snapshot.OriginalSourcePath != evidence.OriginalSourcePath
+            || !SameLocalFile(snapshot.OriginalSourcePath, evidence.OriginalSourcePath)
             || snapshot.OriginalSourceSha256 != evidence.OriginalSourceSha256
-            || snapshot.ExportPath != evidence.ExportPath || snapshot.ExportSha256 != evidence.ExportSha256
-            || snapshot.PlaceholderContaminated != false || snapshot.UnresolvedDiagnostics.Count > 0
-            || RequiredKinds.Any(kind => !snapshot.Coverage.TryGetValue(kind, out var status) || status != "complete")
+            || !SameLocalFile(snapshot.ExportPath, evidence.ExportPath) || snapshot.ExportSha256 != evidence.ExportSha256
+            || snapshot.PlaceholderContaminated != false
             || !DefinitionKeys(snapshot).SequenceEqual(DefinitionKeys(evidence), StringComparer.OrdinalIgnoreCase))
             issues.Add($"{identity}: existing program facts are stale or lack matching dependency evidence; regenerate facts from the current verified inputs.");
+        else if (!snapshot.UnresolvedDiagnostics.SequenceEqual(evidence.UnresolvedDiagnostics, StringComparer.Ordinal)
+            || RequiredKinds.Any(kind => snapshot.Coverage.GetValueOrDefault(kind) != evidence.Coverage.GetValueOrDefault(kind)))
+            issues.Add($"{identity}: existing program facts are stale or lack matching dependency evidence; regenerate facts from the current verified inputs.");
+        // Facts that faithfully copy the evidence's own gaps are not stale; the gaps are judged on the evidence.
+        else if (snapshot.UnresolvedDiagnostics.Count > 0
+            || RequiredKinds.Any(kind => !snapshot.Coverage.TryGetValue(kind, out var status) || status != "complete"))
+            issues.Add($"{identity}: existing program facts carry the same unresolved dependency gaps as the evidence.");
         var copies = export.Where(edge => edge.Kind == "COPY").Select(edge => edge.Name);
         var calls = export.Where(edge => edge.Kind == "CALL")
             .Select(edge => ResolveCallTarget(edge.Name, evidence, sourceRoot, catalog));
@@ -340,23 +388,41 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         Values(evidence.Definitions.Select(definition =>
             $"{definition.Kind}\0{definition.Name}\0{definition.Path}\0{definition.Sha256}"));
 
+    internal static string ComputeSha256Hex(string path) =>
+        VerificationCache.Current is { } cache
+            ? cache.FileHashAndPlaceholder(path).Hash
+            : Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+
+    internal static byte[] ReadBytesCached(string path) =>
+        VerificationCache.Current is { } cache
+            ? cache.ReadAllBytes(path)
+            : File.ReadAllBytes(path);
+
+    internal static JsonElement ParseJsonRoot(string path)
+    {
+        if (VerificationCache.Current is { } cache) return cache.ParseJsonRoot(path);
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        return document.RootElement.Clone();
+    }
+
     private static void CheckHash(string path, string? expected, string label, Action<string> issue)
     {
         if (expected is null || expected.Length != 64 || !expected.All(Uri.IsHexDigit) || !File.Exists(path)
-            || !string.Equals(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))),
-                expected, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(ComputeSha256Hex(path), expected, StringComparison.OrdinalIgnoreCase))
             issue($"{label} missing or SHA256 mismatch (stale/unbound evidence): {path}");
     }
 
-    internal static bool IsPlaceholder(string path)
-    {
-        var text = File.ReadAllText(path);
-        return text.Contains("AUTO-GENERATED STUB", StringComparison.OrdinalIgnoreCase)
+    internal static bool IsPlaceholder(string path) =>
+        VerificationCache.Current is { } cache
+            ? cache.FileHashAndPlaceholder(path).Placeholder
+            : ContainsPlaceholderText(File.ReadAllText(path), path);
+
+    internal static bool ContainsPlaceholderText(string text, string path) =>
+        text.Contains("AUTO-GENERATED STUB", StringComparison.OrdinalIgnoreCase)
             || Regex.IsMatch(text, @"^\s*(?:\d{6}\s*)?(?:01|77)\s+[\w-]+-STUB\b",
                 RegexOptions.IgnoreCase | RegexOptions.Multiline)
             || text.Contains(".stubcache", StringComparison.OrdinalIgnoreCase)
             || path.Contains(".stubcache", StringComparison.OrdinalIgnoreCase);
-    }
 
     private static bool IsWithin(string path, string root)
     {
@@ -392,7 +458,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         IReadOnlyList<RuntimeImplementationRequirement> runtimeRequirements, List<string> issues)
     {
         // A positive source match can disprove an export. A negative match never proves coverage.
-        var lines = File.ReadAllLines(sourcePath);
+        var lines = VerificationCache.Current is { } cache ? cache.ReadAllLinesUtf8(sourcePath) : File.ReadAllLines(sourcePath);
         var tokens = ContradictionTokens(lines);
         if (lines.Any(line => line.Length > 7 && line.Take(6).All(character => character is ' ' or >= '0' and <= '9')
                 && line[6] is 'D' or 'd' && line[7] == ' ')
@@ -579,7 +645,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             var kind = node.TryGetProperty("dependencyKind", out var kindNode)
                 ? kindNode.ValueKind == JsonValueKind.String ? kindNode.GetString() : null
                 : Path.GetExtension(name).ToLowerInvariant() is ".cpy" or ".cpb" ? "COPY" : "CALL";
-            if (kind is "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN") kind = "CALL";
+            if (kind is "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN" or "IDMS_TRANSFER") kind = "CALL";
             if (kind is not ("COPY" or "CALL")
                 || kind == "CALL" && target.TryGetProperty("programReferenceType", out var referenceType)
                 && referenceType.ToString().Contains("DYNAMIC", StringComparison.OrdinalIgnoreCase))
@@ -595,20 +661,23 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         IReadOnlyList<RuntimeImplementationRequirement> RuntimeRequirements,
         IReadOnlyList<JsonElement> DerivedInputs);
 
-    private static ExportTree ReadExportTree(string path, string identity, bool requireIdentity)
+    private static ExportTree ReadExportTree(string path, string identity, bool requireIdentity, List<string>? diagnosticSink = null)
     {
-        using var document = JsonDocument.Parse(File.ReadAllText(path));
-        if (requireIdentity && (!document.RootElement.TryGetProperty("callTarget", out var rootTarget)
+        var rootElement = ParseJsonRoot(path);
+        if (requireIdentity && (!rootElement.TryGetProperty("callTarget", out var rootTarget)
             || !rootTarget.TryGetProperty("name", out var rootName)
             || rootName.ValueKind != JsonValueKind.String
             || !(string.Equals(rootName.GetString(), Path.GetFileName(identity), StringComparison.OrdinalIgnoreCase)
                 || string.Equals(rootName.GetString(), identity, StringComparison.Ordinal))))
             throw new InvalidDataException($"{identity}: dependency export source identity mismatch.");
+        if (requireIdentity && NativeProducer.Of(rootElement) != NativeProducer.Current)
+            throw new InvalidDataException($"{identity}: dependency export producer does not match the evidence producer " +
+                $"{NativeProducer.Current}.");
         var direct = new List<(string Kind, string Name)>();
         var supporting = new List<(string Kind, string Name)>();
         var runtimeRequirements = new List<RuntimeImplementationRequirement>();
         var derivedInputs = new List<JsonElement>();
-        Visit(document.RootElement, depth: 0, identity);
+        Visit(rootElement, depth: 0, identity);
         return new ExportTree(direct.Distinct().ToList(), supporting.Distinct().ToList(),
             runtimeRequirements, derivedInputs);
 
@@ -619,7 +688,11 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 throw new InvalidDataException("unrecognized dependency export node.");
             if (node.TryGetProperty("dependencyDiagnostics", out var diagnostics)
                 && (diagnostics.ValueKind != JsonValueKind.Array || diagnostics.GetArrayLength() > 0))
-                throw new InvalidDataException($"unresolved parser dependency diagnostics at depth {depth}: {diagnostics}");
+            {
+                if (diagnosticSink is null || diagnostics.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException($"unresolved parser dependency diagnostics at depth {depth}: {diagnostics}");
+                diagnosticSink.AddRange(diagnostics.EnumerateArray().Select(d => d.ToString()));
+            }
             if (node.TryGetProperty("dependencyDerivedInputs", out var derived))
             {
                 if (derived.ValueKind != JsonValueKind.Array)
@@ -656,15 +729,14 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                         || !statement.TryGetProperty("sourceText", out var text)
                         || text.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(text.GetString())
                         || !statement.TryGetProperty("syntax", out var syntax)
-                        || !ValidSyntax(syntax) || !syntax.TryGetProperty("rule", out var syntaxRule)
-                        || syntaxRule.GetString() != grammar.GetString()
+                        || !ValidSyntax(syntax) || NativeProducer.NodeName(syntax) is not { } syntaxRule
+                        || syntaxRule != grammar.GetString()
                         || kind.GetString() == "EXEC_SQL"
                         && (!statement.TryGetProperty("semanticStatus", out var semanticStatus)
                             || semanticStatus.ValueKind != JsonValueKind.String || semanticStatus.GetString() != "complete"
                             || !statement.TryGetProperty("semanticSyntax", out var semanticSyntax)
                             || !ValidSyntax(semanticSyntax)
-                            || !semanticSyntax.TryGetProperty("rule", out var semanticRule)
-                            || semanticRule.GetString() != "StartSqlRuleContext"))
+                            || !NativeProducer.IsRule(semanticSyntax, "StartSqlRuleContext")))
                         throw new InvalidDataException("native dialect statement lacks complete parsed syntax/bindings.");
                     runtimeRequirements.Add(new(program, kind.GetString()!, operation.GetString()!, statement.Clone()));
                 }
@@ -678,10 +750,10 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 var kind = node.TryGetProperty("dependencyKind", out var kindNode)
                     ? kindNode.GetString()
                     : Path.GetExtension(name).ToLowerInvariant() is ".cpy" or ".cpb" ? "COPY" : "CALL";
-                if (kind is not ("COPY" or "CALL" or "EXTERNAL_CONTROL" or "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN" or "PLATFORM_COPY"))
+                if (kind is not ("COPY" or "CALL" or "EXTERNAL_CONTROL" or "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN" or "IDMS_TRANSFER" or "PLATFORM_COPY"))
                     throw new InvalidDataException($"unsupported explicit dependency kind {kind} for {name}.");
                 if (target.TryGetProperty("programReferenceType", out var referenceType)
-                    && kind is "CALL" or "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN"
+                    && kind is "CALL" or "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN" or "IDMS_TRANSFER"
                     && referenceType.ToString().Contains("DYNAMIC", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException($"unresolved dynamic CALL {name}; no target was invented.");
                 if (kind == "EXTERNAL_RUNTIME")
@@ -704,7 +776,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                     runtimeRequirements.Add(ReadPlatformCopy(node, owner, name));
                 if (kind is not ("EXTERNAL_CONTROL" or "PLATFORM_COPY"))
                 {
-                    var edgeKind = kind is "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN" ? "CALL" : kind;
+                    var edgeKind = kind is "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN" or "IDMS_TRANSFER" ? "CALL" : kind;
                     supporting.Add((edgeKind, name));
                     if (depth == 1) direct.Add((edgeKind, name));
                 }
@@ -726,6 +798,8 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         if (syntax.ValueKind != JsonValueKind.Object) return false;
         if (syntax.TryGetProperty("token", out var token))
             return token.ValueKind == JsonValueKind.String && syntax.EnumerateObject().Count() == 1;
+        if (NativeProducer.IsStarforge)
+            return NativeProducer.IsStarforgeNode(syntax) && syntax.GetProperty("children").EnumerateArray().All(ValidSyntax);
         return syntax.TryGetProperty("rule", out var rule) && rule.ValueKind == JsonValueKind.String
             && syntax.TryGetProperty("children", out var children) && children.ValueKind == JsonValueKind.Array
             && children.EnumerateArray().All(ValidSyntax);
@@ -745,7 +819,9 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         // IBM CICS runs COBOL under Language Environment with LANGUAGE(COBOL) or a blank LANGUAGE.
         return names.Length == 2
             || names.Length == 3 && Text(attributes, "dynamicProvenance") == "cics-default"
-            || names.Length == 3 && Text(attributes, "languageProvenance") == "cics-blank-language-environment";
+            || names.Length == 3 && Text(attributes, "languageProvenance") == "cics-blank-language-environment"
+            || names.Length == 4 && Text(attributes, "dynamicProvenance") == "cics-default"
+                && Text(attributes, "languageProvenance") == "cics-blank-language-environment";
     }
 
     private static void ValidateBmsLayouts(string identity, DependencyEvidence evidence,
@@ -767,8 +843,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 issues.Add($"{identity}: BMS {source.Name} lacks one grounded symbolic layout and COPY.");
                 continue;
             }
-            using var document = JsonDocument.Parse(File.ReadAllText(layouts[0].Path));
-            var proof = document.RootElement;
+            var proof = ParseJsonRoot(layouts[0].Path);
             if (proof.ValueKind != JsonValueKind.Object
                 || !proof.TryGetProperty("schemaVersion", out var version) || version.ValueKind != JsonValueKind.Number
                 || !version.TryGetInt32(out var number) || number != 1
@@ -839,8 +914,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
             foreach (var transaction in transactions)
             {
                 if (!transaction.TryGetProperty("attributes", out var attributes)
-                    || Text(attributes, "dynamic") != "NO" || Text(attributes, "routable") != "NO"
-                    || Text(attributes, "status") != "ENABLED"
+                    || !RektEvidence.CicsTransactionAttributesValid(JsonNode.Parse(attributes.GetRawText()))
                     || !Bound(transaction, "CICS_TRANSACTION")
                     || !transaction.TryGetProperty("programBinding", out var program)
                     || Text(program, "kind") != "CICS_PROGRAM"
@@ -850,11 +924,11 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                     || !continuation && !tree.Supporting.Any(edge => edge.Kind == "CALL"
                         && SameTarget(edge.Name, Text(program, "name") ?? ""))
                     || Text(program, "programSourcePath") is not { } programSourcePath
-                    || !Path.IsPathFullyQualified(programSourcePath)
+                    || !DependencyEvidencePaths.IsAnyPlatformAbsolute(programSourcePath)
                     || !evidence.Definitions.Any(definition => definition.Kind == (continuation ? "CICS_CONTINUATION" : "CALL")
                         && SameTarget(definition.Name, Text(program, "name") ?? "")
                         && definition.Sha256 == Text(program, "programSourceSha256")
-                        && Path.GetFileName(definition.Path) == Path.GetFileName(programSourcePath)
+                        && DependencyEvidencePaths.FileName(definition.Path) == DependencyEvidencePaths.FileName(programSourcePath)
                         && IsWithin(definition.Path, sourceRoot))
                     || !transaction.TryGetProperty("targetResolution", out var resolution)
                     || !continuation && Text(resolution, "kind") is not ("literal" or "bounded-varying-string")
@@ -888,12 +962,14 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
 
         bool Bound(JsonElement binding, string kind) =>
             !string.IsNullOrWhiteSpace(Text(binding, "sourcePath"))
-            && Path.IsPathFullyQualified(Text(binding, "sourcePath")!)
+            && DependencyEvidencePaths.IsAnyPlatformAbsolute(Text(binding, "sourcePath"))
             && evidence.Definitions.Any(definition => definition.Kind == kind
                 && definition.Name == Text(binding, "name") && definition.Sha256 == Text(binding, "sourceSha256")
                 && IsWithin(definition.Path, sourceRoot)
-                && Path.GetFileName(definition.Path) == Path.GetFileName(Text(binding, "sourcePath")));
+                && DependencyEvidencePaths.FileName(definition.Path) == DependencyEvidencePaths.FileName(Text(binding, "sourcePath")));
     }
+
+    private enum ProfileSection { RuntimeContract, SqlSchema, SuppliedTdQueue }
 
     private static void ValidateProfiles(string identity, DependencyEvidence evidence,
         IReadOnlyList<RuntimeImplementationRequirement> requirements, string sourceRoot, List<string> issues)
@@ -902,7 +978,7 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
         {
             if (requirement.Kind == "EXTERNAL_RUNTIME")
             {
-                Validate(requirement.Evidence, "RUNTIME_CONTRACT", requirement.Operation, runtime: true);
+                Validate(requirement.Evidence, "RUNTIME_CONTRACT", requirement.Operation, ProfileSection.RuntimeContract);
                 if (requirement.Evidence.TryGetProperty("definition", out var routine)
                     && Text(routine, "kind") == "estate-assembler-routine")
                 {
@@ -916,13 +992,27 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                         issues.Add($"{identity}: assembler routine {requirement.Operation} is not a closed hash-bound estate source: {problem ?? "missing ASSEMBLER_SOURCE evidence"}.");
                 }
             }
+            else if (requirement.Kind == "EXEC_CICS"
+                     && requirement.Evidence.TryGetProperty("resourceBindings", out var cicsBindings)
+                     && cicsBindings.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var binding in cicsBindings.EnumerateArray().Where(binding => Text(binding, "definitionScope") == "cics-supplied"))
+                {
+                    if (Text(binding, "kind") != "CICS_TDQUEUE" || Text(binding, "name") is not { } queue
+                        || !binding.TryGetProperty("definition", out var supplied)
+                        || !RektEvidence.CicsSuppliedTdQueueValid(queue, JsonNode.Parse(supplied.GetRawText())))
+                        issues.Add($"{identity}: CICS-supplied TD queue {Text(binding, "name")} is not a documented IBM queue.");
+                    else
+                        Validate(binding, "CICS_TDQUEUE", queue, ProfileSection.SuppliedTdQueue);
+                }
+            }
             else if (requirement.Kind == "EXEC_SQL"
                      && requirement.Evidence.TryGetProperty("resourceBindings", out var bindings)
                      && bindings.ValueKind == JsonValueKind.Array)
                 foreach (var binding in bindings.EnumerateArray())
                 {
                     if (binding.TryGetProperty("qualification", out var qualification))
-                        Validate(qualification, "ANALYSIS_PROFILE", Text(qualification, "profileName"), runtime: false);
+                        Validate(qualification, "ANALYSIS_PROFILE", Text(qualification, "profileName"), ProfileSection.SqlSchema);
                     if (Text(binding, "definitionScope") != "explicit-sql-catalog") continue;
                     var declarations = evidence.Definitions.Where(definition => definition.Kind == "SQL_DECLARATION"
                         && definition.Name == Text(binding, "name")
@@ -930,16 +1020,16 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                         && IsWithin(definition.Path, sourceRoot)).ToArray();
                     if (Text(binding, "kind") != "SQL_RELATION" || declarations.Length != 1
                         || string.IsNullOrWhiteSpace(Text(binding, "sourcePath"))
-                        || !Path.IsPathFullyQualified(Text(binding, "sourcePath")!)
+                        || !DependencyEvidencePaths.IsAnyPlatformAbsolute(Text(binding, "sourcePath"))
                         || declarations.Length == 1
-                        && Path.GetFileName(declarations[0].Path) != Path.GetFileName(Text(binding, "sourcePath"))
+                        && DependencyEvidencePaths.FileName(declarations[0].Path) != DependencyEvidencePaths.FileName(Text(binding, "sourcePath"))
                         || !binding.TryGetProperty("definitionSyntax", out var declarationSyntax)
-                        || Text(declarationSyntax, "rule") != "Dbs_declare_tableContext")
+                        || !NativeProducer.IsRule(declarationSyntax, "Dbs_declare_tableContext"))
                         issues.Add($"{identity}: SQL declaration {Text(binding, "name")} lacks a hash-bound source catalog.");
                 }
         }
 
-        void Validate(JsonElement binding, string kind, string? name, bool runtime)
+        void Validate(JsonElement binding, string kind, string? name, ProfileSection section)
         {
             var definitions = evidence.Definitions.Where(definition => definition.Kind == kind
                 && definition.Name == name && definition.Sha256 == Text(binding, "sourceSha256")).ToArray();
@@ -949,14 +1039,14 @@ public sealed partial class DependencyEvidenceGate(string factsDirectory)
                 issues.Add($"{identity}: {kind} {name} lacks a hash-bound explicit target profile.");
                 return;
             }
-            using var document = JsonDocument.Parse(File.ReadAllText(definitions[0].Path));
-            var profile = document.RootElement;
+            var profile = ParseJsonRoot(definitions[0].Path);
             var valid = profile.TryGetProperty("schemaVersion", out var version)
                 && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var number) && number == 1
                 && Text(profile, "profileKind") == Text(binding, "profileKind")
                 && Text(profile, "profileName") == Text(binding, "profileName");
-            if (runtime)
-                valid = valid && profile.TryGetProperty("runtimeContracts", out var contracts)
+            if (section != ProfileSection.SqlSchema)
+                valid = valid && profile.TryGetProperty(section == ProfileSection.RuntimeContract ? "runtimeContracts" : "cicsSuppliedTdQueues",
+                        out var contracts)
                     && contracts.ValueKind == JsonValueKind.Object && contracts.TryGetProperty(name!, out var definition)
                     && binding.TryGetProperty("definition", out var exported) && JsonElement.DeepEquals(definition, exported);
             else

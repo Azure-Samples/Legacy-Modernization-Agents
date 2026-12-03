@@ -67,6 +67,11 @@ public class AppSettings
     public CompileGateSettings CompileGate { get; set; } = new CompileGateSettings();
 
     /// <summary>
+    /// Gets or sets how programs that fail conversion parity are repaired.
+    /// </summary>
+    public ParityRepairSettings ParityRepair { get; set; } = new ParityRepairSettings();
+
+    /// <summary>
     /// Gets or sets how jobs are generated from the JCL in the source: .NET jobs for C#, Spring Batch for Java.
     /// </summary>
     public JclJobsSettings JclJobs { get; set; } = new JclJobsSettings();
@@ -161,7 +166,9 @@ public class AISettings
 
     /// <summary>
     /// Optional: The estimated context window size of the model (e.g., 128000 for gpt-4o).
-    /// Used to intelligently configure chunking thresholds.
+    /// Used to intelligently configure chunking thresholds and as the input limit (prompt tokens; the
+    /// output is not counted) that decides whether a program is converted whole or in chunks (see
+    /// ContextWindowBudget). Use the provider's input limit when it publishes one.
     /// If not present, the system will auto-detect from ModelCapabilities.
     /// </summary>
     public int? ContextWindowSize { get; set; }
@@ -450,6 +457,35 @@ public class CompileGateSettings
 
     /// <summary>Remaining compiler errors listed in the migration report.</summary>
     public int MaxErrorsInReport { get; set; } = 50;
+}
+
+/// <summary>
+/// Controls the repair of programs that score below the conversion parity threshold.
+/// </summary>
+public class ParityRepairSettings
+{
+    /// <summary>Programs repaired at the same time; 1 repairs one at a time. Override: PARITY_REPAIR_MAX_PARALLEL.</summary>
+    public int MaxConcurrentRepairs { get; set; } = 4;
+
+    /// <summary>
+    /// Whole-file prompts at or above this estimated token count are replaced by a prompt holding
+    /// only the gaps and the code they refer to. Smaller programs keep the whole-file prompt.
+    /// Override: PARITY_REPAIR_FOCUS_MIN_TOKENS.
+    /// </summary>
+    public int FocusedPromptMinTokens { get; set; } = 15_000;
+
+    /// <summary>
+    /// Reasoning tier for parity repair calls: "low", "medium" or "high" use that tier of the model
+    /// profile (effort and output-token multiplier); "auto" picks it from source complexity like
+    /// other agents. Compile repair is not affected. Override: PARITY_REPAIR_REASONING_EFFORT.
+    /// </summary>
+    public string ReasoningEffort { get; set; } = "medium";
+
+    /// <summary>
+    /// Most batches one repair round sends for a program whose repair prompt does not fit the model;
+    /// gaps beyond them wait for the next round. Override: PARITY_REPAIR_MAX_BATCHES.
+    /// </summary>
+    public int MaxBatches { get; set; } = 6;
 }
 
 /// <summary>

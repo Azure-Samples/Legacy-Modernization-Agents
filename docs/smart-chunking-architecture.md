@@ -1,6 +1,6 @@
 # Smart Chunking & Token Strategy Architecture
 
-> **Last updated**: 2026-11-18  
+> **Last updated**: 2026-11-30  
 > This document describes the token management and smart chunking architecture used by the Legacy Modernization Agents to process COBOL source files for migration to Java/C#.
 
 ---
@@ -14,7 +14,7 @@ Large COBOL files (>3,000 lines or >150K characters) are automatically split at 
 >
 > | Step | What the framework does automatically | Default (`Config/appsettings.json` → `ChunkingSettings`) |
 > |---|---|---|
-> | **1. Decide** | Measures each file and chunks it only when it is too large for one request; smaller files go through whole | `AutoChunkLineThreshold` 3,000 lines · `AutoChunkCharThreshold` 150,000 chars |
+> | **1. Decide** | Measures each file and chunks it only when it is too large for one request; smaller files go through whole. A file under the thresholds is also chunked when its whole-program prompt would not fit the model's context budget (see below) | `AutoChunkLineThreshold` 3,000 lines · `AutoChunkCharThreshold` 150,000 chars · `AISettings.ContextWindowSize` |
 > | **2. Split on meaning** | Finds DIVISIONs, SECTIONs and paragraphs and cuts at the highest-level boundary that fits, so logic is never cut mid-paragraph | Priority DIVISION > SECTION > paragraph |
 > | **3. Bound each chunk** | Caps every chunk by both lines and estimated tokens | `MaxLinesPerChunk` 1,500 · `MaxTokensPerChunk` 28,000 |
 > | **4. Fall back safely** | If a single unit is still too large, it switches to line-based chunks with overlap so no statement loses its surroundings | `OverlapLines` 300 |
@@ -23,6 +23,19 @@ Large COBOL files (>3,000 lines or >150K characters) are automatically split at 
 > | **7. Pace and reassemble** | Converts different files in parallel within the TPM/RPM budget; one file's chunks run in order, each seeing the end of the previous chunk's output. Then reassembles them in order and checks for gaps, duplicates and syntax errors | `MaxParallelChunks` 6 |
 >
 > Run `./doctor.sh chunking-health` to see which files will be chunked. To tune, change the settings above; the split itself stays automatic.
+
+### Context budget routing
+
+The size thresholds do not see what a whole-program prompt adds to the source: the system prompt, analysis, business logic, REKT structural context and copybook contracts. A program under the thresholds can therefore still exceed what the model accepts. Routing also checks a context budget, which is the model's input limit minus a 10% margin for the token estimate:
+
+- **Input limit:** `AISettings.ContextWindowSize` (or `AZURE_OPENAI_CONTEXT_WINDOW_SIZE`) when set. Otherwise a limit the provider stated when it rejected a prompt (see below). Otherwise the family default from `ModelCapabilities`, which is 200,000 for gpt-5 and later, including gpt-6.x variants. The repo does not record a provider-published limit for those models, so 200,000 is a conservative default. The value is the input limit: the most prompt tokens the provider accepts, with the output not counted. When a provider publishes an input limit, set `ContextWindowSize` to it.
+- **Checks:** before conversion, a program whose source alone exceeds the budget goes to chunking. The whole-program converters check the fully assembled prompt again just before sending it. If it is over budget, the program is converted in chunks sized to fit and the prompt is never sent.
+- **Log:** each re-route writes one `📐 Context budget:` line with the program name and token counts, never source.
+- **When chunking cannot help:** if the shared context alone leaves no room for source, chunking is not possible. The program is sent whole as before, with a warning.
+- **Token estimate:** prompt sizes are estimated at 3.25 characters a token. Code-heavy prompts have short tokens: in one run a 950,281-character repair prompt was 292,525 tokens to the provider, and the old 3.5 estimate (~271.5k) let it be sent. Estimates are now about 8% higher. Only programs within 8% of the budget are routed differently, and they now go to chunking; normal-sized programs are unaffected. The rate limiter's `TokenHelper` estimate is unchanged.
+- **Prompts that cannot fit:** every model call checks its prompt before sending. Only a known limit can stop a call: a configured `ContextWindowSize` or a limit the provider stated. The call is stopped only when the estimate is over that limit by more than the 10% margin. The family default is a guess, so it never stops a call. A stopped prompt is not sent and writes `llm_call_skipped`. When the provider itself refuses a prompt as too large (for example "exceeds the model's prompt budget"), the call is recorded as `outcome: rejected` and is not retried.
+- **Learned limits:** when a rejection states a limit ("… (292525 tokens; limit 272000)"), that number is kept for the provider and model for the rest of the process. A run also saves it in `output/.metrics/model-limits.json`, so later runs start with it. The latest stated value wins. OpenAI's "maximum context length is N" covers the prompt and the output together, so it is learned as N minus the call's output limit, and only when that is known. Delete the file to forget the learned limits.
+- **Repairs that do not fit:** parity repair and compile repair split the work into batches that each fit, instead of stopping. See [Conversion parity](conversion-parity-validation.md#repairs-too-large-for-one-prompt). A gap or error group that does not fit even alone is reported as too large to repair and is never sent.
 
 ## Mermaid Diagram
 
@@ -355,6 +368,7 @@ flowchart TD
 |---|---|---|
 | COBOL chars/token | 3.0 | `TokenHelper.cs` |
 | General chars/token | 3.5 | `TokenHelper.cs` |
+| Context budget chars/token | 3.25 | `ContextWindowBudget.cs` |
 | Safety margin (truncation) | 0.5 | `TokenHelper.cs` |
 | Auto-chunk char threshold | 150,000 | `appsettings.json` |
 | Auto-chunk line threshold | 3,000 | `appsettings.json` |

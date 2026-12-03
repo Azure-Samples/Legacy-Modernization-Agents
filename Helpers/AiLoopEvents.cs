@@ -40,6 +40,15 @@ public static class AiLoopEvents
         });
     }
 
+    // Commands outside a conversion run (teach-parser) hand their token to AgentBase calls; inside a run the run's token stays.
+    public static IDisposable UseCancellation(CancellationToken cancellationToken)
+    {
+        var previous = CurrentAttempt.Value;
+        if (previous is not null || !cancellationToken.CanBeCanceled) return new RunScope(() => { });
+        CurrentAttempt.Value = new AttemptState { CancellationToken = cancellationToken };
+        return new RunScope(() => CurrentAttempt.Value = previous);
+    }
+
     private sealed class RunScope(Action restore) : IDisposable
     {
         public void Dispose() => restore();
@@ -50,11 +59,17 @@ public static class AiLoopEvents
     public const string RunStarted = "run_started";
     public const string RunFinished = "run_finished";
     public const string Stage = "stage";
+    public const string Progress = "progress";
     public const string LlmCall = "llm_call";
     public const string LlmRetry = "llm_retry";
     public const string LlmFallback = "llm_fallback";
 
     public const string LlmRequestStarted = "llm_request_started";
+
+    // Not an llm_call: the prompt was stopped before sending, so nothing reached the provider.
+    public const string LlmCallSkipped = "llm_call_skipped";
+    public const string Rejected = "rejected";
+    public const string PromptTooLargeReason = "prompt-too-large";
 
     public static void Started(int runId, string mode, string targetLanguage, string outputFolder)
     {
@@ -72,11 +87,31 @@ public static class AiLoopEvents
             Mode = mode,
             TargetLanguage = targetLanguage,
             OutputFolder = RelativeToRepo(outputFolder),
+            ParserEvidence = ParserEvidence(),
         });
     }
 
+    // The parse marker doctor.sh writes into the facts folder: which parser wrote the evidence this run reads, and when.
+    private static object? ParserEvidence()
+    {
+        try
+        {
+            var root = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+            var marker = new FileInfo(Path.Join(ConversionEligibility.FactsDirectory(root), ".work", "parser-engine"));
+            if (!marker.Exists || marker.Length > 64) return null;
+            var engine = File.ReadAllText(marker.FullName).Trim();
+            return engine is "starforge" or "rekt"
+                ? new { Engine = engine, WrittenAt = marker.LastWriteTimeUtc.ToString("o") }
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
     public static void Finished(int runId, string status, DateTime startedUtc, string? reason = null,
-        string? errorType = null)
+        string? errorType = null, string? outcome = null)
     {
         if (MetricsSink.CurrentRunId == runId && CurrentAttempt.Value is { } attempt)
         {
@@ -90,6 +125,7 @@ public static class AiLoopEvents
             DurationMs = (long)(DateTime.UtcNow - startedUtc).TotalMilliseconds,
             Reason = reason is null ? null : "run_error",
             ErrorType = errorType,
+            Outcome = outcome == "unchanged" ? "unchanged" : null,
         });
         PreparedContexts.Value?.Clear();
     }
@@ -145,16 +181,29 @@ public static class AiLoopEvents
         MetricsSink.EmitAmbient(new { Event = Stage, Number = number, Total = total, Name = name });
     }
 
+    // Numbers from 99 up are hidden by the portal, so these read as sub-steps of the numbered step.
+    public static void SubStageStarted(string name) => StageStarted(99, 100, name);
+
+    // Long gates (compile repair, parity) run for many minutes inside one stage; this is their live position.
+    public static void ProgressUpdate(int done, int total, string detail)
+    {
+        if (MetricsSink.CurrentRunId is null || IsFinished) return;
+        MetricsSink.EmitAmbient(new { Event = Progress, Done = Math.Max(0, done), Total = Math.Max(0, total), Detail = detail });
+    }
+
     public static void Call(string agent, string provider, string model, string context, long durationMs,
         bool success, int promptChars, int responseChars, long? inputTokens, long? outputTokens, string? error,
-        string? requestId = null, bool cancelled = false)
+        string? requestId = null, bool cancelled = false, Microsoft.Extensions.AI.UsageDetails? usage = null,
+        string? rejectedReason = null)
     {
         if (MetricsSink.CurrentRunId is null) return;
+        var reported = LlmUsage.From(usage);
         MetricsSink.EmitAmbient(new
         {
             Event = LlmCall,
             RequestId = requestId,
-            Outcome = cancelled ? "cancelled" : success ? "succeeded" : "failed",
+            Outcome = Outcome(success, cancelled, rejectedReason),
+            Reason = rejectedReason,
             Agent = agent,
             Provider = provider,
             Model = model,
@@ -165,7 +214,34 @@ public static class AiLoopEvents
             ResponseChars = responseChars,
             InputTokens = inputTokens,
             OutputTokens = outputTokens,
+            reported.CacheReadTokens,
+            reported.CacheWriteTokens,
+            reported.ReasoningTokens,
+            reported.Cost,
+            reported.NanoAiu,
             Error = error?.Split(':', 2)[0],
+        });
+    }
+
+    // A provider rejection (e.g. prompt too large) means the model never ran, unlike a failure part-way.
+    public static string Outcome(bool success, bool cancelled, string? rejectedReason) =>
+        cancelled ? "cancelled" : success ? "succeeded" : rejectedReason is not null ? Rejected : "failed";
+
+    public static void CallSkipped(string agent, string provider, string model, string context, string reason,
+        int estimatedTokens, int limitTokens, int promptChars)
+    {
+        if (MetricsSink.CurrentRunId is null) return;
+        MetricsSink.EmitAmbient(new
+        {
+            Event = LlmCallSkipped,
+            Agent = agent,
+            Provider = provider,
+            Model = model,
+            Context = context,
+            Reason = reason,
+            EstimatedTokens = estimatedTokens,
+            LimitTokens = limitTokens,
+            PromptChars = promptChars,
         });
     }
 
@@ -186,7 +262,7 @@ public static class AiLoopEvents
     {
         try
         {
-            var root = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+            var root = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
             var full = Path.GetFullPath(folder, root);
             var relative = Path.GetRelativePath(root, full);
             return (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative)

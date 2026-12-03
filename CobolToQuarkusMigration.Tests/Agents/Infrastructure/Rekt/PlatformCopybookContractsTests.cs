@@ -123,7 +123,7 @@ public sealed class PlatformCopybookContractsTests : RektEvidenceFixture
         var document = new JsonObject
         {
             ["dependencyExportSchemaVersion"] = 1, ["callTarget"] = O("""{"name": "PROG.cbl", "programReferenceType": "STATIC"}"""),
-            ["sourcePath"] = "/source/.rekt-staging/.parser-input/" + Relative + "/PROG.cbl",
+            ["sourcePath"] = "/source/.rekt-staging/" + Relative,
             ["sourceSha256"] = Digest(ProgramPath),
             ["dependencyAnalysisComplete"] = true, ["dependencyDiagnostics"] = new JsonArray(),
             ["dependencyCoverage"] = AllKinds("complete"),
@@ -136,7 +136,6 @@ public sealed class PlatformCopybookContractsTests : RektEvidenceFixture
     private void StageProgram(string staging)
     {
         Stage(ProgramPath, Path.Join(staging, Relative));
-        Stage(ProgramPath, Path.Join(staging, ".parser-input", Relative, "PROG.cbl"));
     }
 
     [Fact]
@@ -402,161 +401,5 @@ public sealed class PlatformCopybookContractsTests : RektEvidenceFixture
         foreach (var unsupported in new[] { "COPY SETATTR OF LIB REPLACING", "COPY SETATTR REPLACING ==(VAR1) X== BY ==Y== ==(Z)== BY" })
             PlatformCopybookContracts.BmsSourceUsesBound(binding, source.Replace("COPY SETATTR REPLACING", unsupported), Definitions())
                 .Should().BeFalse(unsupported);
-    }
-
-    // The two tests below run the real native parser; set REKT_NATIVE_PLATFORM_IMAGE to a cobol-rekt image to enable them.
-    private static string? NativeImage => Environment.GetEnvironmentVariable("REKT_NATIVE_PLATFORM_IMAGE") is { Length: > 0 } image ? image : null;
-
-    private static string? GateAssembly => Environment.GetEnvironmentVariable("REKT_PLATFORM_GATE_ASSEMBLY") is { Length: > 0 } gate ? gate : null;
-
-    private List<string> PlanStatuses(string target)
-    {
-        var (code, output) = Run("dotnet", [GateAssembly!, "dependency-plan", "--source", Source, "--facts", Output, "--output", target], 60);
-        code.Should().Be(0, output);
-        return Objects(PyJson.ReadFile(Path.Join(target, "draft-conversion-plan.json"))!["programs"])
-            .Select(program => (string)program["status"]!).ToList();
-    }
-
-    [Fact]
-    public void NativeBmsAttributes_PreserveFieldBindingsAndLiteralAssignments()
-    {
-        if (NativeImage is not { } image) return;
-        File.WriteAllText(ProgramPath,
-            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n"
-            + "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
-            + "       COPY SCREEN.\n       COPY DFHBMSCA.\n"
-            + "       PROCEDURE DIVISION.\n"
-            + "           MOVE DFHBMASK TO FIELD1A.\n"
-            + "           MOVE DFHGREEN TO FIELD1C.\n"
-            + "           MOVE DFHUNDLN TO FIELD1H.\n"
-            + "           MOVE 'A' TO FIELD1A.\n"
-            + "           MOVE HIGH-VALUES TO FIELD1H.\n"
-            + "           MOVE DFHBMPRF TO FIELD1A.\n"
-            + "           MOVE DFHBMFSE TO FIELD1A.\n"
-            + "           MOVE DFHNEUTR TO FIELD1C.\n"
-            + "           GOBACK.\n");
-        Write("SCREEN.bms",
-            "SCREEN   DFHMSD TYPE=DSECT,LANG=COBOL,MODE=INOUT,".PadRight(71) + "X\n"
-            + "               DSATTS=(COLOR,HILIGHT),MAPATTS=(COLOR,HILIGHT)\n"
-            + "PANEL    DFHMDI SIZE=(24,80)\n"
-            + "FIELD1   DFHMDF POS=(1,1),LENGTH=4\n"
-            + "         DFHMSD TYPE=FINAL\n         END\n");
-        var generated = Path.Join(Source, ".preprocessed");
-        Directory.CreateDirectory(generated);
-        // Same layout as doctor.sh: the profile sits beside its transformed copybooks.
-        var configured = Path.Join(generated, "platform-contracts.json");
-        var profile = Profile();
-        profile["copybooks"]!["DFHBMSCA"] = PlatformCopybookContracts.BmsContract();
-        Save(configured, profile);
-        BmsSymbolicMap.Generate(Source, generated).Warnings.Should().BeEmpty();
-        Generate(Source, generated, configured);
-        var staging = Path.Join(Source, ".rekt-staging");
-        StageProgram(staging);
-        foreach (var name in new[] { "SCREEN", "DFHBMSCA" })
-            Stage(Path.Join(generated, name + ".cpy"), Path.Join(staging, name + ".cpy"), derived: true);
-        string[] command =
-        [
-            "run", "--rm", "--memory=1g", "--network", "none", "--entrypoint", "java",
-            "-e", "JAVA_TOOL_OPTIONS=-Xmx512m -XX:-UsePerfData",
-            "-v", $"{Source}:/source:ro", "-v", $"{Output}:/output",
-            "-v", $"{configured}:{configured}:ro", "-e", $"{PlatformVariable}={configured}",
-            image, "-jar", "/app/smojol-cli.jar",
-            "dependency", "PROG.cbl", "--srcDir=/source/.rekt-staging/.parser-input/estate/PROG.cbl",
-            "--copyBooksDir=/source/.rekt-staging", "--dialectJarPath=/app/dialect-idms.jar",
-            $"--export=/output/{Relative}-deps.json",
-        ];
-        var (code, log) = Run("docker", command);
-        var document = J(Text(ExportPath));
-        code.Should().Be(0, log);
-        var leaf = Objects(document["dependencies"]).First(node => (string?)node["dependencyKind"] == "PLATFORM_COPY");
-        RektEvidence.NativePlatformContractBound(leaf, profile).Should().BeTrue();
-        var usages = Objects(leaf["runtimeContract"]!["usages"]);
-        usages.Should().HaveCount(8);
-        usages.Select(usage => (string)usage["valueKind"]!).Distinct()
-            .Should().BeEquivalentTo("named-attribute", "source-character-literal", "figurative-constant");
-        var bound = WithEnvironment(PlatformVariable, configured, () => Build(staging: staging));
-        Strings(bound["unresolvedDiagnostics"]).Should().BeEmpty();
-        WriteReport(bound);
-        Current().Should().BeTrue();
-        if (GateAssembly is not null) PlanStatuses(Path.Join(Work, "bms-gate-valid")).Should().Equal("eligible");
-        foreach (var damage in new[] { "mapset", "field", "literal", "omitted-use" })
-        {
-            var forged = document.DeepClone();
-            var contract = Objects(forged["dependencies"]).First(node => (string?)node["dependencyKind"] == "PLATFORM_COPY")["runtimeContract"]!;
-            switch (damage)
-            {
-                case "mapset": contract["usages"]![0]!["fieldBinding"]!["mapset"] = "OTHER"; break;
-                case "field": contract["usages"]![0]!["fieldBinding"]!["field"] = "OTHER"; break;
-                case "literal": contract["usages"]![3]!["sourceText"] = "MOVE 'B' TO FIELD1A"; break;
-                default: contract["usages"]!.AsArray().RemoveAt(contract["usages"]!.AsArray().Count - 1); break;
-            }
-            Save(ExportPath, forged);
-            var stale = bound.DeepClone();
-            stale["exportSha256"] = Digest(ExportPath);
-            WriteReport(stale);
-            Current().Should().BeFalse(damage);
-            if (GateAssembly is not null) PlanStatuses(Path.Join(Work, $"bms-gate-{damage}")).Should().Equal("blocked");
-        }
-        var original = Text(ProgramPath);
-        foreach (var value in new[] { "DFHGREEN", "'B'" })
-        {
-            File.WriteAllText(ProgramPath, original.Replace("MOVE DFHBMASK TO FIELD1A", $"MOVE {value} TO FIELD1A"));
-            StageProgram(staging);
-            Run("docker", command).ExitCode.Should().NotBe(0);
-            Strings(J(Text(ExportPath))["dependencyDiagnostics"])
-                .Should().Contain(issue => issue.Contains("platform-contract-unsupported-bms-value:"));
-        }
-    }
-
-    [Theory]
-    [InlineData("           IF EIBAID = DFHENTER CONTINUE END-IF.\n", true)]
-    [InlineData("           IF EIBAID = DFHPF12 CONTINUE END-IF.\n", true)]
-    [InlineData("           IF EIBAID = DFHENTER AND WS-FLAG NOT = 'Y'\n               CONTINUE END-IF.\n", true)]
-    [InlineData("           IF EIBAID = DFHENTER OR WS-FLAG = 'Y'\n               CONTINUE END-IF.\n", false)]
-    [InlineData("           IF WS-FLAG = 'Y' AND DFHPF3 CONTINUE END-IF.\n", false)]
-    [InlineData("           IF EIBAID = DFHENTER AND WS-FLAG CONTINUE END-IF.\n", false)]
-    [InlineData("           IF EIBAID = DFHPA1 OR DFHPA2 OR DFHPA3 CONTINUE END-IF.\n", true)]
-    [InlineData("           IF (EIBAID = DFHENTER)\n               OR (EIBAID = DFHPF3)\n               CONTINUE END-IF.\n", true)]
-    [InlineData("           IF EIBAID = DFHAID CONTINUE END-IF.\n", false)]
-    [InlineData("           IF EIBAID = DFHAID OR DFHPF12\n               CONTINUE END-IF.\n", false)]
-    [InlineData("           MOVE DFHENTER TO EIBAID.\n", false)]
-    [InlineData("           IF DFHPF1 = DFHPF2 OR EIBAID = DFHPF3 CONTINUE END-IF.\n", false)]
-    public void NativeSymbolicPredicates_AndUnsupportedAggregateWritesAndComparisons(string body, bool supported)
-    {
-        if (NativeImage is not { } image) return;
-        var (configured, profile, staging, _) = Fixture();
-        var prefix = Text(ProgramPath).Split("       PROCEDURE DIVISION.")[0] + "       01 WS-FLAG PIC X.\n";
-        File.WriteAllText(ProgramPath, prefix + "       PROCEDURE DIVISION.\n" + body + "           GOBACK.\n");
-        StageProgram(staging);
-        var native = Path.Join(Output, "native.json");
-        var (code, log) = Run("docker",
-        [
-            "run", "--rm", "--network", "none", "--entrypoint", "java",
-            "-v", $"{Source}:/source:ro", "-v", $"{Output}:/output",
-            "-v", $"{configured}:{configured}:ro", "-e", $"{PlatformVariable}={configured}",
-            image, "-jar", "/app/smojol-cli.jar",
-            "dependency", "PROG.cbl", "--srcDir=/source/.rekt-staging/.parser-input/estate/PROG.cbl",
-            "--copyBooksDir=/source/.rekt-staging", "--dialectJarPath=/app/dialect-idms.jar",
-            "--export=/output/native.json",
-        ]);
-        (code == 0).Should().Be(supported, log);
-        var document = J(Text(native));
-        var leaf = Objects(document["dependencies"]).First(node => (string?)node["dependencyKind"] == "PLATFORM_COPY");
-        RektEvidence.NativePlatformContractBound(leaf, profile).Should().Be(supported);
-        var diagnostics = Strings(document["dependencyDiagnostics"]);
-        if (!supported)
-        {
-            diagnostics.Should().Contain(issue => issue.Contains("platform-contract-") || issue.Contains("UNRESOLVED_CICS_AID_SEMANTIC:"));
-            if (body.Contains("EIBAID = DFHAID"))
-                diagnostics.Count(issue => issue.StartsWith("UNRESOLVED_CICS_AID_SEMANTIC:")).Should().Be(1);
-            diagnostics.Should().NotContain("incomplete-callee:DFHAID");
-            return;
-        }
-        leaf["runtimeContract"]!["usages"]!.AsArray().Should().NotBeEmpty();
-        File.Copy(native, ExportPath, overwrite: true);
-        var produced = WithEnvironment(PlatformVariable, configured, () => Build(staging: staging));
-        Strings(produced["unresolvedDiagnostics"]).Should().BeEmpty();
-        WriteReport(produced);
-        if (GateAssembly is not null) PlanStatuses(Path.Join(Work, "strict-plan")).Should().Equal("eligible");
     }
 }

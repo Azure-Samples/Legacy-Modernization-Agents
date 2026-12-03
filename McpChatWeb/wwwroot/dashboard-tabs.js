@@ -1,8 +1,6 @@
 // Dashboard Tab Switcher — controls which dashboard panel is visible
 // Manages tab state, lazy-loading of dashboard data, and CSS transitions.
 
-let servicesView = null;
-
 // Rekt scan run selector
 let _currentScanRunId = 'latest';
 let _latestRunId = null;
@@ -67,12 +65,7 @@ async function loadScanRuns() {
 }
 
 window._onScanRunChange = function (value) {
-  const prev = _currentScanRunId;
   _currentScanRunId = value;
-  if (prev !== value && servicesView) {
-    // Drop the cached projection so the next render re-reads the chosen run.
-    servicesView.architecture = null;
-  }
   const activeTab = document.querySelector('.dashboard-tab.active');
   if (activeTab) switchDashboard(activeTab.dataset.tab);
 };
@@ -80,22 +73,25 @@ window._onScanRunChange = function (value) {
 document.addEventListener('DOMContentLoaded', loadScanRuns);
 
 function switchDashboard(tabName) {
-  if (tabName !== 'ailoop') window.aiLoopView?.deactivate();
-  document.querySelectorAll('.dashboard-tab').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.tab === tabName);
-  });
-
   const panels = {
     dependency: ['dependency-graph', 'graph-toolbar', 'graph-info', 'node-details'],
-    services: ['services-container'],
     modernization: ['modernization-intelligence-container'],
     estate: ['estate-mission-control-container'],
     ailoop: ['ai-loop-container'],
+    tokenusage: ['token-usage-container'],
     ast: ['ast-explorer-container'],
     programs: ['program-picker-container'],
     missing: ['missing-copybooks-container'],
     explorer: ['program-explorer-container'],
   };
+  // A retired or unknown tab (e.g. the removed Architecture view) falls back to the default.
+  if (!panels[tabName]) tabName = 'dependency';
+
+  if (tabName !== 'ailoop') window.aiLoopView?.deactivate();
+  if (tabName !== 'tokenusage') window.tokenUsageView?.deactivate();
+  document.querySelectorAll('.dashboard-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === tabName);
+  });
 
   Object.values(panels).flat().forEach(id => {
     const el = document.getElementById(id);
@@ -108,13 +104,12 @@ function switchDashboard(tabName) {
   // AST exploration binds one snapshot, including its source and detail requests.
   const scanPicker = document.getElementById('rekt-scan-picker');
   if (scanPicker) {
-    scanPicker.style.visibility = ['services', 'ast'].includes(tabName) ? '' : 'hidden';
+    scanPicker.style.visibility = tabName === 'ast' ? '' : 'hidden';
     const allOption = scanPicker.querySelector('option[value="all"]');
     if (allOption) allOption.disabled = tabName === 'ast';
     if (tabName === 'ast' && _currentScanRunId === 'all') {
       _currentScanRunId = 'latest';
       document.getElementById('rekt-scan-select').value = 'latest';
-      if (servicesView) servicesView.architecture = null;
     }
   }
 
@@ -124,14 +119,6 @@ function switchDashboard(tabName) {
   });
 
   // Lazy-init renderers
-  if (tabName === 'services') {
-    if (!servicesView) {
-      servicesView = new ServicesView('services-content');
-      window.servicesView = servicesView;
-    }
-    servicesView.loadAndRender();
-  }
-
   if (tabName === 'ast') {
     if (!window.astExplorer) {
       window.astExplorer = new ASTExplorer('ast-graph');
@@ -181,6 +168,11 @@ function switchDashboard(tabName) {
   if (tabName === 'ailoop') {
     if (!window.aiLoopView) window.aiLoopView = new AiLoopView('ai-loop-root');
     window.aiLoopView.loadAndRender();
+  }
+
+  if (tabName === 'tokenusage') {
+    if (!window.tokenUsageView) window.tokenUsageView = new TokenUsageView('token-usage-root');
+    window.tokenUsageView.loadAndRender();
   }
 
   if (tabName === 'modernization') {

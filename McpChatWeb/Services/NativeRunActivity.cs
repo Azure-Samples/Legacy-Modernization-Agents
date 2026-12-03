@@ -15,7 +15,12 @@ public sealed record NativeProgramActivity(string RelativePath, string Status, b
     DependencyInputInventoryResult? DependencyInputs = null, bool DependencyDiagnosticsTruncated = false);
 public sealed record NativeScanProgress(string ManifestPath, string RecordedName, int? ExpectedPrograms,
     int RecordedPrograms, int StructuralPrograms, int FailedPrograms, bool Truncated,
-    IReadOnlyList<NativeProgramActivity> Programs, string? GraphSnapshotId);
+    IReadOnlyList<NativeProgramActivity> Programs, string? GraphSnapshotId, NativeParserInfo? Parser = null);
+// Parser view of a parse journal. Engine, estates and rules come from the journal's "parser" block (written by
+// doctor.sh since parser recording began); counts come from the per-program statuses doctor.sh records.
+public sealed record NativeParserInfo(string Engine, bool EngineRecorded, bool? InProcess, IReadOnlyList<string> Estates,
+    bool EstatesRecorded, int Parsed, int Succeeded, int Failed, int Cached, int ReducedFidelity, int NotPrograms,
+    int Running, string? RulesFile, int? TaughtRules, int? NotProgramRules);
 public sealed record NativeLogTail(string RunId, string Path, string Text, long TotalBytes, int ReadBytes,
     bool Truncated, DateTime LastWriteAt, DateTime RefreshedAt);
 public sealed record NativeLogResult(int StatusCode, string? Error, NativeLogTail? Log = null);
@@ -260,11 +265,12 @@ public sealed partial class AiLoopReader
                 Time(program, "startedAt"), Time(program, "finishedAt"), reasons, issues, inputs,
                 diagnosticsTruncated));
         }
+        var parser = ParserInfo(doc, rows);
         // This is a catalogue locator derived from the manifest path, not a migration/graph run ID.
         var locator = "native-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(relative)))[..24].ToLowerInvariant();
         var summary = new AiLoopRunSummary(locator, Text(doc, "command") ?? "native-rekt", null, status, start, finish,
             finish is { } end ? Math.Max(0, (long)(end - start.Value).TotalMilliseconds) : null,
-            0, 0, 0, 0, Text(doc, "currentStage") ?? "Native REKT scan", RequestCoverage: "not-applicable",
+            0, 0, 0, 0, Text(doc, "currentStage") ?? "Starforge parser run", RequestCoverage: "not-applicable",
             FailureReason: Text(doc, "error"), LastEventAt: last, ActivityKind: "native-rekt",
             ActivityId: "native:" + name);
         var stages = new List<AiLoopStage>();
@@ -279,7 +285,7 @@ public sealed partial class AiLoopReader
                     stageEnd >= stageStart ? (long)(stageEnd.Value - stageStart).TotalMilliseconds : null));
             }
         }
-        if (stages.Count == 0) stages.Add(new(1, 1, "Native REKT operation", start.Value, summary.DurationMs));
+        if (stages.Count == 0) stages.Add(new(1, 1, "Starforge parser operation", start.Value, summary.DurationMs));
         return new(summary, relative, stages,
             [], [new("native", "Native evidence", status == "completed" ? "unknown" : "warn",
                 "Native scan results are not model-call success, migration acceptance or behavioral equivalence.", [], relative + "/scan.json")],
@@ -288,6 +294,36 @@ public sealed partial class AiLoopReader
                 programs.GetArrayLength(), rows.Count(p => p.HasAst == true && p.HasCfg == true && p.HasData == true),
                 rows.Count(p => p.Status.Equals("failed", StringComparison.OrdinalIgnoreCase) || p.StructureExitCode is > 0
                     || p.HasAst is false || p.HasCfg is false || p.HasData is false),
-                programs.GetArrayLength() > rows.Count, rows, Text(doc, "graphSnapshotId")));
+                programs.GetArrayLength() > rows.Count, rows, Text(doc, "graphSnapshotId"), parser));
+    }
+
+    private static readonly HashSet<string> ReducedFidelityStatuses = ["Partial", "DepsOnly", "RawAst"];
+
+    private static NativeParserInfo? ParserInfo(JsonElement doc, List<NativeProgramActivity> rows)
+    {
+        if (doc.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String
+            && command.GetString() == "rekt-ingest")
+            return null;
+        JsonElement block = default;
+        var recorded = doc.TryGetProperty("parser", out block) && block.ValueKind == JsonValueKind.Object;
+        string? Text(string key) => recorded && block.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        int? Number(string key) => recorded && block.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
+        var estates = recorded && block.TryGetProperty("estates", out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).Take(256).ToList()
+            : null;
+        var engine = Text("engine");
+        int Count(Func<string, bool> match) => rows.Count(r => match(r.Status));
+        return new(engine switch { "starforge" => "Starforge", null => "not recorded", var other => other },
+            engine is not null,
+            recorded && block.TryGetProperty("inProcess", out var inProcess) && inProcess.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? inProcess.GetBoolean() : null,
+            estates ?? rows.Select(r => r.RelativePath.Replace('\\', '/').Split('/') is { Length: > 1 } parts ? parts[0] : ".root")
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Take(256).ToList(),
+            estates is not null,
+            Count(s => s is not ("running" or "cached" or "NotProgram")),
+            Count(s => s is "Full" or "NoDialect" || ReducedFidelityStatuses.Contains(s)),
+            Count(s => s.Equals("failed", StringComparison.OrdinalIgnoreCase)),
+            Count(s => s == "cached"), Count(ReducedFidelityStatuses.Contains), Count(s => s == "NotProgram"),
+            Count(s => s == "running"), Text("rulesFile"), Number("taughtRules"), Number("notProgramRules"));
     }
 }

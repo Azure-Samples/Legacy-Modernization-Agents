@@ -11,10 +11,10 @@ public static class RektParseReports
 {
     // COBOL names contain hyphens, so `\b` would read REQUEST-MSG-COPY REPLACING as a COPY of REPLACING.
     private static readonly Regex MissingCopyDirective = PyRegex.Compile(
-        @"^[^*]{0,6}[^*\n].*?(?<![A-Z0-9_-])COPY\s+['""]?([A-Z][A-Z0-9_-]*)['""]?", RegexOptions.IgnoreCase);
+        @"^[^*]{0,6}[^*\n].*?(?<![A-Z0-9_-])COPY\s+" + CobolToQuarkusMigration.Helpers.CopyStatementSyntax.IdmsPrefix + @"['""]?([A-Z][A-Z0-9_-]*)['""]?", RegexOptions.IgnoreCase);
 
     private static readonly Regex CopyDirective = PyRegex.Compile(
-        @"(?<![A-Z0-9_-])COPY\s+['""]?([A-Z][A-Z0-9_-]*)['""]?", RegexOptions.IgnoreCase);
+        @"(?<![A-Z0-9_-])COPY\s+" + CobolToQuarkusMigration.Helpers.CopyStatementSyntax.IdmsPrefix + @"['""]?([A-Z][A-Z0-9_-]*)['""]?", RegexOptions.IgnoreCase);
 
     // Lines of a UTF-8 text file as Python iterates them: universal newlines, terminators kept.
     public static List<string> ReadLines(string path, Encoding? encoding = null)
@@ -107,9 +107,9 @@ public static class RektParseReports
             {
                 foreach (var name in files)
                 {
-                    if (Extension(name).Equals(".cpy", StringComparison.OrdinalIgnoreCase)) available.Add(Stem(name).ToUpperInvariant());
-                    if (name.ToLowerInvariant() is var lower && (lower.EndsWith(".cbl", StringComparison.Ordinal)
-                            || lower.EndsWith(".cob", StringComparison.Ordinal) || lower.EndsWith(".cpy", StringComparison.Ordinal)))
+                    var copybook = CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsCopybook(name);
+                    if (copybook) available.Add(Stem(name).ToUpperInvariant());
+                    if (copybook || CobolToQuarkusMigration.Helpers.SourceTypeRegistry.IsCobolProgram(name))
                     {
                         var path = Path.Join(root, name);
                         stagedSources.Add((Path.GetRelativePath(stagingDir, path).Replace(Path.DirectorySeparatorChar, '/'), path));

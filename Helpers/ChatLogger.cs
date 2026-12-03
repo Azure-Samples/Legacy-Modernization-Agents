@@ -116,7 +116,7 @@ public class ChatLogger
         var jsonContent = JsonSerializer.Serialize(messages, options);
         await File.WriteAllTextAsync(filePath, jsonContent);
 
-        var root = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+        var root = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
         var relative = Path.GetRelativePath(root, Path.GetFullPath(filePath));
         if (!Path.IsPathRooted(relative) && relative != ".."
             && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)

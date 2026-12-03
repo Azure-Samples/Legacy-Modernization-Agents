@@ -55,7 +55,12 @@ public class ModelCapabilities
     /// <summary>Default max output tokens for this model family.</summary>
     public int DefaultMaxOutputTokens { get; init; }
 
-    /// <summary>Maximum context window size (tokens).</summary>
+    /// <summary>
+    /// Input limit (prompt tokens; output not counted) assumed when
+    /// <see cref="AISettings.ContextWindowSize"/> is not set. Values are conservative family defaults,
+    /// not provider-published limits; set ContextWindowSize when the deployment allows more or less.
+    /// Whole-program conversions are routed to chunking against this via <c>ContextWindowBudget</c>.
+    /// </summary>
     public int ContextWindowSize { get; init; }
 
     /// <summary>
@@ -129,6 +134,8 @@ public class ModelCapabilities
                 SupportsResponsesApi = false,
                 SupportsTemperature = !isGpt5Plus,
                 DefaultMaxOutputTokens = 16_384,
+                // No per-variant (e.g. gpt-6.x "-sol") limit is known here; 200k is a conservative
+                // default below the larger windows such deployments may report.
                 ContextWindowSize = isGpt5Plus ? 200_000 : 128_000
             };
         }

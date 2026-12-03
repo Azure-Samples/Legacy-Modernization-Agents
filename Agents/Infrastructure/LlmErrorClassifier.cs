@@ -28,12 +28,16 @@ public static class LlmErrorClassifier
 
             var message = e.Message.ToLowerInvariant();
             if (message.Contains("rate limit") || message.Contains("ratelimit") ||
-                message.Contains("429") || message.Contains("too many requests") ||
+                StatusCodeInMessage(message, "429") || message.Contains("too many requests") ||
                 message.Contains("toomanyrequests") || message.Contains("quota exceeded"))
                 return true;
         }
         return false;
     }
+
+    // A status code only as a number of its own: "you requested 142900 tokens" is not a 429.
+    private static bool StatusCodeInMessage(string message, string code) =>
+        Regex.IsMatch(message, $@"(?<![\d.,]){code}(?![\d.,]\d|\d)");
 
     /// <summary>True for failures worth retrying soon: timeouts, dropped connections, 5xx.</summary>
     public static bool IsTransient(Exception ex)
@@ -51,14 +55,67 @@ public static class LlmErrorClassifier
         return message.Contains("timeout") ||
                message.Contains("temporarily unavailable") ||
                message.Contains("service unavailable") ||
-               message.Contains("502") ||
-               message.Contains("503") ||
-               message.Contains("504") ||
+               StatusCodeInMessage(message, "502") ||
+               StatusCodeInMessage(message, "503") ||
+               StatusCodeInMessage(message, "504") ||
                message.Contains("connection") ||
                // The Copilot CLI reports a network that is missing or not yet back as a failure
                // to reach the model catalogue. A laptop waking from sleep produces exactly this,
                // and treating it as permanent drops the program from the run for good.
                message.Contains("failed to list models");
+    }
+
+    // Copilot: "exceeds the model's prompt budget"; OpenAI/Azure: "context_length_exceeded", "maximum context
+    // length"; Responses API: "exceeds the context window"; Anthropic: "prompt is too long".
+    private static readonly Regex PromptTooLargeMessage = new(
+        @"prompt budget|context[_ ]length[_ ]exceeded|maximum context length|exceeds the context window|prompt is too long",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // IncludesOutput: OpenAI's "maximum context length" is the whole window, prompt plus the requested output.
+    private static readonly (Regex Pattern, int TokensGroup, int LimitGroup, bool IncludesOutput)[] PromptTooLargeCounts =
+    [
+        (new(@"\((\d+) tokens; limit (\d+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2, false),
+        (new(@"maximum context length is (\d+) tokens.*?resulted in (\d+) tokens", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled), 2, 1, true),
+        (new(@"(\d+) tokens > (\d+) maximum", RegexOptions.IgnoreCase | RegexOptions.Compiled), 1, 2, false),
+    ];
+
+    // True when the provider refused the prompt as larger than the model accepts; the model did not run.
+    public static bool IsPromptTooLarge(Exception ex)
+    {
+        // "Request too large ... tokens per min" is a rate limit, not a prompt that can never fit.
+        if (IsRateLimit(ex)) return false;
+        for (var e = ex; e is not null; e = e.InnerException)
+            if (e is PromptTooLargeException || PromptTooLargeMessage.IsMatch(e.Message)) return true;
+        return false;
+    }
+
+    // The prompt size and limit the provider stated in its rejection; null where it did not say.
+    public static (int? PromptTokens, int? LimitTokens) PromptTooLargeSize(Exception ex)
+    {
+        var stated = Stated(ex);
+        return (stated?.Tokens, stated?.Limit);
+    }
+
+    // The most prompt tokens the provider said it accepts. A whole-window limit has the call's requested
+    // output taken off; when that is unknown the limit is not a prompt limit, so null.
+    public static int? StatedPromptLimit(Exception ex, int? maxOutputTokens)
+    {
+        if (Stated(ex) is not { } stated) return null;
+        if (!stated.IncludesOutput) return stated.Limit;
+        return maxOutputTokens is > 0 && stated.Limit > maxOutputTokens ? stated.Limit - maxOutputTokens : null;
+    }
+
+    private static (int Tokens, int Limit, bool IncludesOutput)? Stated(Exception ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+            foreach (var (pattern, tokensGroup, limitGroup, includesOutput) in PromptTooLargeCounts)
+                if (pattern.Match(e.Message) is { Success: true } match
+                    && int.TryParse(match.Groups[tokensGroup].Value, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var tokens)
+                    && int.TryParse(match.Groups[limitGroup].Value, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var limit))
+                    return (tokens, limit, includesOutput);
+        return null;
     }
 
     /// <summary>True when the provider's content filter blocked the prompt or the answer.</summary>

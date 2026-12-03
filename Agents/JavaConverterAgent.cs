@@ -13,8 +13,11 @@ namespace CobolToQuarkusMigration.Agents;
 /// Implementation of the Java converter agent supporting both Responses API (codex) and Chat Completions API.
 /// Converts COBOL source files to Java/Quarkus code.
 /// </summary>
-public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverterAgent
+public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverterAgent, IChunkedFallbackConverter
 {
+    /// <inheritdoc/>
+    public Func<CobolFile, ChunkingSettings, Task<CodeFile?>>? ChunkedConversionFallback { get; set; }
+
     /// <inheritdoc/>
     protected override string AgentName => "JavaConverterAgent";
 
@@ -107,11 +110,13 @@ public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverter
                 JavaGeneration.ConverterPrompt(Settings?.ConversionSettings), "System", new Dictionary<string, string>());
 
             // NOTE: Large files are handled by SmartMigrationOrchestrator which routes them
-            // to ChunkedMigrationProcess. Files reaching this agent should fit within API limits.
-            // If a file is unexpectedly large, log a warning but proceed (chunking should have caught it)
+            // to ChunkedMigrationProcess. A program whose assembled prompt still exceeds the model's
+            // context budget is handed to ChunkedConversionFallback below.
             var contentToConvert = cobolFile.Content;
             var estimatedTokens = TokenHelper.EstimateTokens(contentToConvert);
-            if (estimatedTokens > 15000)
+            // Only the router's own decision says a program was misrouted; a fixed token count flagged
+            // programs it had deliberately kept whole because they fit the model's context budget.
+            if (Processes.SmartMigrationOrchestrator.WouldChunk(cobolFile, Settings))
             {
                 Logger.LogWarning(
                     "⚠️ Large file {FileName} ({Tokens} tokens) reached JavaConverterAgent. " +
@@ -149,6 +154,24 @@ public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverter
                 ["StructuralContext"] = structuralContextBuilder.ToString()
             });
 
+            var (rerouted, chunkedFile) = await TryConvertOverBudgetInChunksAsync(
+                cobolFile, systemPrompt, userPrompt, ChunkedConversionFallback);
+            if (rerouted)
+            {
+                return chunkedFile is null
+                    ? CreateFallbackJavaFile(cobolFile, cobolAnalysis,
+                        "prompt exceeds the model context window and chunked conversion failed")
+                    : new JavaFile
+                    {
+                        FileName = chunkedFile.FileName,
+                        Content = chunkedFile.Content,
+                        ClassName = chunkedFile.ClassName,
+                        PackageName = JavaSourceLexical.PackageName(chunkedFile.Content) ?? chunkedFile.NamespaceName,
+                        OriginalCobolFileName = cobolFile.FileName,
+                        OriginalSourcePath = SourcePathHelper.ForFile(cobolFile)
+                    };
+            }
+
             var (javaCode, usedFallback, fallbackReason) = await ExecuteWithFallbackAsync(
                 systemPrompt,
                 userPrompt,
@@ -158,6 +181,8 @@ public class JavaConverterAgent : AgentBase, IJavaConverterAgent, ICodeConverter
             {
                 return CreateFallbackJavaFile(cobolFile, cobolAnalysis, fallbackReason ?? "Unknown error");
             }
+
+            javaCode = await RetryIfModelDeclinedAsync(systemPrompt, userPrompt, javaCode, "Java", cobolFile.FileName);
 
             stopwatch.Stop();
             EnhancedLogger?.LogBehindTheScenes("AI_PROCESSING", "JAVA_CONVERSION_COMPLETE",
@@ -452,6 +477,8 @@ public class {{className}} {
                 var trimmedReason =
                     !hasClassFinal && !hasPkgFinal && opensFinal == 0
                         ? "EMPTY_LLM_RESPONSE — model returned no usable output (often: hit output-token budget, REKT context missing for deps-only programs, or provider rate-limit)."
+                    : !hasClassFinal && ConversionOutputGuard.StatesRefusal(input)
+                        ? "MODEL_DECLINED — the model refused to convert, also when asked a second time; its reasons are preserved below."
                     : !hasClassFinal
                         ? "NO_CLASS_KEYWORD — model emitted prose or a non-Java code block."
                     : "BRACE_IMBALANCE — opens=" + opensFinal + " closes=" + closesFinal + ".";

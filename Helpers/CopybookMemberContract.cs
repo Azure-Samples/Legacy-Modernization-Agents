@@ -7,7 +7,11 @@ using System.Text;
 using System.Text.RegularExpressions;
 
 /// <param name="Level">The declared COBOL level, so 88 conditions and 66 RENAMES stay distinguishable from storage.</param>
-public sealed record CopybookMember(string CobolName, string Name, string CSharpType, string JavaType, int Level);
+public sealed record CopybookMember(string CobolName, string Name, string CSharpType, string JavaType, int Level)
+{
+    /// <summary>For an 88 condition: the member it tests and its VALUE clause as written, e.g. ("OrdStatus", "'V' 'P'").</summary>
+    public (string? Owner, string Values)? Condition { get; init; }
+}
 
 public static class CopybookMemberContract
 {
@@ -19,6 +23,7 @@ public static class CopybookMemberContract
 
     private sealed record Entry(int Level, string CobolName, int Dimensions, string? Picture, string Text)
     {
+        public Entry? Owner { get; init; }
         public bool IsGroup { get; set; }
         public int DeclaredLevel { get; init; } = Level;
     }
@@ -48,7 +53,7 @@ public static class CopybookMemberContract
             if (level == 88)
             {
                 var owner = entries.LastOrDefault(e => e.Level != 88);
-                entries.Add(new Entry(88, name, owner?.Dimensions ?? 0, null, text));
+                entries.Add(new Entry(88, name, owner?.Dimensions ?? 0, null, text) { Owner = owner });
                 continue;
             }
 
@@ -72,6 +77,7 @@ public static class CopybookMemberContract
         var records = entries.Count(e => e.Level == 1);
         var members = new List<CopybookMember>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var memberOf = new Dictionary<Entry, string>(ReferenceEqualityComparer.Instance);
         foreach (var e in entries)
         {
             if (e.CobolName.Equals("FILLER", StringComparison.OrdinalIgnoreCase)) continue;
@@ -83,12 +89,20 @@ public static class CopybookMemberContract
             var (cs, java) = e.Level == 88 ? ("bool", "boolean")
                 : e.IsGroup ? ("string", "String")
                 : ScalarTypes(e.Picture, e.Text);
+            memberOf[e] = name;
+            var condition = e.Level == 88 && ConditionValues.Match(e.Text) is { Success: true } values
+                ? ((string? Owner, string Values)?)(e.Owner is not null && memberOf.TryGetValue(e.Owner, out var owner) ? owner : null,
+                    values.Groups["values"].Value.Trim())
+                : null;
             members.Add(new CopybookMember(e.CobolName, name, cs + Rank(e.Dimensions, cs: true), java + Rank(e.Dimensions, cs: false),
-                e.DeclaredLevel));
+                e.DeclaredLevel) { Condition = condition });
         }
 
         return members;
     }
+
+    private static readonly Regex ConditionValues = new(
+        @"\bVALUES?\s+(?:(?:IS|ARE)\s+)?(?<values>.+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static string MemberName(string cobolName, string typeName)
     {
@@ -104,10 +118,26 @@ public static class CopybookMemberContract
     public static string Render(IReadOnlyList<CopybookMember> members, string targetLanguage, string indent)
     {
         var java = !ConversionNamespacePolicy.IsCSharp(targetLanguage);
-        return string.Join(Environment.NewLine, members
+        string Cased(string name) => java ? char.ToLowerInvariant(name[0]) + name[1..] : name;
+        var lines = members
             .GroupBy(m => java ? m.JavaType : m.CSharpType)
-            .Select(g => indent + g.Key + ": " + string.Join(", ",
-                g.Select(m => java ? char.ToLowerInvariant(m.Name[0]) + m.Name[1..] : m.Name))));
+            .Select(g => indent + g.Key + ": " + string.Join(", ", g.Select(m => Cased(m.Name))))
+            .ToList();
+        // A condition's values are part of the copybook: without them neither the owner nor a user can
+        // implement the boolean, and a strict model refuses rather than guess them.
+        var conditionLines = new List<string>();
+        foreach (var member in members)
+        {
+            if (member.Condition is not { } condition) continue;
+            conditionLines.Add(indent + "  " + Cased(member.Name) + ": "
+                + (condition.Owner is { } owner ? Cased(owner) : "the record") + " VALUE " + condition.Values);
+        }
+        if (conditionLines.Count > 0)
+        {
+            lines.Add(indent + "88 conditions (true when the member holds one of the values; SET … TO TRUE stores the first):");
+            lines.AddRange(conditionLines);
+        }
+        return string.Join(Environment.NewLine, lines);
     }
 
     private static string Rank(int dimensions, bool cs) =>

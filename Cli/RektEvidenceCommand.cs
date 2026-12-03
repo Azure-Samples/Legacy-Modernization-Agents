@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.CommandLine.Invocation;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
 
 namespace CobolToQuarkusMigration.Cli;
@@ -11,13 +12,14 @@ public static class RektEvidenceCommand
     public static readonly string[] Actions =
     [
         "write", "validate", "quarantine", "reset-preprocessed", "provenance", "stage", "validate-definition",
-        "dependency-search-view", "commarea-closure", "shadowed-copybooks",
+        "dependency-search-view", "commarea-closure", "shadowed-copybooks", "readiness-snapshot",
     ];
 
     public static Command Build()
     {
         var cmd = new Command("rekt-evidence", "Write, validate and stage hash-bound REKT dependency evidence.");
         var action = new Argument<string>("action", "What to do.").FromAmong(Actions);
+        var repoRoot = new Option<string?>("--repo-root", "Repository root for portable readiness snapshots.");
         var sourceRoot = new Option<string?>("--source-root", "Original source tree.");
         var relativePath = new Option<string?>("--relative-path", "Program path relative to the source root.");
         var outputRoot = new Option<string?>("--output-root", "REKT output (or preprocessed) directory.");
@@ -33,15 +35,18 @@ public static class RektEvidenceCommand
         var transformed = new Option<string?>("--transformed", "Preprocessed file the target was copied from.");
         var derived = new Option<bool>("--derived", "The target is derived from, not a copy of, the source.");
         var estate = new Option<string?>("--estate", "Estate folder under the output root.");
+        var engine = new Option<string>("--engine", () => NativeProducer.Rekt,
+            "Parser that wrote the dependency export (rekt or starforge); write rejects an export from another engine.");
+        engine.FromAmong(NativeProducer.Rekt, NativeProducer.Starforge);
         cmd.AddArgument(action);
         foreach (var option in new Option[]
                  {
-                     sourceRoot, relativePath, outputRoot, stagingRoot, parserSourceRoot, dependencyProfile, sqlDeclarations,
-                     exportExitCode, source, target, transformed, derived, estate,
+                     repoRoot, sourceRoot, relativePath, outputRoot, stagingRoot, parserSourceRoot, dependencyProfile, sqlDeclarations,
+                     exportExitCode, source, target, transformed, derived, estate, engine,
                  })
             cmd.AddOption(option);
 
-        cmd.SetHandler(context =>
+        cmd.SetHandler(async context =>
         {
             var parse = context.ParseResult;
             string Required(Option<string?> option) =>
@@ -51,6 +56,9 @@ public static class RektEvidenceCommand
                 context.ExitCode = parse.GetValueForArgument(action) switch
                 {
                     "commarea-closure" => CommareaClosure(Required(sourceRoot), Required(outputRoot), Required(estate)),
+                    "readiness-snapshot" => await ReadinessSnapshotAsync(
+                        parse.GetValueForOption(repoRoot), Required(sourceRoot), Required(outputRoot),
+                        context.GetCancellationToken()),
                     "dependency-search-view" => Done(() => RektEvidence.DependencySearchView(Required(stagingRoot), Required(relativePath))),
                     "validate-definition" => RektEvidence.DefinitionProblem(Required(source)) is { Length: > 0 } ? 1 : 0,
                     "provenance" => Done(() => RektEvidence.Provenance(Required(source), Required(target))),
@@ -63,7 +71,7 @@ public static class RektEvidenceCommand
                     _ => RektEvidence.Write(Required(sourceRoot), Required(relativePath), Required(outputRoot),
                         parse.GetValueForOption(exportExitCode), parse.GetValueForOption(stagingRoot),
                         parse.GetValueForOption(parserSourceRoot), parse.GetValueForOption(dependencyProfile),
-                        parse.GetValueForOption(sqlDeclarations)),
+                        parse.GetValueForOption(sqlDeclarations), parse.GetValueForOption(engine) ?? NativeProducer.Rekt),
                 };
             }
             catch (Exception error) when (RektEvidence.Caught(error) || BmsSymbolicMap.Caught(error))
@@ -88,7 +96,7 @@ public static class RektEvidenceCommand
     private static int ShadowedCopybooks(string sourceRoot)
     {
         foreach (var path in RektEvidence.OriginalFiles(sourceRoot))
-            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" && RektEvidence.DefinitionProblem(path) is { Length: > 0 })
+            if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".dcl" && RektEvidence.DefinitionProblem(path) is { Length: > 0 })
                 Console.Out.Write(path + "\n");
         return 0;
     }
@@ -99,6 +107,22 @@ public static class RektEvidenceCommand
         var errors = closure["errors"]!.AsArray().Select(error => PyJson.PyStr(error)).ToList();
         if (errors.Count > 0)
             Console.Error.WriteLine($"  ⚠ COMMAREA closure not applied for {estate}: {string.Join("; ", errors.Select(DescribeClosureError))} (details: .commarea-closure.json)");
+        return 0;
+    }
+
+    private static async Task<int> ReadinessSnapshotAsync(
+        string? repoRoot, string sourceRoot, string outputRoot, CancellationToken ct)
+    {
+        var fullSource = Path.GetFullPath(sourceRoot);
+        var fullOutput = Path.GetFullPath(outputRoot);
+        if (!Directory.Exists(fullSource) || !Directory.Exists(fullOutput))
+            return 0;
+        var resolvedRepo = !string.IsNullOrWhiteSpace(repoRoot)
+            ? Path.GetFullPath(repoRoot)
+            : Directory.GetParent(fullSource.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))?.FullName
+              ?? Directory.GetCurrentDirectory();
+        var readiness = await EstateReadiness.AssessAsync(fullSource, fullOutput, selectors: null, ct);
+        EstateReadinessSnapshot.TrySave(resolvedRepo, readiness);
         return 0;
     }
 

@@ -1,4 +1,5 @@
-﻿using CobolToQuarkusMigration.Helpers;
+﻿using CobolToQuarkusMigration.Agents.Infrastructure.Rekt;
+using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
 using CobolToQuarkusMigration.Persistence;
 using CobolToQuarkusMigration.Processes;
@@ -10,7 +11,7 @@ using Microsoft.Extensions.Logging;
 using System.CommandLine;
 using System.Globalization;
 using Microsoft.Extensions.Logging.Console;
-using GitHub.Copilot;
+using Microsoft.Copilot;
 
 namespace CobolToQuarkusMigration;
 
@@ -23,8 +24,13 @@ namespace CobolToQuarkusMigration;
 /// </summary>
 internal static class Program
 {
+    // teach-parser prints its own short progress; the startup banner and info logs would bury it.
+    private static bool QuietStartup;
+
     public static async Task<int> Main(string[] args)
     {
+        QuietStartup = args.FirstOrDefault(a => !a.StartsWith('-')) is "teach-parser";
+        UseUtf8Output();
         // Start live log capture for portal's Live Run Log panel
         var logsDirectory = Path.Combine(Directory.GetCurrentDirectory(), "Logs");
 
@@ -47,7 +53,11 @@ internal static class Program
                     options.LogToStandardErrorThreshold = LogLevel.Trace;
                 });
                 // Suppress verbose JSON-RPC logging from GitHub Copilot SDK
-                builder.AddFilter("GitHub.Copilot.SDK", LogLevel.Warning);
+                builder.AddFilter("Microsoft.Copilot", LogLevel.Warning);
+                if (QuietStartup)
+                {
+                    builder.SetMinimumLevel(LogLevel.Warning);
+                }
             });
             var logger = loggerFactory.CreateLogger(nameof(Program));
             var fileHelper = new FileHelper(loggerFactory.CreateLogger<FileHelper>());
@@ -130,8 +140,13 @@ internal static class Program
         programsOption.AddAlias("-programs");
         rootCommand.AddOption(programsOption);
         var dependencyModeOption = new Option<string?>("--dependency-mode",
-            "Dependency policy: strict (default), draft (eligible whole programs), or partial (source-isolated Spring routines; not verified).");
+            "Dependency policy: assisted (default: converts Verified programs and programs with listed assumptions, blocks the rest with reasons), "
+            + "strict (every program must be Verified), draft (eligible whole programs), or partial (source-isolated Spring routines; not verified).");
         rootCommand.AddOption(dependencyModeOption);
+        var reconvertAllOption = new Option<bool>("--reconvert-all", () => false,
+            "Assisted mode: convert every selected program again, including programs unchanged since their last conversion "
+            + "(same label, assumptions, source and evidence). Same as CONVERSION_RECONVERT_ALL=true.");
+        rootCommand.AddOption(reconvertAllOption);
 
         var configOption = new Option<string>("--config", () => "Config/appsettings.json", "Path to the configuration file")
         {
@@ -184,6 +199,9 @@ internal static class Program
         rootCommand.AddCommand(CobolToQuarkusMigration.Cli.RektPreprocessCommand.Build());
         rootCommand.AddCommand(CobolToQuarkusMigration.Cli.RektPlatformContractsCommand.Build());
 
+        // Site dialect rules for Starforge; only "teach-parser run" uses the AI endpoint.
+        rootCommand.AddCommand(CobolToQuarkusMigration.Cli.TeachParserCommand.Build(() => TeachEndpoint(settingsHelper, logger)));
+
         rootCommand.SetHandler(async (context) =>
         {
             var cobolSource = context.ParseResult.GetValueForOption(cobolSourceOption)!;
@@ -199,7 +217,8 @@ internal static class Program
             await RunMigrationAsync(loggerFactory, logger, fileHelper, settingsHelper, cobolSource,
                 javaOutput, reverseEngineerOutput, reverseEngineerOnly, skipReverseEngineering,
                 reuseRe, configPath, resume, SplitPrograms(programs),
-                context.ParseResult.GetValueForOption(dependencyModeOption));
+                context.ParseResult.GetValueForOption(dependencyModeOption),
+                context.ParseResult.GetValueForOption(reconvertAllOption));
         });
 
         return rootCommand;
@@ -329,8 +348,8 @@ internal static class Program
             {
                 var auth = CobolToQuarkusMigration.Agents.Infrastructure.CopilotAuth.Resolve();
                 Console.WriteLine($"Querying models via GitHub Copilot SDK (auth: {auth.Description})...");
-                using var client = new CopilotClient(CobolToQuarkusMigration.Agents.Infrastructure.CopilotAuth.Apply(
-                    new CopilotClientOptions { Mode = CopilotClientMode.CopilotCli }, auth));
+                await using var client = new CopilotClient(CobolToQuarkusMigration.Agents.Infrastructure.CopilotAuth.Apply(
+                    CobolToQuarkusMigration.Agents.Infrastructure.CopilotAuth.NewOptions(), auth));
                 var models = await client.ListModelsAsync();
                 Console.WriteLine($"Available models ({models.Count}):");
                 foreach (var model in models.OrderBy(m => m.Name))
@@ -429,17 +448,26 @@ internal static class Program
             var repository = new HybridMigrationRepository(sqliteRepository, neo4jRepository, hybridLogger);
             await repository.InitializeAsync();
 
+            var repoRoot = ResolveMcpRepoRoot(databasePath);
+            var factsRoot = Path.Combine(repoRoot, "output", "rekt");
             var targetRunId = runId;
             if (!targetRunId.HasValue)
             {
                 var latest = await repository.GetLatestRunAsync();
                 if (latest is null)
                 {
-                    Console.Error.WriteLine("No migration runs available in the database. Run the migration process first: ./doctor.sh reverse-eng or ./doctor.sh run (rekt-full fills the REKT graph only).");
-                    return;
+                    // Allow MCP chat and readiness tools before any conversion run once rekt-parse/rekt-full has produced evidence.
+                    if (!CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessSnapshot.HasEvidence(factsRoot))
+                    {
+                        Console.Error.WriteLine("No migration runs available in the database. Run the migration process first: ./doctor.sh reverse-eng or ./doctor.sh run (rekt-full fills the REKT graph only).");
+                        return;
+                    }
+                    targetRunId = 0;
                 }
-
-                targetRunId = latest.RunId;
+                else
+                {
+                    targetRunId = latest.RunId;
+                }
             }
 
             // Create EnhancedLogger early so it can track ALL API calls
@@ -482,7 +510,7 @@ internal static class Program
             }
 
             var serverLogger = loggerFactory.CreateLogger<McpServer>();
-            var server = new McpServer(repository, targetRunId.Value, serverLogger, settings.AISettings, chatClient, responsesApiClient);
+            var server = new McpServer(repository, targetRunId.Value, serverLogger, settings.AISettings, chatClient, responsesApiClient, repoRoot, allowAutoNeo4j: true);
             var cts = new CancellationTokenSource();
 
             Console.CancelKeyPress += (sender, args) =>
@@ -498,6 +526,19 @@ internal static class Program
             loggerFactory.CreateLogger(nameof(Program)).LogError(ex, "Error running MCP server");
             Environment.Exit(1);
         }
+    }
+
+    private static string ResolveMcpRepoRoot(string databasePath)
+    {
+        if (Environment.GetEnvironmentVariable("REPO_ROOT") is { Length: > 0 } envRoot)
+            return Path.GetFullPath(envRoot);
+        var dbDir = Path.GetDirectoryName(Path.GetFullPath(databasePath));
+        if (dbDir is not null && string.Equals(Path.GetFileName(dbDir), "Data", StringComparison.OrdinalIgnoreCase))
+        {
+            var parent = Path.GetDirectoryName(dbDir);
+            if (!string.IsNullOrEmpty(parent)) return parent;
+        }
+        return Directory.GetCurrentDirectory();
     }
 
     private static void ConfigureSmartChunking(AppSettings settings, string chatDeployment, ILogger logger)
@@ -577,7 +618,7 @@ internal static class Program
         return false;
     }
 
-    private static async Task RunMigrationAsync(ILoggerFactory loggerFactory, ILogger logger, FileHelper fileHelper, SettingsHelper settingsHelper, string? cobolSource, string? javaOutput, string reverseEngineerOutput, bool reverseEngineerOnly, bool skipReverseEngineering, bool reuseRe, string configPath, bool resume, IReadOnlyList<string>? programSelection = null, string? dependencyMode = null)
+    private static async Task RunMigrationAsync(ILoggerFactory loggerFactory, ILogger logger, FileHelper fileHelper, SettingsHelper settingsHelper, string? cobolSource, string? javaOutput, string reverseEngineerOutput, bool reverseEngineerOnly, bool skipReverseEngineering, bool reuseRe, string configPath, bool resume, IReadOnlyList<string>? programSelection = null, string? dependencyMode = null, bool reconvertAll = false)
     {
         try
         {
@@ -590,6 +631,8 @@ internal static class Program
             if (dependencyMode is not null || Environment.GetEnvironmentVariable(ConversionEligibility.EnvironmentVariable) is { Length: > 0 })
                 settings.ConversionSettings.DependencyMode = ConversionEligibility.ValidateMode(
                     dependencyMode ?? Environment.GetEnvironmentVariable(ConversionEligibility.EnvironmentVariable)!);
+            if (reconvertAll || CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedIncremental.ReconvertAllFromEnvironment())
+                settings.ConversionSettings.ReconvertAll = true;
             if (ConversionEligibility.IsDraft(settings.ConversionSettings) || ConversionEligibility.IsPartial(settings.ConversionSettings))
             {
                 if (reverseEngineerOnly)
@@ -597,6 +640,24 @@ internal static class Program
                 skipReverseEngineering = true;
                 reuseRe = false;
                 logger.LogWarning("PARTIAL DRAFT — NOT VERIFIED: skipping reverse engineering/reused context; only independently justified whole programs may convert.");
+            }
+
+            if (!string.IsNullOrEmpty(settings.ApplicationSettings.CobolSourceFolder))
+            {
+                // Parser evidence records real paths; a symlinked checkout (macOS /tmp) must compare the same form.
+                if (Directory.Exists(settings.ApplicationSettings.CobolSourceFolder))
+                    settings.ApplicationSettings.CobolSourceFolder = PyCompat.Resolve(settings.ApplicationSettings.CobolSourceFolder);
+                var repositoryRoot = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
+                var scope = EstateEvidenceScope.Resolve(settings.ApplicationSettings.CobolSourceFolder,
+                    ConversionEligibility.FactsDirectory(repositoryRoot),
+                    programSelection is { Count: > 0 } ? programSelection : settings.ApplicationSettings.ProgramSelection);
+                if (scope.Widened)
+                {
+                    Console.WriteLine($"📂 {scope.Estate} was parsed together with the rest of {scope.SourceRoot}; " +
+                        "converting its programs from there so they match the parser's evidence.");
+                    scope.ApplyTo(settings);
+                    programSelection = scope.Selection;
+                }
             }
 
             if (programSelection is { Count: > 0 })
@@ -729,6 +790,25 @@ internal static class Program
 
             // Holds business logic extracted during reverse engineering to be passed into migration
             ReverseEngineeringResult? reverseEngResultForMigration = null;
+
+            // Reverse engineering reads every program and needs complete evidence; an assisted run with
+            // assumptions or blocks converts without it rather than failing before any conversion.
+            if (!skipReverseEngineering && !reverseEngineerOnly && ConversionEligibility.IsAssisted(settings.ConversionSettings))
+            {
+                var preview = ConversionEligibility.Preview(
+                    await fileHelper.ScanDirectoryForCobolFilesAsync(settings.ApplicationSettings.CobolSourceFolder),
+                    Path.GetFullPath(settings.ApplicationSettings.CobolSourceFolder),
+                    ConversionEligibility.FactsDirectory(RepositoryRootLocator.ConfiguredOrCurrentDirectory()),
+                    settings.ConversionSettings);
+                if (!preview.Verified)
+                {
+                    skipReverseEngineering = true;
+                    reuseRe = false;
+                    var notVerified = preview.Programs.Count(program => program.Label != CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedLabels.Verified);
+                    Console.WriteLine($"ℹ️  Skipping reverse engineering: {notVerified} of {preview.Programs.Count} program(s) are not Verified, " +
+                        "and reverse engineering needs complete evidence for every program. Conversion continues in assisted mode.");
+                }
+            }
 
             // Step 1: Run reverse engineering if requested (and not skipped)
             if (!skipReverseEngineering || reverseEngineerOnly)
@@ -1003,6 +1083,9 @@ internal static class Program
                         ? "Source-isolated partial conversion generated — NOT VERIFIED. See partial-tree-plan.json; excluded routines are not implemented."
                         : ConversionEligibility.IsDraft(settings.ConversionSettings)
                         ? "Partial draft generated — NOT VERIFIED. See draft-conversion-plan.json for eligible and blocked programs."
+                        : ConversionEligibility.IsAssisted(settings.ConversionSettings)
+                            && CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedConversionPlan.Load(outputFolder) is { Verified: false } assistedPlan
+                        ? AssistedRunOutcome.Message(assistedPlan)
                         : "Migration process completed successfully."
                     : $"Migration finished with failed validation (exit code {Environment.ExitCode}); inspect the migration report.");
                 Console.WriteLine($"  📊 {(ConversionEligibility.IsDraft(settings.ConversionSettings) ? "Selected-input routing (not converted output)" : "Stats")}: {migrationStats.TotalFiles} files ({migrationStats.DirectFiles} direct, {migrationStats.ChunkedFiles} chunked)");
@@ -1236,15 +1319,19 @@ internal static class Program
             applicationSettings.JavaOutputFolder = javaOutput;
         }
 
-        // doctor.sh exports these from Config/ai-config.local.env; the portal binds the same names
-        // through ASP.NET configuration, so both processes reach the same graph.
+        // doctor.sh exports ApplicationSettings__Neo4j__*; direct dotnet run and load-config.sh set NEO4J_*.
         if (applicationSettings.Neo4j is { } neo4j)
         {
             if (Environment.GetEnvironmentVariable("ApplicationSettings__Neo4j__Uri") is { Length: > 0 } neo4jUri)
             {
                 neo4j.Uri = neo4jUri;
             }
-            if (Environment.GetEnvironmentVariable("ApplicationSettings__Neo4j__Password") is { Length: > 0 } neo4jPassword)
+            else if (Environment.GetEnvironmentVariable("NEO4J_BOLT_PORT") is { Length: > 0 } neo4jBoltPort)
+            {
+                neo4j.Uri = $"bolt://localhost:{neo4jBoltPort}";
+            }
+            if ((Environment.GetEnvironmentVariable("ApplicationSettings__Neo4j__Password")
+                ?? Environment.GetEnvironmentVariable("NEO4J_PASSWORD")) is { Length: > 0 } neo4jPassword)
             {
                 neo4j.Password = neo4jPassword;
             }
@@ -1281,7 +1368,7 @@ internal static class Program
                 Console.WriteLine($"   Expected: 'Java' or 'CSharp'. Falling back to: {applicationSettings.TargetLanguage}");
             }
         }
-        else
+        else if (!QuietStartup)
         {
             Console.WriteLine($"🎯 TARGET_LANGUAGE env var not set, using config default: {applicationSettings.TargetLanguage}");
         }
@@ -1372,6 +1459,24 @@ internal static class Program
             && int.TryParse(repairRounds, out var rrVal) && rrVal >= 0)
             compileGate.MaxRepairRounds = rrVal;
 
+        // The parity post-pass is static and reads the environment, so the effective value is published there.
+        var parityRepair = settings.ParityRepair ??= new ParityRepairSettings();
+        if (Environment.GetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable) is { Length: > 0 } parityParallel
+            && int.TryParse(parityParallel, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ppVal) && ppVal >= 1)
+            parityRepair.MaxConcurrentRepairs = ppVal;
+        Environment.SetEnvironmentVariable(ConversionParityPostPass.MaxParallelRepairsVariable,
+            Math.Max(1, parityRepair.MaxConcurrentRepairs).ToString(CultureInfo.InvariantCulture));
+        if (Environment.GetEnvironmentVariable("PARITY_REPAIR_FOCUS_MIN_TOKENS") is { Length: > 0 } focusTokens
+            && int.TryParse(focusTokens, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ftVal) && ftVal >= 0)
+            parityRepair.FocusedPromptMinTokens = ftVal;
+        if (Environment.GetEnvironmentVariable("PARITY_REPAIR_REASONING_EFFORT") is { Length: > 0 } parityEffort)
+            parityRepair.ReasoningEffort = parityEffort.Trim();
+        if (Environment.GetEnvironmentVariable(RepairBatchPlanner.MaxBatchesVariable) is { Length: > 0 } parityBatches
+            && int.TryParse(parityBatches, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pbVal) && pbVal >= 1)
+            parityRepair.MaxBatches = pbVal;
+        Environment.SetEnvironmentVariable(RepairBatchPlanner.MaxBatchesVariable,
+            Math.Max(1, parityRepair.MaxBatches).ToString(CultureInfo.InvariantCulture));
+
         // ── Speed-profile overrides for ChunkingSettings ────────────────────
         var chunkingSettings = settings.ChunkingSettings ??= new ChunkingSettings();
 
@@ -1419,6 +1524,10 @@ internal static class Program
         }
 
         var command = args.FirstOrDefault(a => !a.StartsWith('-'));
+        if (command is "teach-parser")
+        {
+            return args.SkipWhile(a => a != "teach-parser").Skip(1).FirstOrDefault(a => !a.StartsWith('-')) is "run";
+        }
 
         // doctor.sh calls list-models during setup to populate the model picker, before any
         // config file has been written; its handler talks to the Copilot SDK, not Azure.
@@ -1430,8 +1539,33 @@ internal static class Program
 
     // The live log is the portal's view of a conversion run. Offline helpers (program-facts,
     // jcl-facts, …) run during scans and must neither truncate it nor print its header.
+    // Windows writes redirected output in the OEM code page, which turns the status emoji into "??" in Git Bash and logs.
+    private static void UseUtf8Output()
+    {
+        try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); }
+        catch (IOException) { }
+    }
+
     internal static bool CapturesLiveLog(string[] args) =>
-        RequiresAiSettings(args) && args.FirstOrDefault(a => !a.StartsWith('-')) is not "mcp";
+        RequiresAiSettings(args) && args.FirstOrDefault(a => !a.StartsWith('-')) is not ("mcp" or "teach-parser");
+
+    private static CobolToQuarkusMigration.Cli.TeachAiEndpoint TeachEndpoint(SettingsHelper settingsHelper, ILogger logger)
+    {
+        var settings = settingsHelper.LoadSettingsAsync<AppSettings>("Config/appsettings.json").GetAwaiter().GetResult() ?? new AppSettings();
+        OverrideSettingsFromEnvironment(settings);
+        var ai = settings.AISettings;
+        var service = string.IsNullOrWhiteSpace(ai.ServiceType) ? "AzureOpenAI" : ai.ServiceType.Trim();
+        var copilot = service.StartsWith("GitHubCopilot", StringComparison.OrdinalIgnoreCase);
+        var endpoint = copilot ? "your signed-in GitHub Copilot account"
+            : string.IsNullOrWhiteSpace(ai.ChatEndpoint) ? ai.Endpoint : ai.ChatEndpoint;
+        if (!copilot && string.IsNullOrWhiteSpace(endpoint))
+        {
+            throw new InvalidOperationException("no endpoint configured");
+        }
+
+        return new CobolToQuarkusMigration.Cli.TeachAiEndpoint(service, endpoint, ai.ResolveChatModelId(),
+            () => ChatClientFactory.CreateChatClientFromSettings(ai, logger));
+    }
 
     // Matched against the literals shipped in ai-config.env.example. An unedited placeholder that
     // passes validation resurfaces as a DNS or auth failure, not as "you have not configured this".
@@ -1538,7 +1672,10 @@ internal static class Program
                 try
                 {
                     var auth = CobolToQuarkusMigration.Agents.Infrastructure.CopilotAuth.Resolve();
-                    Console.WriteLine($"🔐 GitHub Copilot auth: {auth.Description}");
+                    if (!QuietStartup)
+                    {
+                        Console.WriteLine($"🔐 GitHub Copilot auth: {auth.Description}");
+                    }
                 }
                 catch (InvalidOperationException ex)
                 {
@@ -1587,6 +1724,11 @@ internal static class Program
             var endpoint = Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
             var modelId = Environment.GetEnvironmentVariable("AZURE_OPENAI_MODEL_ID");
             var deployment = Environment.GetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT_NAME");
+
+            if (QuietStartup)
+            {
+                return true;
+            }
 
             Console.WriteLine($"✅ Configuration Validation Successful ({serviceType})");
             Console.WriteLine("=====================================");

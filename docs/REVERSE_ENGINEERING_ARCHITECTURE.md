@@ -1,4 +1,4 @@
-**Last updated**: 2026-11-18
+**Last updated**: 2026-11-30
 
 # Reverse Engineering Process Architecture
 
@@ -21,6 +21,24 @@ The `BusinessLogicExtractorAgent` analyzes COBOL source code and produces human-
 | **Business Rules** | Validation logic as requirements | "Account number must be 10 digits" |
 | **Data Dictionary** | Field meanings in business terms | `WS-CUST-BAL` → "Customer Current Balance" |
 | **Dependencies** | What other programs/copybooks it needs | CALLS: PAYMENT.cbl, COPIES: COMMON.cpy |
+
+### Parser facts (Starforge)
+
+Step 2 of a reverse-engineering run reads the Starforge parser evidence for the selected programs (`output/rekt/`, or `REKT_FACTS_FOLDER`). Evidence is reused when its recorded source hash matches the current file. Programs with missing or out-of-date evidence are parsed with `./doctor.sh rekt-parse`, limited to those programs, when they are under `source/`; set `RE_PARSER_STEP=off` to skip the parse. This parse runs with `STARFORGE_TEACH=off` and no input, so it never asks a question or calls your AI endpoint to teach the parser; run `./doctor.sh teach-parser` yourself for that. The step shows in the progress output and in the AI Loop (sub-stage **Starforge parse**; a fallback is recorded when no facts are available).
+
+The report gets a **Parser Facts (Starforge)** section with no model call:
+
+| Section | Content |
+|---------|---------|
+| Program Inventory | Each program, its read status (Full, Partial, Low) and whether its evidence is verified, not verified, stale or not parsed |
+| Call Map | CALL, CICS LINK and XCTL targets |
+| Data Access | SQL tables with operations, CICS and COBOL files with organization, TD queues, copybooks |
+| CICS Transactions and Screens | Transaction IDs and BMS maps (with mapset) |
+| Batch Jobs (JCL) | Jobs from the JCL facts and the programs each step runs |
+| Platform Contracts | Runtime services and platform copybooks the program uses |
+| Gaps | Programs not parsed, out of date, partly read, missing copybooks and evidence issues |
+
+Every fact is marked **parser** (verified against the current source), **parser (partial)** (current evidence that did not pass every check) or **AI-inferred** (from the model only). Parser edges are authoritative: when the full dependency check does not pass, the dependency map keeps the verified parser edges and adds the model's copybooks only for programs the parser could not verify. `BusinessLogicExtractorAgent` receives a short block (at most 1,500 characters) of each program's parser facts. When no evidence can be read or made, the run continues with AI-only analysis and the report says why.
 
 ### Why This Helps
 
@@ -312,6 +330,12 @@ sequenceDiagram
     FileHelper-->>Process: List<CobolFile>
     end
     
+    rect rgba(129, 199, 132, 0.3)
+    Note over Process,FS: Parser Facts (no model)
+    Process->>FS: Read output/rekt evidence; parse missing or stale programs (doctor.sh rekt-parse)
+    FS-->>Process: Parser facts per program
+    end
+
     rect rgba(100, 181, 246, 0.3)
     Note over Process,ChunkedProcess: Step 2: Size-Based Routing
     Process->>SizeRouter: Categorize files by size

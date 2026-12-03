@@ -25,7 +25,7 @@ public class ManagedRun
     public string Command { get; init; } = "";
     public string TargetLanguage { get; set; } = "Java";
     public string SpeedProfile { get; set; } = "balanced";
-    public string DependencyMode { get; set; } = "strict";
+    public string DependencyMode { get; set; } = ConversionEligibility.DefaultMode;
     public string Status { get; set; } = "pending";  // pending | running | paused | completed | failed | stopped
     public DateTime StartedAt { get; set; } = DateTime.UtcNow;
     public DateTime? CompletedAt { get; set; }
@@ -140,6 +140,7 @@ public class ProcessManager : IDisposable
 {
     private readonly ConcurrentDictionary<string, ManagedRun> _runs = new();
     private readonly string _repoRoot;
+    internal string RepoRoot => _repoRoot;
     private readonly string _dotnetExecutable;
     private readonly string? _cliAssembly;
     private DependencyReadinessCache? _readinessCache;
@@ -163,19 +164,48 @@ public class ProcessManager : IDisposable
         return WithSourceFolderId(readiness, sourceRoot);
     }
 
-    // Whole-estate readiness for display only; launches call AssessDependenciesAsync for a fresh check.
-    // refresh discards the cached assessment, so an explicit refresh always re-reads every input.
+    // Whole-estate readiness for display and chat; launches call AssessDependenciesAsync for a fresh SHA-256 check.
+    // refresh discards both the in-memory cache and disk snapshot so every input is re-read and re-hashed.
     public async Task<DependencyReadiness> GetEstateReadinessAsync(
         string? sourceFolder = null, CancellationToken ct = default, bool refresh = false)
     {
         var sourceRoot = ResolveSourceRoot(sourceFolder);
         var factsRoot = ResolveFactsRoot(null);
-        _readinessCache ??= new DependencyReadinessCache([Path.Combine(_repoRoot, "tools")]);
-        if (refresh) _readinessCache.Invalidate(sourceRoot, factsRoot);
+        _readinessCache ??= new DependencyReadinessCache([
+            Path.Combine(_repoRoot, "tools"),
+            Path.Combine(_repoRoot, "contracts"),
+            Path.Combine(_repoRoot, "Config"),
+        ]);
+        if (refresh)
+        {
+            _readinessCache.Invalidate(sourceRoot, factsRoot);
+            var fresh = await _readinessCache.GetAsync(sourceRoot, factsRoot,
+                token => DependencyReadiness.LoadOrAssessAsync(_repoRoot, sourceRoot, factsRoot, token, forceRefresh: true), ct,
+                DependencyReadiness.ReferencedInputs);
+            return WithSourceFolderId(fresh, sourceRoot);
+        }
         var readiness = await _readinessCache.GetAsync(sourceRoot, factsRoot,
-            token => DependencyReadiness.AssessAsync(sourceRoot, factsRoot, null, token), ct,
+            token => DependencyReadiness.LoadOrAssessAsync(_repoRoot, sourceRoot, factsRoot, token, forceRefresh: false), ct,
             DependencyReadiness.ReferencedInputs);
         return WithSourceFolderId(readiness, sourceRoot);
+    }
+
+    public async Task<CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadiness?> TryGetEstateReadinessAsync(
+        string? sourceFolder = null, CancellationToken ct = default)
+    {
+        var factsRoot = ResolveFactsRoot(null);
+        if (!CobolToQuarkusMigration.Agents.Infrastructure.Facts.EstateReadinessSnapshot.HasEvidence(factsRoot))
+            return null;
+        try
+        {
+            var sourceRoot = ResolveSourceRoot(sourceFolder);
+            if (!Directory.Exists(sourceRoot)) return null;
+            return (await GetEstateReadinessAsync(sourceFolder, ct)).ToEstateReadiness();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     private DependencyReadiness WithSourceFolderId(DependencyReadiness readiness, string sourceRoot) =>
@@ -216,7 +246,7 @@ public class ProcessManager : IDisposable
             Name = string.IsNullOrWhiteSpace(name) ? $"launch-{DateTime.UtcNow:HHmmss}" : name,
             TargetLanguage = targetLanguage,
             SpeedProfile = speedProfile,
-            DependencyMode = extraEnv?.GetValueOrDefault("CONVERSION_DEPENDENCY_MODE") ?? "strict",
+            DependencyMode = extraEnv?.GetValueOrDefault("CONVERSION_DEPENDENCY_MODE") ?? ConversionEligibility.DefaultMode,
         };
         _runs[run.RunId] = run;
         run.Save = () => PersistRun(run);
@@ -423,6 +453,29 @@ public class ProcessManager : IDisposable
             return directory;
         }
         return ConversionEligibility.FactsDirectory(_repoRoot);
+    }
+
+    // An assisted run with any assumption, block or skip is partial, never a plain "completed".
+    private bool AssistedVerified(ManagedRun run)
+    {
+        if (run.DependencyMode != "assisted" || string.IsNullOrWhiteSpace(run.OutputFolder)) return true;
+        try
+        {
+            return AssistedPlan(run) is not { Verified: false };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    // The plan the run's gate wrote into its output folder; null before the gate ran or for other modes.
+    public CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedConversionPlan? AssistedPlan(ManagedRun run)
+    {
+        if (string.IsNullOrWhiteSpace(run.OutputFolder)) return null;
+        var folder = Path.GetFullPath(Path.Combine(_repoRoot, run.OutputFolder));
+        if (!folder.StartsWith(_repoRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
+        return CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedConversionPlan.Load(folder);
     }
 
     private string ReserveOutputFolder(string targetLanguage)
@@ -656,7 +709,7 @@ public class ProcessManager : IDisposable
             run.AppendLog(line);
     }
 
-    private static async Task MonitorProcessAsync(ManagedRun run, Task stdout, Task stderr)
+    private async Task MonitorProcessAsync(ManagedRun run, Task stdout, Task stderr)
     {
         if (run.Process == null) return;
 
@@ -670,7 +723,7 @@ public class ProcessManager : IDisposable
             if (run.Status is "running" or "paused")
             {
                 run.Status = run.Process.ExitCode == 0 && run.Error is null
-                    ? run.DependencyMode is "draft" or "partial" ? "partial" : "completed" : "failed";
+                    ? run.DependencyMode is "draft" or "partial" || !AssistedVerified(run) ? "partial" : "completed" : "failed";
             }
 
             if (run.Process.ExitCode != 0 && run.Status is not ("stopped" or "interrupted"))

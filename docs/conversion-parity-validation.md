@@ -1,4 +1,4 @@
-**Last updated**: 2026-10-22
+**Last updated**: 2026-12-01
 
 # Conversion Parity Validation
 
@@ -68,8 +68,9 @@ An axis with at least one expected symbol and **no code match at all** is theref
 
 ## What is deliberately not scored
 
-- `FILLER`, level-88 condition names, level-66 renames and generated `TypedRecord*` types are excluded from `dataFields`. They are not storage a conversion is expected to reproduce.
+- `FILLER`, level-88 condition names, level-66 renames and generated `TypedRecord*` types are excluded from `dataFields`. They are not storage a conversion is expected to reproduce. When a source declares no storage fields at all, such as a copybook of only condition names (IBM's `CEEIGZCT`), its condition names are compared on `dataFields` instead, because they are the whole contract.
 - Data nodes attributed to the `PROCEDURE DIVISION` are excluded. The parser surfaces COBOL special registers such as `WHEN-COMPILED` as data items with `sourceSection: PROCEDURE_DIVISION`; they are injected by the compiler, not declared by the program, so no conversion can carry them. Real storage always carries `WORKING_STORAGE`, `LINKAGE` or `FILE`.
+- Unreferenced copybook fields are excluded when scoring a program (`!IsCopybook`) whose unexpanded COBOL source includes at least one copybook (`COPY`, `-COPY`, `-INC`, `++INCLUDE`, or `EXEC SQL INCLUDE`). `StructuralContext.DataStructure` comes from copy-expanded COBOL, so a shared union copybook (such as a multi-record `DFHCOMMAREA`) otherwise expects dozens of fields the program never declares or touches. Only fields whose identifier—or direct level-88 condition name—appears in non-comment, non-literal program text remain expected; excluded counts are recorded in `dataFields.excluded` and `evidenceNotes`. Copybook artifacts themselves (`IsCopybook == true`) still score every declared member, and programs without unexpanded source or include directives retain all `DataStructure` fields.
 - Fields declared only by an auto-generated stub copybook are excluded — see *Evidence quality* below.
 - A `PERFORM ... UNTIL` operand that is also a data field is dropped from `procedures`; it names a condition, not a paragraph.
 - `CALL WS-PROGRAM-NAME` is not recorded as a callee. The variable holds a program name at runtime; treating the variable as a dependency would invent one.
@@ -90,7 +91,7 @@ The source-relative sidecar is
 
 | Field | Required evidence |
 |---|---|
-| `schemaVersion`, `producer` | Sidecar schema `1`, producer `cobol-rekt/dependency`; not an inferred parser version |
+| `schemaVersion`, `producer` | Sidecar schema `1`, producer `starforge/dependency` (`cobol-rekt/dependency` in scans from the removed Java parser); not an inferred parser version |
 | `relativePath`, `originalSourcePath`, `originalSourceSha256` | Exact selected-source-relative identity, absolute original path, SHA256 of original file bytes |
 | `exportPath`, `exportSha256`, `exportExitCode` | Absolute active REKT dependency export, its raw-byte SHA256 and successful export exit |
 | `coverage` | Explicit parser-backed `complete` for each of `COPY`, `CALL`, `EXEC_SQL`, `EXEC_CICS`, `FILE_IO`; missing, `partial` and `unavailable` block |
@@ -212,6 +213,26 @@ Each run writes `conversion-parity.json` beside the generated code and appends a
 
 For a failing source with available authoritative COBOL, the repair agent receives that source, its generated files and the measured gaps. It must return exactly those file keys, preserving identities and existing APIs. Related compiler context is read-only. Missing copybook definitions must not be invented to improve a score or satisfy compilation.
 
+For large Java programs the prompt is focused. Instead of the whole COBOL and the whole Java, it holds the gaps, only the COBOL lines they refer to (the missing paragraphs and the paragraphs that PERFORM them, the declarations of missing fields with their group items, and the paragraphs with the missing CALLs or SQL tables), and a view of each Java file: package, imports, fields and method signatures, with full bodies only for methods whose names or comments match those paragraphs. The model returns only the members it adds or changes, and the host merges them into the whole files before the usual checks. Small programs (whole-file prompt under `ParityRepair.FocusedPromptMinTokens`, default 15000 estimated tokens), C# output, compile repair, and cases where the slice cannot be built (for example a stub or an enum) still send whole files. Each repair logs both prompt sizes and records them as a `parity_repair_prompt` event in the run metrics.
+
+### Repairs too large for one prompt
+
+A repair prompt is split into batches when:
+
+- it is over a known input limit (a configured `ContextWindowSize` or a limit the provider stated);
+- the provider rejects it as too large; or
+- the focused COBOL excerpt (40,000 characters) cannot hold the lines of every gap.
+
+Each batch is a normal model call for a few gaps. It carries only the COBOL those gaps refer to and is recorded as `<program> batch 2/3` in the run metrics and the AI Loop progress line.
+
+- **Parity repair:** one round runs the batches one after another, at most `PARITY_REPAIR_MAX_BATCHES` (default 6). Each batch is checked like a whole repair: the score must improve with no axis going down. A batch that passes is written, so the next batch sees it. One that fails is dropped and its gaps are told why in the next round. Gaps beyond the batch limit wait for the next round. So the most model calls per program are `PARITY_REPAIR_MAX_ROUNDS` × `PARITY_REPAIR_MAX_BATCHES`.
+- **Java batches** use the focused view: fields and signatures, with full bodies only for the methods the gaps map to.
+- **C# batches** have no member view. They send whole files with only the batch's COBOL, and only when that fits. Otherwise each gap is reported as too large to repair.
+- **Compile repair (Java and C#)** sends one batch per file per round, and the round's build checks it with the same rules as before. Java batches group errors by the method or nested type they sit in and send only those bodies. C# batches group errors by code and message and keep the whole file. If the last batch's errors are still there in the next round, the next batch moves to a different group. Otherwise it starts again with the first remaining group. `COMPILE_REPAIR_MAX_ROUNDS` still bounds the calls.
+- **Too large to repair:** a gap or error group whose prompt does not fit even alone is never sent. The report lists it under "Too large to repair even alone". The other gaps continue.
+
+The report's repair table shows the batch calls per program.
+
 Candidates are accepted only after deterministic revalidation shows increased code coverage without losing coverage on another axis. Comment-only name additions do not establish improvement. Rejected candidates leave the original files intact; interrupted writes restore the originals. The report records attempts, accepted repairs and rejection notes.
 
 After compiler repairs, parity is measured again from the files actually on disk. Repair history is retained, but the final score is never copied from the pre-build measurement. A successful compiler cannot turn a missing, diagnostic-only or conflicting conversion into a completed migration.
@@ -222,7 +243,11 @@ After compiler repairs, parity is measured again from the files actually on disk
 |---|---|---|
 | `MIN_PROGRAM_SCORE` | `0.75` | Score below which a program is counted as below threshold. Clamped to `[0,1]`; an unparseable value logs a warning and falls back to the default. |
 | `ON_LOW_SCORE` | `warn` | `warn` reports only. `stop` additionally sets exit code `4`. |
-| `PARITY_REPAIR_MAX_ROUNDS` | `2` | Maximum repair attempts per source; `0` measures only. Invalid or negative repair limits are rejected. |
+| `PARITY_REPAIR_MAX_ROUNDS` | `2` | Maximum repair attempts per source; `0` measures only. A rejected or empty answer uses an attempt, and the next attempt is told why. Invalid or negative repair limits are rejected. |
+| `PARITY_REPAIR_MAX_PARALLEL` | `4` | Programs repaired at the same time (`ParityRepair.MaxConcurrentRepairs` in `Config/appsettings.json`). `1` repairs one at a time. Each program's repair and recheck touch only its own files, and the report keeps program order. |
+| `PARITY_REPAIR_FOCUS_MIN_TOKENS` | `15000` | Whole-file repair prompts at or above this many estimated tokens are replaced by a focused prompt for Java (`ParityRepair.FocusedPromptMinTokens`). Set it very high to always send whole files. |
+| `PARITY_REPAIR_MAX_BATCHES` | `6` | Most batches one repair round sends for a program whose repair prompt does not fit the model (`ParityRepair.MaxBatches`). Gaps beyond them wait for the next round. Must be a positive integer. |
+| `PARITY_REPAIR_REASONING_EFFORT` | `medium` | Reasoning tier of the model profile used for parity repair (`ParityRepair.ReasoningEffort`): `low`, `medium`, `high`, or `auto` to pick it from source complexity like other agents. Compile repair is not affected. |
 
 Under `stop`, the migration pipeline also rejects sources that could not be evaluated. Missing evidence is not a pass. Missing or diagnostic-only conversions fail completion even under `warn`; the policy controls structural-score acceptance, not whether source coverage may be silently omitted.
 

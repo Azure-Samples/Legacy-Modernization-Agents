@@ -23,7 +23,7 @@ const deferred = () => {
 };
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(fetcher) {
+function fixture(fetcher, globals = {}) {
   const listeners = new Map(), timers = new Map(), calls = [];
   let timerId = 0;
   const motion = {};
@@ -42,12 +42,13 @@ function fixture(fetcher) {
     fetch: (url, options) => {
       calls.push({ url, signal: options.signal });
       return fetcher(url, options, calls.length);
-    }
+    },
+    ...globals
   });
   vm.runInContext(readinessSource, context);
   vm.runInContext(source, context);
   const view = new context.window.AiLoopView('root');
-  return { view, document, root, timers, calls, listeners, motion };
+  return { view, window: context.window, document, root, timers, calls, listeners, motion };
 }
 
 test('native results explain input and parser gaps without treating recorded bindings as current files', () => {
@@ -339,6 +340,19 @@ test('repeated phases remain current and gate outcomes are independent evidence'
   assert.doesNotMatch(warning, /ail-phase-gate-pass|ail-phase-active/);
 });
 
+test('step progress shows position and escaped detail, and no bar without a total', () => {
+  const { view } = fixture(() => { throw new Error('unexpected fetch'); });
+  const html = view.renderLoop([{ name: 'Compile gate' }], { status: 'running', currentStage: 'Compile gate',
+    progress: { stage: 'Compile gate', done: 2, total: 5, detail: 'Repair round 2: 40 → 6 <errors>' } });
+  assert.match(html, /aria-valuenow="2"/);
+  assert.match(html, /width:40%/);
+  assert.match(html, /<strong>Compile gate<\/strong> · 2 of 5 · Repair round 2: 40 → 6 &lt;errors&gt;/);
+  const untotalled = view.renderLoop([], { status: 'running', progress: { stage: 'Parity', done: 0, total: 0, detail: 'Starting' } });
+  assert.doesNotMatch(untotalled, /role="progressbar"/);
+  assert.match(untotalled, /<strong>Parity<\/strong> · Starting/);
+  assert.doesNotMatch(view.renderLoop([], { status: 'running' }), /ail-step-progress/);
+});
+
 test('only recorded outstanding instrumented requests establish live request activity', () => {
   const { view } = fixture(() => { throw new Error('unexpected fetch'); });
   const summary = { status: 'running', currentStage: 'COBOL Analysis', startedRequests: 2 };
@@ -552,4 +566,210 @@ test('the native activity feed opens by default only while the scan is running',
   assert.match(f.view.renderNative(d('completed')), /<details id="ail-native-log" data-ail-open="false">/);
   assert.ok(f.view.renderNative(d('running')).indexOf('ail-native-log') < f.view.renderNative(d('running')).indexOf('Program results'),
     'the live feed sits above the program table');
+});
+
+test('teach-parser sessions show the exact text sent, the AI answer, the check and the choice, escaped', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const d = { ...detail('teach-x'), summary: { runId: 'teach-x', activityKind: 'teach-parser', activityId: 'teach:t1', status: 'completed' },
+    teach: { name: 't1', manifestPath: 'output/teach-parser/t1/teach.json', sources: ['est'], rulesFile: 'rules.json', mode: 'automatic',
+      endpoint: { service: 'AzureOpenAI', model: 'm1' }, before: { places: 2, groups: 2 }, after: { places: 1, groups: 1 }, savedRules: ['copy-include'],
+      groups: [
+        { label: '++INCLUDE', meaning: 'unknown statement', places: 1, programs: 1, prompt: 'MOVE <W1> TO W2', decision: 'sent',
+          category: 'dialect-rule', explanation: 'Panvalet include.', ruleId: 'copy-include', rule: 'copy alias',
+          check: { fixed: 1, places: 1, passed: true }, outcome: 'Saved.', saved: true },
+        { label: 'XTRACE', prompt: 'XTRACE W1.', decision: 'skipped' },
+        { label: '(no word)', prompt: 'W1.', decision: 'sent', category: 'parser-gap', note: 'gap-expected-statement' }
+      ] } };
+  const html = f.view.renderDetail(d);
+  assert.match(html, /Teach parser/);
+  assert.match(html, /MOVE &lt;W1&gt; TO W2/);
+  assert.doesNotMatch(html, /<W1>/);
+  assert.match(html, /Your AI said/);
+  assert.match(html, /✓ Check passed.*Fixes 1 of 1 place\(s\)\..*Nothing else changed\./s);
+  assert.match(html, /Rule saved/);
+  assert.match(html, /Skipped · nothing sent/);
+  assert.match(html, /2 → 1/);
+  assert.match(html, /2 of 3/);
+  assert.match(html, /Automatic: you agreed once for this estate/);
+  assert.match(html, /teach-parser share gap-expected-statement/);
+  assert.equal(f.view.kindLabel(d.summary), 'Teach parser');
+});
+
+test('work in progress leads the list and is what Follow newest selects', async () => {
+  const f = fixture(url => Promise.resolve(response(isRunList(url) ? {
+    runs: [
+      { runId: '80', status: 'completed', lastEventAt: '2026-10-22T13:10:00Z' },
+      { runId: 'portal-a', activityKind: 'portal-ai', activityId: 'portal:chat:s1', status: 'running', lastEventAt: '2026-10-22T13:00:00Z' },
+      { runId: 'native-b', activityKind: 'native-rekt', mode: 'rekt-parse', activityId: 'native:all', status: 'completed', lastEventAt: '2026-10-22T13:05:00Z' }
+    ], managedRuns: [{ runId: 'm1', status: 'completed', startedAt: '2026-10-22T13:20:00Z' }], pollSeconds: 5, hasMore: false
+  } : detail('portal-a'))));
+  await f.view.loadAndRender();
+  assert.deepEqual([...f.view.runs].map(r => r.runId), ['portal-a', '80', 'native-b']);
+  assert.equal(f.view.selected, 'portal-a');
+  assert.equal(f.view.managedRunId, null);
+  assert.match(f.root.innerHTML, /\[Portal AI\] portal:chat:s1/);
+  assert.match(f.root.innerHTML, /\[Starforge parser\] native:all/);
+});
+
+test('the Parser / Code / Portal AI filter narrows the list, is remembered, and Follow newest stays inside it', async () => {
+  const stored = new Map([['ai-loop-area', 'parser']]);
+  const sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+  const f = fixture(url => Promise.resolve(response(isRunList(url) ? {
+    runs: [
+      { runId: '80', status: 'completed', lastEventAt: '2026-10-22T13:30:00Z' },
+      { runId: 'portal-a', activityKind: 'portal-ai', activityId: 'portal:chat:s1', status: 'completed', lastEventAt: '2026-10-22T13:20:00Z' },
+      { runId: 'teach-t', activityKind: 'teach-parser', activityId: 'teach:t1', status: 'completed', lastEventAt: '2026-10-22T13:10:00Z' },
+      { runId: 'native-b', activityKind: 'native-rekt', mode: 'rekt-parse', activityId: 'native:all', status: 'completed', lastEventAt: '2026-10-22T13:05:00Z' }
+    ], managedRuns: [{ runId: 'm1', status: 'completed', startedAt: '2026-10-22T13:40:00Z' }], pollSeconds: 5, hasMore: false
+  } : detail(new URL(url, 'http://portal').pathname.split('/').pop()))), { sessionStorage });
+  assert.equal(f.view.area, 'parser');
+  await f.view.loadAndRender();
+  assert.equal(f.view.selected, 'teach-t');
+  assert.equal(f.view.managedRunId, null);
+  assert.match(f.root.innerHTML, /\[Teach parser\] teach:t1/);
+  assert.match(f.root.innerHTML, /\[Starforge parser\] native:all/);
+  assert.doesNotMatch(f.root.innerHTML, /portal:chat:s1|Run 80|Managed m1/);
+  assert.match(f.root.innerHTML, /data-ail-area="parser" aria-pressed="true"/);
+
+  f.view.setArea('code');
+  await flush(); await flush();
+  assert.equal(stored.get('ai-loop-area'), 'code');
+  assert.equal(f.view.managedRunId, 'm1', 'the newest code work is the managed launch');
+  assert.doesNotMatch(f.root.innerHTML, /teach:t1|portal:chat:s1/);
+
+  await f.view.select('80');
+  f.view.setArea('portal');
+  await flush(); await flush();
+  assert.equal(f.view.followLatest, true, 'a pinned run outside the area gives way to that area');
+  assert.equal(f.view.selected, 'portal-a');
+  assert.equal(f.view.areaOf({ activityKind: 'migration-history' }), 'code');
+});
+
+test('teach sessions name the AI service and show the tokens the session used', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const d = { ...detail('teach-x'), summary: { runId: 'teach-x', activityKind: 'teach-parser', activityId: 'teach:t1', status: 'completed' },
+    teach: { name: 't1', groups: [], endpoint: { service: 'AzureOpenAI', model: 'm1', endpoint: 'https://example.invalid' },
+      usage: { calls: 3, callsWithTokens: 2, inputTokens: 1200, outputTokens: 80, providers: ['Azure OpenAI'] } } };
+  const html = f.view.renderDetail(d);
+  assert.match(html, /Your AI endpoint: Azure OpenAI · model m1/);
+  assert.match(html, /Model calls: 3 · tokens 1,200 in \/ 80 out/);
+  assert.match(html, /1 without a token count/);
+  assert.doesNotMatch(f.view.renderDetail({ ...d, teach: { ...d.teach, usage: null } }), /Model calls/);
+  assert.equal(f.view.serviceLabel('GitHubCopilotSDK'), 'GitHub Copilot');
+  assert.equal(f.view.serviceLabel('SomethingElse'), 'SomethingElse');
+});
+
+test('portal AI calls show endpoint, model, status and tokens, newest first, with no prompt or answer', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const html = f.view.renderPortal({ ...detail('portal-a'),
+    summary: { runId: 'portal-a', activityKind: 'portal-ai', activityId: 'portal:chat:s1', status: 'running',
+      calls: 1, failedCalls: 0, outstandingRequests: 1, currentStage: 'Waiting for the model: PortalChat (POST /api/chat)' },
+    portal: { label: 'Portal chat', group: 's1', endpoints: ['POST /api/chat'], recordPath: 'output/.metrics/usage/chat.jsonl',
+      totalCalls: 2, callsWithTokens: 1, inputTokens: 12, outputTokens: 34, calls: [
+        { agent: 'PortalChat', endpoint: 'POST /api/chat', model: 'm<1>', status: 'completed', durationMs: 1500,
+          inputTokens: 12, outputTokens: 34, startedAt: '2026-10-22T13:00:00Z', finishedAt: '2026-10-22T13:00:01Z' },
+        { agent: 'ReportChat', endpoint: 'POST /api/chat', model: 'm2', status: 'running', startedAt: '2026-10-22T13:01:00Z' }
+      ] } });
+  assert.match(html, /Waiting for the model: PortalChat/);
+  assert.match(html, /m&lt;1&gt;/);
+  assert.match(html, /12 \/ 34/);
+  assert.match(html, /12 in \/ 34 out/);
+  assert.match(html, /in flight/);
+  assert.ok(html.indexOf('ReportChat') < html.indexOf('m&lt;1&gt;'), 'newest call first');
+  assert.match(html, /session s1/);
+});
+
+test('parser runs show the Starforge engine, estates, outcome counts and taught rules; older journals say not recorded', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const summary = { runId: 'native-p', activityKind: 'native-rekt', mode: 'rekt-parse', status: 'completed', durationMs: 65000 };
+  const recorded = f.view.renderNative({ ...detail('native-p'), summary, native: { programs: [], parser: {
+    engine: 'Starforge', engineRecorded: true, inProcess: true, estates: ['est-a', 'est-b'], estatesRecorded: true,
+    parsed: 5, succeeded: 4, failed: 1, cached: 2, reducedFidelity: 1, notPrograms: 3, running: 0,
+    rulesFile: 'starforge-dialect.local.json', taughtRules: 4, notProgramRules: 3 } } });
+  assert.match(recorded, /Starforge parser/);
+  assert.match(recorded, /Starforge · in-process/);
+  assert.match(recorded, /est-a<\/code>, <code>est-b/);
+  assert.match(recorded, /starforge-dialect.local.json<\/code> · 4 taught rule\(s\)/);
+  assert.match(recorded, /\/api\/ai-loop\/native-p\/native-log/);
+  assert.doesNotMatch(recorded, /Native REKT/);
+  const legacy = f.view.renderNative({ ...detail('native-p'), summary, native: { programs: [], parser: {
+    engine: 'not recorded', engineRecorded: false, estates: ['est-a'], estatesRecorded: false,
+    parsed: 1, succeeded: 1, failed: 0, cached: 0, reducedFidelity: 0, notPrograms: 0, running: 0 } } });
+  assert.match(legacy, /not recorded \(journal predates parser recording\)/);
+  assert.match(legacy, /\(from program paths\)/);
+  assert.match(legacy, /Taught rules: none recorded/);
+});
+
+test('conversion detail names the parser evidence it read and links the parse run when catalogued', () => {
+  const f = fixture(() => Promise.resolve(response({})));
+  const html = f.view.renderDetail({ ...detail('81'), summary: { ...detail('81').summary, status: 'completed' },
+    parserEvidence: { engine: 'starforge', writtenAt: '2026-10-22T12:00:00Z', parseActivityId: 'native:all' } });
+  assert.match(html, /Parser evidence: Starforge parser/);
+  assert.match(html, /parse run <code>native:all<\/code>/);
+  const uncatalogued = f.view.renderDetail({ ...detail('82'), parserEvidence: { engine: 'rekt', writtenAt: null } });
+  assert.match(uncatalogued, /legacy REKT parser/);
+  assert.match(uncatalogued, /parse run not catalogued/);
+});
+
+test('teach-parser selection normalizes legacy teach: and hash IDs to canonical runId and cross-links to Token Usage', async () => {
+  const canonicalId = 'teach-20261130-181424-bb693a';
+  const teachPayload = {
+    ...detail(canonicalId),
+    summary: { runId: canonicalId, activityKind: 'teach-parser', activityId: canonicalId, status: 'completed' },
+    teach: {
+      name: canonicalId,
+      groups: [],
+      usage: { calls: 2, callsWithTokens: 2, inputTokens: 120, outputTokens: 30, providers: ['GitHub Copilot'] }
+    }
+  };
+  const f = fixture(url => Promise.resolve(response(isRunList(url)
+    ? { runs: [teachPayload.summary], managedRuns: [], pollSeconds: 5, hasMore: false }
+    : teachPayload)));
+
+  await f.view.select('teach:' + canonicalId);
+  assert.equal(f.view.selected, canonicalId);
+  assert.equal(f.view.error, null);
+  assert.match(f.root.innerHTML, /\[Teach parser\] teach-20261130-181424-bb693a/);
+  assert.match(f.root.innerHTML, /data-ail-tokens="teach-20261130-181424-bb693a"/);
+
+  await f.view.select('teach-6be00f6203e59cce49f15043');
+  assert.equal(f.view.selected, canonicalId);
+  assert.equal(f.view.error, null);
+
+  let switched = null, selectedTokenRun = null;
+  f.window.switchDashboard = tab => { switched = tab; };
+  f.window.tokenUsageView = { selectRun: id => { selectedTokenRun = id; } };
+  f.view.openTokenUsage('teach:' + canonicalId);
+  assert.equal(switched, 'tokenusage');
+  assert.equal(selectedTokenRun, canonicalId);
+});
+
+test('agent initialization stages and chunked reverse-engineering analysis do not mark Convert as ended', () => {
+  const { view } = fixture(() => { throw new Error('unexpected fetch'); });
+  const unchangedStages = [
+    { name: 'File Analysis', durationMs: 25 },
+    { name: 'Migration Routing', durationMs: 1 },
+    { name: 'CobolAnalyzerAgent', durationMs: 1 },
+    { name: 'Java Quarkus converter', durationMs: 1 },
+    { name: 'DependencyMapperAgent', durationMs: 1 },
+    { name: 'File Discovery', durationMs: 1 },
+    { name: 'Dependency Analysis', durationMs: 20 }
+  ];
+  const unchangedHtml = view.renderLoop(unchangedStages, { status: 'completed', currentStage: 'Dependency Analysis' });
+  assert.match(unchangedHtml, /Discover: ended/);
+  assert.match(unchangedHtml, /Analyze: ended/);
+  assert.match(unchangedHtml, /Convert: not recorded/);
+
+  const chunkedInitHtml = view.renderLoop([
+    { name: 'ChunkingOrchestrator', durationMs: 1 },
+    { name: 'ChunkAwareConverter', durationMs: 1 },
+    { name: 'Chunked Analysis', durationMs: 50 }
+  ], { status: 'completed', currentStage: 'Chunked Analysis' });
+  assert.match(chunkedInitHtml, /Analyze: ended/);
+  assert.match(chunkedInitHtml, /Convert: not recorded/);
+
+  const convertedHtml = view.renderLoop([
+    { name: 'Java Conversion', durationMs: 500 }
+  ], { status: 'completed', currentStage: 'Java Conversion' });
+  assert.match(convertedHtml, /Convert: ended/);
 });

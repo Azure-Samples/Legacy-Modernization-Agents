@@ -43,7 +43,16 @@ public class ConversionSettings
     public string JavaFramework { get; set; } = "Quarkus";
 
     public string DependencyMode { get; set; } =
-        Environment.GetEnvironmentVariable("CONVERSION_DEPENDENCY_MODE") ?? "strict";
+        Environment.GetEnvironmentVariable("CONVERSION_DEPENDENCY_MODE") is { Length: > 0 } mode ? mode : "assisted";
+
+    // Assisted mode skips a program for a person to check when it has more assumptions than this.
+    public int AssumptionLimit { get; set; } = CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedThresholds.LimitFromEnvironment();
+
+    // ...or when more than this share (0-1) of its procedure lines are operations with unknown behaviour.
+    public double AssumptionShare { get; set; } = CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedThresholds.ShareFromEnvironment();
+
+    // Assisted mode skips programs unchanged since their last conversion unless this is set.
+    public bool ReconvertAll { get; set; } = CobolToQuarkusMigration.Agents.Infrastructure.Facts.AssistedIncremental.ReconvertAllFromEnvironment();
 
     /// <summary>
     /// The naming strategy to use for converting legacy names to modern names.

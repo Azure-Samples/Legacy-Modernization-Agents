@@ -6,11 +6,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using CobolToQuarkusMigration.Agents;
 using McpChatWeb.Services;
+using McpChatWeb.Tests.Fixtures;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace McpChatWeb.Tests.Modernization;
 
+[Collection(ProcessEnvironmentCollection.Name)]
 public class ConversionParityReaderTests : IDisposable
 {
     private readonly string _root = Path.Join(

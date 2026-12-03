@@ -49,12 +49,14 @@ public static class ContentAwareReasoning
         string userPrompt,
         ModelProfileSettings profile,
         ModelCapabilities capabilities,
-        List<(Regex regex, int weight)> compiledIndicators)
+        List<(Regex regex, int weight)> compiledIndicators,
+        string? fixedTier = null)
     {
         var inputTokens = EstimateTokens(systemPrompt) + EstimateTokens(userPrompt);
 
         var cobolSource = ExtractCobolSourceFromPrompt(userPrompt);
-        var complexityScore = CalculateComplexityScore(cobolSource, profile, compiledIndicators);
+        var complexityScore = ApplyFixedTier(
+            CalculateComplexityScore(cobolSource, profile, compiledIndicators), fixedTier, profile);
 
         string reasoningEffort;
         double multiplier;
@@ -91,6 +93,19 @@ public static class ContentAwareReasoning
 
         return (maxOutputTokens, reasoningEffort);
     }
+
+    /// <summary>
+    /// Moves a complexity score into a fixed tier ("low", "medium" or "high"), so that tier's effort,
+    /// multiplier and output floor from the model profile apply. Null or any other value keeps the score.
+    /// </summary>
+    public static int ApplyFixedTier(int complexityScore, string? fixedTier, ModelProfileSettings profile) =>
+        fixedTier?.Trim().ToLowerInvariant() switch
+        {
+            "high" => Math.Max(complexityScore, profile.HighThreshold),
+            "medium" => profile.MediumThreshold,
+            "low" => Math.Min(complexityScore, profile.MediumThreshold - 1),
+            _ => complexityScore,
+        };
 
     /// <summary>
     /// Applies model-specific reasoning options to ChatOptions based on detected capabilities.

@@ -6,6 +6,7 @@ using Xunit;
 
 namespace CobolToQuarkusMigration.Tests.Cli;
 
+[Collection("EnvironmentSensitive")]
 public sealed class DoctorReportCommandTests : IDisposable
 {
     private readonly string _root = Directory.CreateTempSubdirectory("doctor-report-").FullName;
@@ -74,6 +75,19 @@ public sealed class DoctorReportCommandTests : IDisposable
         summary.Should().Contain("  ⚠️  NIGHTLY_2  1/2 program(s) converted, not yet: B; 1 step(s) cannot run");
         summary.Should().Contain("  0 of 1 job(s) have every program and step they need.");
         DoctorReports.JclJobSummary(manifest, [""]).Should().Contain("  ✅ CLEANUP    runs utilities only, every step runnable\n");
+    }
+
+    [Fact]
+    public void JclJobSummary_SeparatesProgramsWithNoCobolSource()
+    {
+        var manifest = Path.Join(_root, "jobs-manifest.json");
+        File.WriteAllText(manifest, """
+            [{"job":"STMT","file":"jcl/STMT.jcl","programs":["A","B","C"],"programsImplemented":["A"],
+              "programsMissing":["B","C"],"programsWithoutSource":["C"],"stepsNotRunnable":[]}]
+            """);
+
+        DoctorReports.JclJobSummary(manifest, [""]).Should()
+            .Contain("  ⚠️  STMT       1/3 program(s) converted, not yet: B; no COBOL source in the estate for C\n");
     }
 
     [Fact]

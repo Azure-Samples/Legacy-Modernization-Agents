@@ -1,4 +1,4 @@
-**Last updated**: 2026-11-16
+**Last updated**: 2026-11-30
 
 # JCL job facts
 
@@ -33,8 +33,8 @@ These options do not change the REKT COBOL-root restriction:
 `COBOL_SOURCE_FOLDER` must remain `source`, even for a JCL-only scan.
 
 `./doctor.sh rekt-parse` performs the same fact extraction without ingestion.
-JCL-only parsing needs the .NET CLI, but not REKT or Neo4j containers; ingestion
-starts only Neo4j. Mixed/COBOL parsing still needs the REKT parser.
+Parsing (JCL and COBOL) needs only the .NET SDK, no containers; ingestion
+starts only Neo4j.
 The extractor can also be run on its own:
 
 ```bash

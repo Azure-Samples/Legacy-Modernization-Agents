@@ -100,6 +100,40 @@ public sealed class PartialTreePlanTests : IDisposable
         Assert.NotEmpty(plan.Routines.Single(r => r.Kind == "routine").Blockers);
     }
 
+    [Fact]
+    public void BindsDclgenMemberAndPrefersCpyWhenBothExist()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "dcl"));
+        File.WriteAllText(Path.Combine(_root, "dcl", "ROWDCL.dcl"), "       01 ROW-KEY PIC X(4).\n");
+        File.WriteAllText(Path.Combine(_root, "dcl", "BOTH.dcl"), "       01 FROM-DCL PIC X.\n");
+        File.WriteAllText(Path.Combine(_root, "BOTH.cpy"), "       01 FROM-CPY PIC X.\n");
+        var plan = Assess("           COPY ROWDCL.\n           COPY BOTH.",
+            "       MAIN SECTION.\n           MOVE SPACE TO ROW-KEY FROM-CPY.\n");
+        Assert.Equal(new[] { "BOTH.cpy", "ROWDCL.dcl" }, plan.Definitions.Select(d => Path.GetFileName(d.Path)).Order());
+        Assert.Equal(new[] { "FROM-CPY", "ROW-KEY" }, plan.Fields.Select(f => f.Name).Order());
+        Assert.DoesNotContain(plan.Warnings, w => w.Contains("COPY "));
+    }
+
+    [Fact]
+    public void EnumerateCopybookFiles_KeepsDclgenInSeparateEstateWhenAnotherEstateHasSameStemCpy()
+    {
+        var multiRoot = Path.Combine(_root, "multi-source");
+        Directory.CreateDirectory(Path.Combine(multiRoot, "estate-a", "dcl"));
+        Directory.CreateDirectory(Path.Combine(multiRoot, "estate-b"));
+        File.WriteAllText(Path.Combine(multiRoot, "estate-a", "A.cbl"), "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-a", "ROW.cpy"), "       01 ROW-A PIC X.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-a", "dcl", "ROW.dcl"), "       01 ROW-A-DCL PIC X.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-b", "B.cbl"), "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. B.\n");
+        File.WriteAllText(Path.Combine(multiRoot, "estate-b", "ROW.dcl"), "       01 ROW-B PIC X.\n");
+
+        var discovered = SourceTypeRegistry.EnumerateCopybookFiles(multiRoot)
+            .Select(path => Path.GetRelativePath(multiRoot, path).Replace('\\', '/'))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(["estate-a/ROW.cpy", "estate-b/ROW.dcl"], discovered);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

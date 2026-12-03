@@ -1,6 +1,8 @@
+using System.Globalization;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using CobolToQuarkusMigration.Agents.Infrastructure;
+using CobolToQuarkusMigration.Agents.Infrastructure.Facts;
 using CobolToQuarkusMigration.Helpers;
 using CobolToQuarkusMigration.Models;
 using CobolToQuarkusMigration.Persistence;
@@ -11,6 +13,8 @@ namespace CobolToQuarkusMigration.Processes;
 /// Smart migration orchestrator that automatically routes files to the appropriate process:
 /// - Small files (below threshold) → MigrationProcess (direct conversion)
 /// - Large files (above threshold) → ChunkedMigrationProcess (smart chunking)
+/// - Files whose whole-program prompt would not fit the converter model's context budget
+///   (<see cref="ContextWindowBudget"/>) → ChunkedMigrationProcess as well
 /// 
 /// This ensures no code is ever truncated or lost during migration.
 /// </summary>
@@ -37,6 +41,12 @@ public class SmartMigrationOrchestrator
         public int ChunkedFiles { get; set; }
         public int DirectFiles { get; set; }
         public long TotalChunks { get; set; }
+        /// <summary>The run finished but was marked Failed because its generated output failed validation.</summary>
+        public bool ValidationFailed { get; set; }
+        /// <summary>Programs not sent to the AI because nothing changed since their last assisted conversion.</summary>
+        public int Unchanged { get; set; }
+        /// <summary>Every selected program was unchanged, so nothing was converted.</summary>
+        public bool NothingChanged { get; set; }
         public List<FileCategorizationInfo> FileCategorization { get; set; } = new();
     }
 
@@ -48,7 +58,10 @@ public class SmartMigrationOrchestrator
         public string FileName { get; set; } = string.Empty;
         public int LineCount { get; set; }
         public int CharCount { get; set; }
+        public int EstimatedPromptTokens { get; set; }
         public bool RequiresChunking { get; set; }
+        /// <summary>Chunked only because a whole-program prompt would not fit the model's context budget.</summary>
+        public bool ExceedsContextBudget { get; set; }
         public int EstimatedChunks { get; set; }
         public string ProcessingMethod { get; set; } = string.Empty;
     }
@@ -141,7 +154,7 @@ public class SmartMigrationOrchestrator
                     _loggerFactory.CreateLogger<Agents.JavaConverterAgent>(),
                     _settings.AISettings.ResolveJavaConverterModelId(), settings: _settings, runId: runId);
                 converter.SourceDirectory = sourceRoot;
-                converter.RepositoryRoot = Environment.GetEnvironmentVariable("REPO_ROOT") ?? Directory.GetCurrentDirectory();
+                converter.RepositoryRoot = RepositoryRootLocator.ConfiguredOrCurrentDirectory();
                 var repair = Agents.ParityRepairAgent.Create(_responsesClient, _chatClient,
                     _loggerFactory.CreateLogger<Agents.ParityRepairAgent>(),
                     _settings.AISettings.ResolveJavaConverterModelId(), _settings);
@@ -210,8 +223,20 @@ public class SmartMigrationOrchestrator
             }
             else
             {
-                _enhancedLogger.ShowStep(4, 4, "Migration Complete", "All files processed");
-                DisplayFinalSummary(stats);
+                var run = await _migrationRepository.GetRunAsync(runId, cancellationToken);
+                stats.ValidationFailed = string.Equals(run?.Status, "Failed", StringComparison.OrdinalIgnoreCase);
+                // The plan is set inside the awaited process, so its scope does not flow back here; read the file.
+                if (ConversionEligibility.IsAssisted(_settings.ConversionSettings)
+                    && AssistedConversionPlan.Load(outputFolder) is { } assisted)
+                {
+                    stats.Unchanged = assisted.Carried.Count;
+                    stats.NothingChanged = assisted.NothingToConvert;
+                }
+                _enhancedLogger.ShowStep(4, 4, stats.ValidationFailed ? "Migration Finished" : "Migration Complete",
+                    stats.ValidationFailed ? "Generated output failed validation" : "All files processed");
+                foreach (var line in FinalSummaryLines(stats, outputFolder,
+                             _settings.ApplicationSettings.TargetLanguage == TargetLanguage.CSharp))
+                    Console.WriteLine(line);
             }
 
             return stats;
@@ -245,52 +270,77 @@ public class SmartMigrationOrchestrator
     {
         var small = new List<CobolFile>();
         var large = new List<CobolFile>();
-        var chunkingSettings = _settings.ChunkingSettings;
+        var budget = ContextWindowBudget.For(_settings);
 
         foreach (var file in files)
         {
-            var charCount = file.Content.Length;
-            var lineCount = file.Content.Split('\n').Length;
-            var requiresChunking = chunkingSettings.RequiresChunking(charCount, lineCount);
-
-            // Estimate chunks if needed
-            var estimatedChunks = 1;
-            if (requiresChunking)
-            {
-                estimatedChunks = Math.Max(1, (int)Math.Ceiling(
-                    (double)lineCount / chunkingSettings.MaxLinesPerChunk));
-            }
-
-            var categorization = new FileCategorizationInfo
-            {
-                FileName = file.FileName,
-                LineCount = lineCount,
-                CharCount = charCount,
-                RequiresChunking = requiresChunking,
-                EstimatedChunks = estimatedChunks,
-                ProcessingMethod = requiresChunking ? "Chunked" : "Direct"
-            };
+            var categorization = Categorize(file, _settings.ChunkingSettings, budget);
             stats.FileCategorization.Add(categorization);
 
-            if (requiresChunking)
+            if (categorization.RequiresChunking)
             {
                 large.Add(file);
-                stats.TotalChunks += estimatedChunks;
-                _logger.LogInformation(
-                    "🔷 LARGE FILE: {File} ({Lines:N0} lines, {Chars:N0} chars) → will be chunked into ~{Chunks} parts",
-                    file.FileName, lineCount, charCount, estimatedChunks);
+                stats.TotalChunks += categorization.EstimatedChunks;
+                if (categorization.ExceedsContextBudget)
+                    _logger.LogInformation("{Reroute}", budget.DescribeReroute(
+                        file.FileName, categorization.EstimatedPromptTokens, "source alone, before context is added"));
+                else
+                    _logger.LogInformation(
+                        "🔷 LARGE FILE: {File} ({Lines:N0} lines, {Chars:N0} chars) → will be chunked into ~{Chunks} parts",
+                        file.FileName, categorization.LineCount, categorization.CharCount, categorization.EstimatedChunks);
             }
             else
             {
                 small.Add(file);
                 _logger.LogInformation(
                     "🔹 Small file: {File} ({Lines:N0} lines, {Chars:N0} chars) → direct conversion",
-                    file.FileName, lineCount, charCount);
+                    file.FileName, categorization.LineCount, categorization.CharCount);
             }
         }
 
         return (small, large);
     }
+
+    /// <summary>
+    /// Routes one file: chunked when it exceeds the size thresholds, or when its source alone would not
+    /// leave a whole-program prompt inside the converter model's context budget. The converters repeat
+    /// the budget check on the fully assembled prompt and fall back to chunking there.
+    /// </summary>
+    internal static FileCategorizationInfo Categorize(
+        CobolFile file, ChunkingSettings chunkingSettings, ContextWindowBudget? budget)
+    {
+        var charCount = file.Content.Length;
+        var lineCount = file.Content.Split('\n').Length;
+        var promptTokens = ContextWindowBudget.EstimateTokens(file.Content);
+        var requiresChunking = chunkingSettings.RequiresChunking(charCount, lineCount);
+        var budgetChunking = !requiresChunking && budget is not null && !budget.Fits(promptTokens)
+            ? budget.ChunkingFor(chunkingSettings, lineCount, promptTokens, promptTokens)
+            : null;
+        var exceedsBudget = budgetChunking is not null;
+        var maxLinesPerChunk = budgetChunking?.MaxLinesPerChunk ?? chunkingSettings.MaxLinesPerChunk;
+        var chunked = requiresChunking || exceedsBudget;
+
+        return new FileCategorizationInfo
+        {
+            FileName = file.FileName,
+            LineCount = lineCount,
+            CharCount = charCount,
+            EstimatedPromptTokens = promptTokens,
+            RequiresChunking = chunked,
+            ExceedsContextBudget = exceedsBudget,
+            EstimatedChunks = chunked ? Math.Max(1, (int)Math.Ceiling((double)lineCount / maxLinesPerChunk)) : 1,
+            ProcessingMethod = chunked ? "Chunked" : "Direct"
+        };
+    }
+
+    /// <summary>
+    /// Whether <see cref="CategorizeFiles"/> would have sent <paramref name="file"/> to chunked conversion
+    /// under <paramref name="settings"/>. A whole-program converter uses it to tell a misrouted program
+    /// from one the router deliberately kept whole.
+    /// </summary>
+    internal static bool WouldChunk(CobolFile file, AppSettings? settings) =>
+        Categorize(file, settings?.ChunkingSettings ?? new ChunkingSettings(), ContextWindowBudget.For(settings))
+            .RequiresChunking;
 
     /// <summary>
     /// Processes large files using ChunkedMigrationProcess, which handles both large and small files.
@@ -440,25 +490,66 @@ public class SmartMigrationOrchestrator
     }
 
     /// <summary>
-    /// Displays the final migration summary.
+    /// The final summary banner. A run whose output failed validation (exit code 5, run marked Failed)
+    /// says so and names the reports to read instead of announcing a completed migration.
     /// </summary>
-    private void DisplayFinalSummary(MigrationStats stats)
+    private static string BoxLine(string text) => $"║  {text,-68}║";
+
+    internal static IReadOnlyList<string> FinalSummaryLines(MigrationStats stats, string outputFolder, bool csharp)
     {
-        Console.WriteLine();
-        Console.WriteLine("╔══════════════════════════════════════════════════════════════════════╗");
-        Console.WriteLine("║                    ✅ MIGRATION COMPLETE                              ║");
-        Console.WriteLine("╠══════════════════════════════════════════════════════════════════════╣");
-        Console.WriteLine($"║  Files Processed:  {stats.TotalFiles,5}                                          ║");
-        Console.WriteLine($"║  Direct Convert:   {stats.DirectFiles,5}                                          ║");
-        Console.WriteLine($"║  Chunked Convert:  {stats.ChunkedFiles,5}                                          ║");
-        if (stats.TotalChunks > 0)
+        // An all-unchanged run converted nothing, so the file counts would mislead.
+        if (stats.NothingChanged)
+            return
+            [
+                "",
+                "╔══════════════════════════════════════════════════════════════════════╗",
+                "║                    ✅ NOTHING CHANGED                                 ║",
+                "╠══════════════════════════════════════════════════════════════════════╣",
+                BoxLine($"Unchanged, skipped: {stats.Unchanged.ToString(CultureInfo.InvariantCulture)} program(s); nothing sent to the AI."),
+                BoxLine("Use --reconvert-all to convert them again."),
+                "╚══════════════════════════════════════════════════════════════════════╝",
+            ];
+        var lines = new List<string>
         {
-            Console.WriteLine($"║  Total Chunks:     {stats.TotalChunks,5}                                          ║");
+            "",
+            "╔══════════════════════════════════════════════════════════════════════╗",
+            stats.ValidationFailed
+                ? "║            ⚠️  MIGRATION FINISHED — VALIDATION FAILED                  ║"
+                : "║                    ✅ MIGRATION COMPLETE                              ║",
+            "╠══════════════════════════════════════════════════════════════════════╣",
+            $"║  Files Processed:  {stats.TotalFiles,5}                                          ║",
+            $"║  Direct Convert:   {stats.DirectFiles,5}                                          ║",
+            $"║  Chunked Convert:  {stats.ChunkedFiles,5}                                          ║",
+        };
+        if (stats.TotalChunks > 0)
+            lines.Add($"║  Total Chunks:     {stats.TotalChunks,5}                                          ║");
+        if (stats.Unchanged > 0)
+            lines.Add(BoxLine($"Unchanged, skipped: {stats.Unchanged,3} (output carried from earlier runs)"));
+        lines.Add("║                                                                      ║");
+        if (stats.ValidationFailed)
+        {
+            lines.Add("║  The generated code was written but did not pass validation.         ║");
+            lines.Add("║  The run is marked Failed (exit code 5).                             ║");
         }
-        Console.WriteLine("║                                                                      ║");
-        Console.WriteLine("║  ⚠️  NO CODE WAS TRUNCATED - ALL FILES FULLY CONVERTED               ║");
-        Console.WriteLine("╚══════════════════════════════════════════════════════════════════════╝");
-        Console.WriteLine();
+        else
+        {
+            lines.Add("║  ⚠️  NO CODE WAS TRUNCATED - ALL FILES FULLY CONVERTED               ║");
+        }
+        lines.Add("╚══════════════════════════════════════════════════════════════════════╝");
+        if (stats.ValidationFailed)
+        {
+            lines.Add("  See:");
+            lines.Add($"    {Path.Combine(outputFolder, "migration-report.md")} (validation section)");
+            if (csharp)
+                lines.Add($"    {Path.Combine(outputFolder, CSharpCompileGate.StatusFile)}");
+            else
+            {
+                lines.Add($"    {Path.Combine(outputFolder, "java-compile-status.json")}");
+                lines.Add($"    {Path.Combine(outputFolder, "java-build.log")}");
+            }
+        }
+        lines.Add("");
+        return lines;
     }
 
     /// <summary>
@@ -467,38 +558,25 @@ public class SmartMigrationOrchestrator
     /// </summary>
     public static MigrationStats AnalyzeFilesForDashboard(
         List<CobolFile> files, 
-        ChunkingSettings chunkingSettings)
+        ChunkingSettings chunkingSettings,
+        ContextWindowBudget? budget = null)
     {
         var stats = new MigrationStats { TotalFiles = files.Count };
 
         foreach (var file in files)
         {
-            var charCount = file.Content.Length;
-            var lineCount = file.Content.Split('\n').Length;
-            var requiresChunking = chunkingSettings.RequiresChunking(charCount, lineCount);
-
-            var estimatedChunks = 1;
-            if (requiresChunking)
+            var categorization = Categorize(file, chunkingSettings, budget);
+            if (categorization.RequiresChunking)
             {
-                estimatedChunks = Math.Max(1, (int)Math.Ceiling(
-                    (double)lineCount / chunkingSettings.MaxLinesPerChunk));
                 stats.LargeFiles++;
-                stats.TotalChunks += estimatedChunks;
+                stats.TotalChunks += categorization.EstimatedChunks;
             }
             else
             {
                 stats.SmallFiles++;
             }
 
-            stats.FileCategorization.Add(new FileCategorizationInfo
-            {
-                FileName = file.FileName,
-                LineCount = lineCount,
-                CharCount = charCount,
-                RequiresChunking = requiresChunking,
-                EstimatedChunks = estimatedChunks,
-                ProcessingMethod = requiresChunking ? "Chunked" : "Direct"
-            });
+            stats.FileCategorization.Add(categorization);
         }
 
         return stats;

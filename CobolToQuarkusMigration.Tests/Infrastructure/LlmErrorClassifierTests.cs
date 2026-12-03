@@ -8,6 +8,40 @@ namespace CobolToQuarkusMigration.Tests.Infrastructure;
 public class LlmErrorClassifierTests
 {
     [Theory]
+    [InlineData("Execution failed: Request exceeds the model's prompt budget after reserving output (292525 tokens; limit 272000).", 292525, 272000)]
+    [InlineData("This model's maximum context length is 128000 tokens. However, your messages resulted in 130500 tokens.", 130500, 128000)]
+    [InlineData("prompt is too long: 210000 tokens > 200000 maximum", 210000, 200000)]
+    [InlineData("Error code: context_length_exceeded", null, null)]
+    public void PromptTooLarge_IsRecognisedWithTheSizeTheProviderStated(string message, int? tokens, int? limit)
+    {
+        var ex = new HttpRequestException("wrapper", new InvalidOperationException(message));
+
+        LlmErrorClassifier.IsPromptTooLarge(ex).Should().BeTrue();
+        LlmErrorClassifier.PromptTooLargeSize(ex).Should().Be((tokens, limit));
+    }
+
+    [Theory]
+    [InlineData("This model's maximum context length is 128000 tokens. However, you requested 142900 tokens.")]
+    [InlineData("Request exceeds the model's prompt budget after reserving output (504290 tokens; limit 272000).")]
+    public void PromptTooLarge_IsNotMistakenForARateLimitOrOutageByDigitsInsideATokenCount(string message)
+    {
+        var ex = new InvalidOperationException(message);
+
+        LlmErrorClassifier.IsRateLimit(ex).Should().BeFalse();
+        LlmErrorClassifier.IsTransient(ex).Should().BeFalse();
+        LlmErrorClassifier.IsPromptTooLarge(ex).Should().BeTrue();
+        LlmErrorClassifier.IsRateLimit(new InvalidOperationException("HTTP 429: slow down")).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("Request too large for gpt-4o on tokens per min (TPM): Limit 30000, Requested 45000.")]
+    [InlineData("The operation timed out.")]
+    public void PromptTooLarge_IsNotARateLimitOrAnOrdinaryFailure(string message)
+    {
+        LlmErrorClassifier.IsPromptTooLarge(new InvalidOperationException(message)).Should().BeFalse();
+    }
+
+    [Theory]
     [InlineData("30", 30)]
     [InlineData("0", 0)]
     [InlineData("   ", null)]
@@ -73,6 +107,17 @@ public class LlmErrorClassifierTests
     {
         LlmErrorClassifier.GetRetryAfter(new Exception(message))
             .Should().Be(TimeSpan.FromMilliseconds(expectedMs));
+    }
+
+    // A prompt limit is learned as stated; OpenAI's whole-window limit only once the call's output reserve is known.
+    [Theory]
+    [InlineData("Request exceeds the model's prompt budget after reserving output (292525 tokens; limit 272000).", null, 272_000)]
+    [InlineData("This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.", 16_000, 112_000)]
+    [InlineData("This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.", null, null)]
+    [InlineData("Service unavailable", 16_000, null)]
+    public void StatedPromptLimit_IsThePromptPartOfWhatTheProviderStated(string message, int? maxOutput, int? expected)
+    {
+        LlmErrorClassifier.StatedPromptLimit(new InvalidOperationException(message), maxOutput).Should().Be(expected);
     }
 
     [Fact]

@@ -36,34 +36,62 @@ public static class DraftConversionPlanner
 {
     public static DraftConversionPlan Assess(
         DependencyEvidenceGate gate, string factsDirectory, IReadOnlyList<CobolFile> files, string sourceRoot,
-        bool propagateSelectedCallees = true)
+        bool propagateSelectedCallees = true) =>
+        AssessCore(gate, factsDirectory, files, sourceRoot, propagateSelectedCallees, null, null);
+
+    internal static DraftConversionPlan AssessCore(
+        DependencyEvidenceGate gate, string factsDirectory, IReadOnlyList<CobolFile> files, string sourceRoot,
+        bool propagateSelectedCallees, ProgramSourceCatalog? catalog,
+        IReadOnlyDictionary<string, DependencyInputInventoryResult>? precomputedInputs)
     {
-        var plans = new List<ProgramConversionPlan>();
-        var catalog = ProgramSourceCatalog.FromStagingDirectory(sourceRoot);
-        foreach (var file in files)
+        using var scope = VerificationCache.EnsureScope();
+        catalog ??= ProgramSourceCatalog.FromStagingDirectory(sourceRoot);
+        var evaluated = new ProgramConversionPlan[files.Count];
+        var captured = ExecutionContext.Capture();
+
+        void EvaluateOne(int index)
         {
+            var file = files[index];
             var identity = SourcePathHelper.NormalizeRelativePath(Path.GetRelativePath(sourceRoot, file.FilePath));
             if (!SourceTypeRegistry.IsCobolProgram(file.FileName))
             {
-                plans.Add(new(identity, "blocked", [new("definition-context", "Verified program-context projection for standalone conversion",
+                evaluated[index] = new(identity, "blocked", [new("definition-context", "Verified program-context projection for standalone conversion",
                     "A copybook is not an independently justified program; shared fields and control flow cannot be reconstructed.",
-                    "Use the real hash-bound definition in a verified program context; do not generate a standalone layout or stub.")]));
-                continue;
+                    "Use the real hash-bound definition in a verified program context; do not generate a standalone layout or stub.")]);
+                return;
             }
             try
             {
                 gate.RequireVerified([file], sourceRoot, null, catalog);
-                plans.Add(new(identity, "eligible", []));
+                evaluated[index] = new(identity, "eligible", []);
             }
             catch (InvalidDataException ex)
             {
                 var issues = ex.Message.Split("\n- ", StringSplitOptions.RemoveEmptyEntries).Skip(1);
-                plans.Add(new(identity, "blocked", issues.Select(issue => DependencyBlockerDescriptions.Describe(identity, issue)).ToArray()));
+                evaluated[index] = new(identity, "blocked", issues.Select(issue => DependencyBlockerDescriptions.Describe(identity, issue)).ToArray());
             }
         }
 
-        var inventory = new DependencyInputInventory(sourceRoot);
-        plans = plans.Select(plan => plan with { DependencyInputs = inventory.Read(factsDirectory, plan.Program) }).ToList();
+        if (files.Count > 1)
+        {
+            Parallel.For(0, files.Count, index =>
+            {
+                if (captured is not null) ExecutionContext.Run(captured, _ => EvaluateOne(index), null);
+                else EvaluateOne(index);
+            });
+        }
+        else if (files.Count == 1)
+        {
+            EvaluateOne(0);
+        }
+
+        var inventory = precomputedInputs is null ? new DependencyInputInventory(sourceRoot) : null;
+        var plans = evaluated.Select(plan => plan with
+        {
+            DependencyInputs = precomputedInputs is not null && precomputedInputs.TryGetValue(plan.Program, out var existing)
+                ? existing
+                : inventory!.Read(factsDirectory, plan.Program)
+        }).ToList();
         if (!propagateSelectedCallees) return new(plans);
 
         // Do not admit a caller whose selected callee is blocked, even if the caller's export is otherwise valid.
@@ -75,7 +103,7 @@ public static class DraftConversionPlanner
             {
                 var plan = plans[i];
                 if (plan.Status != "eligible") continue;
-                var evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, plan.Program)!;
+                var evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, plan.Program, sourceRoot)!;
                 var blocked = evidence.Definitions.Where(d => d.Kind == "CALL")
                     .Where(d => plans.Any(p => p.Status == "blocked" &&
                         Path.GetFullPath(Path.Combine(sourceRoot, p.Program)) == Path.GetFullPath(d.Path)))

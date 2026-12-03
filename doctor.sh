@@ -36,8 +36,9 @@ resolve_sqlite3() {
     [ -n "$SQLITE3_CMD" ]
 }
 
-# Get repository root (directory containing this script)
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Get repository root (directory containing this script). -P resolves symlinks (macOS /tmp is
+# /private/tmp) so the paths the parser records match the real paths conversion compares against.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=tools/lib/ports.sh
 source "$REPO_ROOT/tools/lib/ports.sh"
 # shellcheck source=tools/lib/lma-cli.sh
@@ -116,11 +117,11 @@ detect_dotnet_cli() {
 
 DOTNET_CMD="$(detect_dotnet_cli)"
 
-# The Copilot SDK package downloads its own Copilot CLI from the npm registry on the first
-# build. Where a proxy, firewall or VPN blocks the registry, every build fails with MSB3923
-# before any command runs. An installed Copilot CLI ships the same native binary, and the SDK
-# accepts it through the CopilotCliBinaryPath build property (MSBuild reads it from the
-# environment), so the download is skipped.
+# The Copilot SDK package downloads its Copilot CLI runtime from GitHub releases on the first
+# build. Where a proxy, firewall or VPN blocks the download, every build fails with MSB3923
+# before any command runs. An installed Copilot CLI ships a native binary the SDK accepts
+# through the CopilotCliBinaryPath build property (MSBuild reads it from the environment), so
+# the download is skipped.
 copilot_cli_platform() {
     local os arch
     case "$(uname -s)" in
@@ -178,50 +179,104 @@ find_native_copilot_cli() {
 ensure_copilot_cli_for_build() {
     [[ -n "${CopilotCliBinaryPath:-}" || "${CopilotSkipCliDownload:-}" == "true" ]] && return 0
 
-    # Each project that builds against the SDK keeps its own downloaded copy.
-    local project missing=false
-    for project in "$REPO_ROOT" "$REPO_ROOT/McpChatWeb"; do
-        compgen -G "$project/obj/*/net*/copilot-cli/*/*/copilot" >/dev/null \
-            || compgen -G "$project/obj/*/net*/copilot-cli/*/*/copilot.exe" >/dev/null \
-            || missing=true
-    done
-    [[ "$missing" == "true" ]] || return 0
+    local version platform
+    version="$(copilot_sdk_cli_version)"
+    platform="$(copilot_cli_platform)" || return 0
 
-    local registry="${CopilotNpmRegistryUrl:-https://registry.npmjs.org}"
+    # The app project downloads it; the portal gets it through its project reference.
+    compgen -G "$REPO_ROOT/obj/*/net*/copilot-cli/${version:-*}/$platform/.copilot-runtime-complete" >/dev/null && return 0
+
     command -v curl >/dev/null 2>&1 || return 0
-    curl -fsS -o /dev/null -m 8 "${registry%/}/" 2>/dev/null && return 0
-
-    # The SDK never reads npm's own configuration, but a mirror npm is already set up to use
-    # serves the same package, and keeps the CLI version the SDK was built against.
-    local mirror
-    if [[ -z "${CopilotNpmRegistryUrl:-}" ]] && command -v npm >/dev/null 2>&1; then
-        mirror="$(npm config get registry 2>/dev/null)"
-        mirror="${mirror%/}"
-        if [[ "$mirror" == https://* && "$mirror" != "https://registry.npmjs.org" ]] \
-            && curl -fsS -o /dev/null -m 8 "$mirror/" 2>/dev/null; then
-            export CopilotNpmRegistryUrl="$mirror"
-            echo -e "${YELLOW}ℹ️  $registry is not reachable, so the build downloads the Copilot CLI from your npm registry:${NC}"
-            echo -e "${YELLOW}   $mirror${NC}"
-            return 0
-        fi
+    local base="${CopilotCliReleaseBaseUrl:-${COPILOT_CLI_DOWNLOAD_BASE_URL:-https://github.com/github/copilot-cli/releases/download}}"
+    local url
+    if [[ -n "$version" ]]; then
+        url="${base%/}/v$version/github-copilot-$version-$platform.tgz"
+        curl -fsSIL -o /dev/null -m 8 "$url" 2>/dev/null && return 0
+    else
+        # Before the first restore the version is unknown; any answer means the host is reachable.
+        url="${base%/}/"
+        curl -sSIL -o /dev/null -m 8 "$url" 2>/dev/null && return 0
     fi
 
     local native
     if native="$(find_native_copilot_cli)"; then
         export CopilotCliBinaryPath="$native"
-        echo -e "${YELLOW}ℹ️  $registry is not reachable, so the build uses your installed Copilot CLI:${NC}"
+        echo -e "${YELLOW}ℹ️  The Copilot CLI download is not reachable, so the build uses your installed Copilot CLI:${NC}"
         echo -e "${YELLOW}   $native${NC}"
         return 0
     fi
 
-    echo -e "${YELLOW}⚠️  $registry is not reachable, and the first build downloads the Copilot CLI from it.${NC}"
+    echo -e "${YELLOW}⚠️  The first build downloads the Copilot CLI, and this is not reachable:${NC}"
+    echo -e "${YELLOW}   $url${NC}"
     echo -e "${YELLOW}   The build will fail with MSB3923 unless one of these is done:${NC}"
-    echo -e "${YELLOW}   • allow access to the registry, or set HTTPS_PROXY${NC}"
+    echo -e "${YELLOW}   • allow github.com and release-assets.githubusercontent.com, or set HTTPS_PROXY${NC}"
     echo -e "${YELLOW}   • install the Copilot CLI (npm install -g @github/copilot) and re-run${NC}"
     echo -e "${YELLOW}   • export CopilotCliBinaryPath=<path to a native copilot binary>${NC}"
-    echo -e "${YELLOW}   • export CopilotNpmRegistryUrl=<your npm mirror>${NC}"
+    echo -e "${YELLOW}   • export COPILOT_CLI_DOWNLOAD_BASE_URL=<your mirror of the copilot-cli releases>${NC}"
     echo -e "${YELLOW}   See docs/building-behind-an-npm-registry-block.md${NC}"
 }
+
+copilot_cli_version_of() {
+    "$1" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+}
+
+version_lt() {
+    [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$1" ]]
+}
+
+# The Copilot CLI version the referenced SDK package was built for, read from the restored
+# package. Empty before the first restore.
+copilot_sdk_cli_version() {
+    local package sdk props
+    # SDK 2 renamed the package from GitHub.Copilot.SDK to Microsoft.Copilot.SDK.
+    for package in Microsoft.Copilot.SDK GitHub.Copilot.SDK; do
+        sdk="$(sed -nE "s|.*Include=\"${package//./\\.}\" Version=\"([^\"]+)\".*|\\1|p" "$REPO_ROOT/CobolToQuarkusMigration.csproj" 2>/dev/null | head -1)"
+        [[ -n "$sdk" ]] || continue
+        props="${NUGET_PACKAGES:-$HOME/.nuget/packages}/$(printf '%s' "$package" | tr '[:upper:]' '[:lower:]')/$sdk/build/$package.props"
+        [[ -f "$props" ]] && sed -nE 's|.*<CopilotCliVersion>([^<]+)</CopilotCliVersion>.*|\1|p' "$props" | head -1
+        return 0
+    done
+    return 0
+}
+
+# The SDK starts the Copilot CLI it bundles at build time. COPILOT_CLI_PATH (which a Copilot CLI
+# session sets in every shell it opens) or CopilotCliBinaryPath swaps in another CLI, and a
+# different protocol version fails every AI call with "SDK protocol version mismatch".
+check_copilot_cli_versions() {
+    local indent="${1:-}" expected installed override
+    expected="$(copilot_sdk_cli_version)"
+
+    if command -v copilot >/dev/null 2>&1; then
+        installed="$(copilot_cli_version_of copilot)"
+    fi
+    if [[ -n "$installed" ]]; then
+        echo -e "${indent}${BLUE}ℹ️  Copilot CLI version: $installed${expected:+ (this app is built for $expected)}${NC}"
+        if [[ -n "$expected" ]] && version_lt "$installed" "$expected"; then
+            echo -e "${indent}${YELLOW}⚠️  Your Copilot CLI is older than the version this app is built for. Update it:${NC}"
+            echo -e "${indent}${YELLOW}   copilot update   (or: npm install -g @github/copilot@latest)${NC}"
+        fi
+    fi
+
+    if [[ -n "${COPILOT_CLI_PATH:-}" ]]; then
+        override="$(copilot_cli_version_of "$COPILOT_CLI_PATH")"
+        if [[ -z "$expected" || "$override" != "$expected" ]]; then
+            echo -e "${indent}${YELLOW}⚠️  COPILOT_CLI_PATH is set, so AI calls use Copilot CLI ${override:-of unknown version} instead of the one this app bundles${expected:+ ($expected):}${NC}"
+            echo -e "${indent}${YELLOW}   $COPILOT_CLI_PATH${NC}"
+            echo -e "${indent}${YELLOW}   A Copilot CLI session sets this in every shell it opens. If AI calls fail with${NC}"
+            echo -e "${indent}${YELLOW}   'SDK protocol version mismatch', run from a normal terminal or: unset COPILOT_CLI_PATH${NC}"
+        fi
+    fi
+
+    if [[ -n "${CopilotCliBinaryPath:-}" && -n "$expected" ]]; then
+        override="$(copilot_cli_version_of "$CopilotCliBinaryPath")"
+        if [[ -n "$override" ]] && version_lt "$override" "$expected"; then
+            echo -e "${indent}${YELLOW}⚠️  The build bundles your installed Copilot CLI $override (CopilotCliBinaryPath), older than${NC}"
+            echo -e "${indent}${YELLOW}   the $expected this app is built for. Update it: copilot update${NC}"
+        fi
+    fi
+}
+MCP_WEB_PORT_EXPLICIT="${MCP_WEB_PORT:+1}"
+_DOCTOR_INIT_PORT_CHECKED=1
 DEFAULT_MCP_HOST="localhost"
 # MCP_WEB_PORT in Config/ai-config.local.env moves the portal; a shell value still wins at launch.
 DEFAULT_MCP_PORT="$(read_local_config_value MCP_WEB_PORT)"
@@ -258,7 +313,8 @@ show_usage() {
     echo -e "  ${GREEN}--include-callees${NC}    Also convert everything the selection CALLs"
     echo -e "  ${GREEN}--language L${NC}         Java or CSharp (skips the interactive prompt)"
     echo -e "  ${GREEN}--java-framework F${NC}   Spring or Quarkus (selects Java)"
-    echo -e "  ${GREEN}--dry-run${NC}            Show what would convert, call no model"
+    echo -e "  ${GREEN}--dry-run${NC}            Show what would convert (assisted labels, counts, top reasons), call no model"
+    echo -e "  ${GREEN}--reconvert-all${NC}      Convert again programs unchanged since their last conversion"
     echo -e "  ${GREEN}--clean-output${NC}       Clear the target output folder first"
     echo ""
     echo -e "  Copybooks are always included; they are never selected directly."
@@ -280,10 +336,13 @@ show_usage() {
     echo
     echo -e "${BOLD}Cobol-REKT (deterministic static analysis):${NC}"
     echo -e "  ${GREEN}rekt-parse${NC}      Parse COBOL into ASTs/flowcharts under output/rekt/"
+    echo -e "                  Starforge, the .NET parser, runs in-process: no Docker, no Java"
     echo -e "  ${GREEN}rekt-ingest${NC}     Load parsed artifacts into the REKT Neo4j graph"
     echo -e "  ${GREEN}rekt-full${NC}       Run parse then ingest"
     echo -e "                  ${CYAN}--parallel N${NC} parses N programs at once (1-16, default 1 or REKT_PARSE_JOBS)"
-    echo -e "  ${GREEN}rekt-status${NC}     Show REKT container, graph, and export status"
+    echo -e "  ${GREEN}rekt-status${NC}     Show Neo4j, graph, and parse output status"
+    echo -e "  ${GREEN}teach-parser${NC}    Teach Starforge code it could not read, with your own AI endpoint (asks once per estate before sending)"
+    echo -e "                  ${CYAN}run${NC} (default) | ${CYAN}report${NC} | ${CYAN}list${NC} | ${CYAN}remove <id>${NC} | ${CYAN}share <id>${NC}; rules stay in Config/starforge-dialect.local.json"
     echo -e "  ${GREEN}verify-ai-loop${NC}  Check the running portal's AI Loop catalogues native scans:"
     echo -e "                  ${CYAN}--scan <name>${NC} (repeatable, under output/rekt-scans) ${CYAN}[--model-run <id>]${NC}"
     echo
@@ -409,32 +468,118 @@ launch_mcp_web_ui() {
     ASPNETCORE_URLS="$url" ASPNETCORE_HTTP_PORTS="$port" "$DOTNET_CMD" run --project "$REPO_ROOT/McpChatWeb"
 }
 
+canonical_file_path() {
+    local target="${1:-}"
+    [[ -n "$target" ]] || return 1
+    if [[ -L "$target" ]] && declare -F resolve_symlinks >/dev/null 2>&1; then
+        target="$(resolve_symlinks "$target")"
+    fi
+    local dir base resolved_dir
+    dir="$(dirname "$target")"
+    base="$(basename "$target")"
+    if [[ -d "$dir" ]]; then
+        resolved_dir="$(cd "$dir" 2>/dev/null && pwd -P)" || resolved_dir="$dir"
+    else
+        resolved_dir="$dir"
+    fi
+    printf '%s/%s\n' "${resolved_dir%/}" "$base"
+}
+
+portal_health_sqlite_path() {
+    local base_url="${1%/}"
+    command -v curl >/dev/null 2>&1 || return 1
+    local payload
+    payload="$(curl -fsS --max-time 2 "$base_url/api/health/databases" 2>/dev/null)" || return 1
+    [[ -n "$payload" ]] || return 1
+    if command -v perl >/dev/null 2>&1; then
+        printf '%s' "$payload" | perl -MJSON::PP -e '
+            my $raw = do { local $/; <STDIN> };
+            my $doc = eval { decode_json($raw) };
+            if ($doc && ref($doc) eq "HASH" && ref($doc->{sqlite}) eq "HASH" && defined $doc->{sqlite}{path}) {
+                print $doc->{sqlite}{path};
+            }
+        ' 2>/dev/null
+    else
+        printf '%s' "$payload" | sed -n 's/.*"sqlite"[^{]*{[^}]*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+    fi
+}
+
+portal_serves_database() {
+    local base_url="$1" expected_db="$2" reported_db canon_reported canon_expected
+    reported_db="$(portal_health_sqlite_path "$base_url")" || return 1
+    [[ -n "$reported_db" ]] || return 1
+    canon_reported="$(canonical_file_path "$reported_db")" || return 1
+    canon_expected="$(canonical_file_path "$expected_db")" || return 1
+    [[ "$canon_reported" == "$canon_expected" ]]
+}
+
+pick_free_portal_port() {
+    local start_port="$1" end_port="${2:-$((start_port + 10))}" candidate
+    for ((candidate = start_port; candidate <= end_port; candidate++)); do
+        if [[ -z "$(port_listen_pids "$candidate")" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Function to launch portal in background for monitoring during migration
 launch_portal_background() {
     local db_path="${1:-$REPO_ROOT/Data/migration.db}"
-    local host="${MCP_WEB_HOST:-$DEFAULT_MCP_HOST}"
-    local port="${MCP_WEB_PORT:-$DEFAULT_MCP_PORT}"
+    local host="${MCP_WEB_HOST:-${DEFAULT_MCP_HOST:-localhost}}"
+    local port="${MCP_WEB_PORT:-${DEFAULT_MCP_PORT:-5028}}"
     local url="http://$host:$port"
+    local port_forced=0
+    if [[ "${MCP_WEB_PORT_EXPLICIT:-0}" == "1" || "${FORCE_PORTAL_RESTART:-0}" == "1" ]]; then
+        port_forced=1
+    elif [[ -z "${_DOCTOR_INIT_PORT_CHECKED:-}" && -n "${MCP_WEB_PORT:-}" ]]; then
+        port_forced=1
+    fi
+    PORTAL_PID=""
+    PORTAL_REUSED=0
+    PORTAL_URL="$url"
 
     echo ""
     echo -e "${BLUE}🌐 Launching Portal in Background for Monitoring...${NC}"
     echo "===================================================="
-    
-    # Check if port is already in use and clean up (only kill the LISTEN socket owner)
+
     if [[ -n "$(port_listen_pids "$port")" ]]; then
-        echo -e "${YELLOW}⚠️  Port $port is already in use. Cleaning up...${NC}"
-        kill_port_listeners "$port" && echo -e "${GREEN}✅ Killed existing process on port $port${NC}" || true
-        sleep 1
+        if [[ "${FORCE_PORTAL_RESTART:-0}" != "1" ]] && portal_serves_database "$url" "$db_path"; then
+            echo -e "${GREEN}♻️  Reusing existing portal at ${BOLD}$url${NC} (SQLite: $db_path)"
+            PORTAL_REUSED=1
+            echo -e "${CYAN}📊 Monitor migration progress in portal: $url${NC}"
+            echo -e "${CYAN}📄 Click 'Migration Monitor' button to see real-time progress${NC}"
+            echo ""
+            return 0
+        fi
+        if [[ "$port_forced" == "1" ]]; then
+            echo -e "${YELLOW}⚠️  Port $port was explicitly requested and is in use. Replacing existing listener...${NC}"
+            kill_port_listeners "$port" && echo -e "${GREEN}✅ Killed existing process on port $port${NC}" || true
+            sleep 1
+        else
+            local fallback_port
+            if fallback_port="$(pick_free_portal_port "$((port + 1))" "$((port + 11))")"; then
+                echo -e "${YELLOW}⚠️  Port $port is already in use by another process; using free port $fallback_port instead.${NC}"
+                port="$fallback_port"
+                url="http://$host:$port"
+                PORTAL_URL="$url"
+            else
+                echo -e "${YELLOW}⚠️  Port $port and fallback ports $((port + 1))-$((port + 11)) are all in use; leaving existing listeners untouched (set MCP_WEB_PORT to force a port).${NC}"
+                PORTAL_URL=""
+                return 0
+            fi
+        fi
     fi
 
-    # Launch portal in background
+    mkdir -p "$REPO_ROOT/Logs"
     export MIGRATION_DB_PATH="$db_path"
-    ASPNETCORE_URLS="$url" ASPNETCORE_HTTP_PORTS="$port" "$DOTNET_CMD" run --project "$REPO_ROOT/McpChatWeb" > "$REPO_ROOT/Logs/portal.log" 2>&1 &
+    MCP_WEB_PORT="$port" ASPNETCORE_URLS="$url" ASPNETCORE_HTTP_PORTS="$port" "$DOTNET_CMD" run --project "$REPO_ROOT/McpChatWeb" > "$REPO_ROOT/Logs/portal.log" 2>&1 &
     PORTAL_PID=$!
-    
+
     # Wait for portal to start
     echo -e "${BLUE}⏳ Waiting for portal to start...${NC}"
-    local max_wait=15
+    local max_wait="${PORTAL_STARTUP_WAIT_SECONDS:-15}"
     local waited=0
     while [[ -z "$(port_listen_pids "$port")" ]]; do
         sleep 1
@@ -444,12 +589,12 @@ launch_portal_background() {
             break
         fi
     done
-    
+
     if [[ -n "$(port_listen_pids "$port")" ]]; then
         echo -e "${GREEN}✅ Portal running at ${BOLD}$url${NC} (PID: $PORTAL_PID)"
         open_url_in_browser "$url"
     fi
-    
+
     echo -e "${CYAN}📊 Monitor migration progress in portal: $url${NC}"
     echo -e "${CYAN}📄 Click 'Migration Monitor' button to see real-time progress${NC}"
     echo ""
@@ -944,6 +1089,7 @@ run_doctor() {
                 # Check copilot CLI
                 if command -v copilot >/dev/null 2>&1; then
                     echo -e "  ${GREEN}✅ Copilot CLI found in PATH${NC}"
+                    check_copilot_cli_versions "  "
                 else
                     echo -e "  ${RED}❌ 'copilot' CLI not found in PATH${NC}"
                     echo -e "  ${YELLOW}   Install: https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli${NC}"
@@ -1150,7 +1296,7 @@ generate_migration_report() {
 .headers off
 SELECT '- **Total COBOL Files:** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id;
 SELECT '- **Programs (.cbl):** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id AND file_name LIKE '%.cbl';
-SELECT '- **Copybooks (.cpy):** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id AND file_name LIKE '%.cpy';
+SELECT '- **Copybooks (.cpy/.dcl):** ' || COUNT(DISTINCT file_name) FROM cobol_files WHERE run_id = $run_id AND (file_name LIKE '%.cpy' OR file_name LIKE '%.dcl');
 SQL
         
         echo ""
@@ -1218,7 +1364,7 @@ prepare_bind_directories() {
     uid="$(id -u)" || return 1
     gid="$(id -g)" || return 1
 
-    for relative in Data Logs Config source output output/rekt tools/cobol-rekt/contracts; do
+    for relative in Data Logs Config; do
         path="$REPO_ROOT/$relative"
         ancestor="$path"
         # Privileged repairs must not follow bind paths outside this checkout.
@@ -1231,7 +1377,7 @@ prepare_bind_directories() {
         done
 
         case "$relative" in
-            Data|Config|source|tools/cobol-rekt/contracts)
+            Data|Config)
                 if [[ ! -d "$path" ]]; then
                     echo "Repository-provided bind directory is missing: $path. Restore it from the repository; setup will not create an empty replacement." >&2
                     return 1
@@ -1371,22 +1517,9 @@ run_setup() {
         echo -e "${GREEN}✅ GitHub host: ${GITHUB_HOST}${NC}"
         echo ""
 
-        # Check CLI version and update if needed (before auth, to avoid interrupted login)
-        local cli_version
-        cli_version=$(copilot --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-        local min_version="0.0.394"
-        if [[ -n "$cli_version" ]]; then
-            echo -e "${BLUE}ℹ️  Copilot CLI version: $cli_version${NC}"
-            # Compare versions: sort -V puts the lower version first
-            local lower
-            lower=$(printf '%s\n%s' "$cli_version" "$min_version" | sort -V | head -1)
-            if [[ "$lower" == "$cli_version" && "$cli_version" != "$min_version" ]]; then
-                echo -e "${YELLOW}⚠️  Version $cli_version is below minimum $min_version. Updating...${NC}"
-                npm install -g @github/copilot@latest 2>&1 | tail -3
-                echo ""
-                echo -e "${GREEN}✅ Copilot CLI updated${NC}"
-            fi
-        fi
+        # Check the CLI version before auth, so an update does not interrupt the login
+        check_copilot_cli_versions
+        echo -e "${BLUE}ℹ️  Keep both current: 'git pull' brings this app's Copilot SDK updates, 'copilot update' updates the CLI.${NC}"
         echo ""
 
         # Authentication method selection
@@ -1800,7 +1933,7 @@ run_test() {
     echo ""
     echo "Checking source folders..."
     cobol_files=$(find "$REPO_ROOT/source" -name "*.cbl" 2>/dev/null | wc -l)
-    copybook_files=$(find "$REPO_ROOT/source" -name "*.cpy" 2>/dev/null | wc -l)
+    copybook_files=$(find "$REPO_ROOT/source" \( -iname "*.cpy" -o -iname "*.dcl" \) 2>/dev/null | wc -l)
     total_files=$((cobol_files + copybook_files))
     
     if [ "$total_files" -gt 0 ]; then
@@ -1987,50 +2120,50 @@ select_speed_profile() {
     case "$speed_choice" in
         1)
             echo -e "${GREEN}Selected: TURBO${NC}"
-            export CODEX_LOW_REASONING_EFFORT="low"
-            export CODEX_MEDIUM_REASONING_EFFORT="low"
-            export CODEX_HIGH_REASONING_EFFORT="low"
-            export CODEX_MAX_OUTPUT_TOKENS="65536"
-            export CODEX_MIN_OUTPUT_TOKENS="8192"
-            export CODEX_LOW_MULTIPLIER="1.0"
-            export CODEX_MEDIUM_MULTIPLIER="1.0"
-            export CODEX_HIGH_MULTIPLIER="1.5"
-            export CODEX_STAGGER_DELAY_MS="200"
-            export CODEX_MAX_PARALLEL_CONVERSION="4"
-            export CODEX_RATE_LIMIT_SAFETY_FACTOR="0.85"
+            export AI_LOW_REASONING_EFFORT="${AI_LOW_REASONING_EFFORT:-low}"
+            export AI_MEDIUM_REASONING_EFFORT="${AI_MEDIUM_REASONING_EFFORT:-low}"
+            export AI_HIGH_REASONING_EFFORT="${AI_HIGH_REASONING_EFFORT:-low}"
+            export AI_MAX_OUTPUT_TOKENS="${AI_MAX_OUTPUT_TOKENS:-65536}"
+            export AI_MIN_OUTPUT_TOKENS="${AI_MIN_OUTPUT_TOKENS:-8192}"
+            export AI_LOW_MULTIPLIER="${AI_LOW_MULTIPLIER:-1.0}"
+            export AI_MEDIUM_MULTIPLIER="${AI_MEDIUM_MULTIPLIER:-1.0}"
+            export AI_HIGH_MULTIPLIER="${AI_HIGH_MULTIPLIER:-1.5}"
+            export AI_STAGGER_DELAY_MS="${AI_STAGGER_DELAY_MS:-200}"
+            export AI_MAX_PARALLEL_CONVERSION="${AI_MAX_PARALLEL_CONVERSION:-4}"
+            export AI_RATE_LIMIT_SAFETY_FACTOR="${AI_RATE_LIMIT_SAFETY_FACTOR:-0.85}"
             ;;
         2)
             echo -e "${GREEN}Selected: FAST${NC}"
-            export CODEX_LOW_REASONING_EFFORT="low"
-            export CODEX_MEDIUM_REASONING_EFFORT="low"
-            export CODEX_HIGH_REASONING_EFFORT="medium"
-            export CODEX_MAX_OUTPUT_TOKENS="32768"
-            export CODEX_MIN_OUTPUT_TOKENS="16384"
-            export CODEX_LOW_MULTIPLIER="1.0"
-            export CODEX_MEDIUM_MULTIPLIER="1.5"
-            export CODEX_HIGH_MULTIPLIER="2.0"
-            export CODEX_STAGGER_DELAY_MS="500"
-            export CODEX_MAX_PARALLEL_CONVERSION="3"
+            export AI_LOW_REASONING_EFFORT="${AI_LOW_REASONING_EFFORT:-low}"
+            export AI_MEDIUM_REASONING_EFFORT="${AI_MEDIUM_REASONING_EFFORT:-low}"
+            export AI_HIGH_REASONING_EFFORT="${AI_HIGH_REASONING_EFFORT:-medium}"
+            export AI_MAX_OUTPUT_TOKENS="${AI_MAX_OUTPUT_TOKENS:-32768}"
+            export AI_MIN_OUTPUT_TOKENS="${AI_MIN_OUTPUT_TOKENS:-16384}"
+            export AI_LOW_MULTIPLIER="${AI_LOW_MULTIPLIER:-1.0}"
+            export AI_MEDIUM_MULTIPLIER="${AI_MEDIUM_MULTIPLIER:-1.5}"
+            export AI_HIGH_MULTIPLIER="${AI_HIGH_MULTIPLIER:-2.0}"
+            export AI_STAGGER_DELAY_MS="${AI_STAGGER_DELAY_MS:-500}"
+            export AI_MAX_PARALLEL_CONVERSION="${AI_MAX_PARALLEL_CONVERSION:-3}"
             ;;
         4)
             echo -e "${GREEN}Selected: THOROUGH${NC}"
-            export CODEX_LOW_REASONING_EFFORT="medium"
-            export CODEX_MEDIUM_REASONING_EFFORT="high"
-            export CODEX_HIGH_REASONING_EFFORT="high"
-            export CODEX_MAX_OUTPUT_TOKENS="100000"
-            export CODEX_MIN_OUTPUT_TOKENS="32768"
-            export CODEX_LOW_MULTIPLIER="2.0"
-            export CODEX_MEDIUM_MULTIPLIER="3.0"
-            export CODEX_HIGH_MULTIPLIER="3.5"
-            export CODEX_STAGGER_DELAY_MS="1500"
-            export CODEX_MAX_PARALLEL_CONVERSION="2"
+            export AI_LOW_REASONING_EFFORT="${AI_LOW_REASONING_EFFORT:-medium}"
+            export AI_MEDIUM_REASONING_EFFORT="${AI_MEDIUM_REASONING_EFFORT:-high}"
+            export AI_HIGH_REASONING_EFFORT="${AI_HIGH_REASONING_EFFORT:-high}"
+            export AI_MAX_OUTPUT_TOKENS="${AI_MAX_OUTPUT_TOKENS:-100000}"
+            export AI_MIN_OUTPUT_TOKENS="${AI_MIN_OUTPUT_TOKENS:-32768}"
+            export AI_LOW_MULTIPLIER="${AI_LOW_MULTIPLIER:-2.0}"
+            export AI_MEDIUM_MULTIPLIER="${AI_MEDIUM_MULTIPLIER:-3.0}"
+            export AI_HIGH_MULTIPLIER="${AI_HIGH_MULTIPLIER:-3.5}"
+            export AI_STAGGER_DELAY_MS="${AI_STAGGER_DELAY_MS:-1500}"
+            export AI_MAX_PARALLEL_CONVERSION="${AI_MAX_PARALLEL_CONVERSION:-2}"
             ;;
         3|"")
             echo -e "${GREEN}Selected: BALANCED (default)${NC}"
             # Multipliers intentionally not overridden — uses appsettings.json defaults
             # (1.5/2.5/3.5 with 100K max) for the full three-tier content-aware system.
-            export CODEX_STAGGER_DELAY_MS="1000"
-            export CODEX_MAX_PARALLEL_CONVERSION="2"
+            export AI_STAGGER_DELAY_MS="${AI_STAGGER_DELAY_MS:-1000}"
+            export AI_MAX_PARALLEL_CONVERSION="${AI_MAX_PARALLEL_CONVERSION:-2}"
             ;;
         *)
             echo -e "${YELLOW}Invalid choice, using BALANCED${NC}"
@@ -2170,7 +2303,7 @@ run_migration() {
     if [[ $migration_exit -ne 0 ]]; then
         echo ""
         echo -e "${RED}❌ Migration process failed (exit code $migration_exit).${NC}"
-        echo -e "${BLUE}ℹ️  Portal is still running at http://localhost:$DEFAULT_MCP_PORT for debugging${NC}"
+        echo -e "${BLUE}ℹ️  Portal is running at ${PORTAL_URL:-http://localhost:$DEFAULT_MCP_PORT} for debugging${NC}"
         return $migration_exit
     fi
 
@@ -2188,13 +2321,11 @@ run_migration() {
 
     echo ""
     echo -e "${GREEN}✅ Migration completed successfully!${NC}"
-    echo -e "${BLUE}🌐 Portal is running at http://localhost:$DEFAULT_MCP_PORT${NC}"
+    echo -e "${BLUE}🌐 Portal is running at ${PORTAL_URL:-http://localhost:$DEFAULT_MCP_PORT}${NC}"
     echo -e "${CYAN}📊 View results in 'Migration Monitor' or '📄 Reverse Engineering Results'${NC}"
     echo ""
-    echo -e "${YELLOW}Press Ctrl+C to stop the portal when done viewing.${NC}"
-    
-    # Keep portal running in foreground now
     if [[ -n "$PORTAL_PID" ]] && kill -0 "$PORTAL_PID" 2>/dev/null; then
+        echo -e "${YELLOW}Press Ctrl+C to stop the portal when done viewing.${NC}"
         # Bring portal to foreground by waiting for it
         wait "$PORTAL_PID"
     fi
@@ -2402,7 +2533,7 @@ run_reverse_engineering() {
 
     # Check for COBOL files
     cobol_count=$(find "$REPO_ROOT/source" -name "*.cbl" 2>/dev/null | wc -l)
-    copybook_count=$(find "$REPO_ROOT/source" -name "*.cpy" 2>/dev/null | wc -l)
+    copybook_count=$(find "$REPO_ROOT/source" \( -iname "*.cpy" -o -iname "*.dcl" \) 2>/dev/null | wc -l)
     total_count=$((cobol_count + copybook_count))
     
     if [ "$total_count" -eq 0 ]; then
@@ -2460,7 +2591,7 @@ run_reverse_engineering() {
         echo "    inject them into conversion prompts (or pass --skip-reverse-engineering --reuse-re)"
         echo ""
         echo -e "${CYAN}📄 View in Portal:${NC}"
-        echo "  • Portal running at: http://localhost:5028"
+        echo "  • Portal running at: ${PORTAL_URL:-http://localhost:${DEFAULT_MCP_PORT}}"
         echo "  • Click '📄 Reverse Engineering Results' button to view the full RE report"
         echo "  • Each run card now has a '🔬 RE Results' button to view or delete persisted results"
         echo ""
@@ -2469,17 +2600,15 @@ run_reverse_engineering() {
         echo "  • Run full migration: ./doctor.sh run"
         echo "  • Or run conversion only with RE context: ./doctor.sh convert-only  (answer 'y' to reuse)"
         echo ""
-        echo -e "${CYAN}Portal is running. Press Ctrl+C to stop.${NC}"
-        
-        # Keep portal running
         if [ -n "$PORTAL_PID" ]; then
+            echo -e "${CYAN}Portal is running. Press Ctrl+C to stop.${NC}"
             wait $PORTAL_PID 2>/dev/null
         fi
     else
         echo ""
         echo -e "${RED}❌ Reverse engineering failed (exit code $exit_code)${NC}"
-        if [ -n "$PORTAL_PID" ]; then
-            echo -e "${YELLOW}Portal is still running at http://localhost:5028 for debugging${NC}"
+        if [ -n "$PORTAL_PID" ] || [ "${PORTAL_REUSED:-0}" = "1" ]; then
+            echo -e "${YELLOW}Portal is still running at ${PORTAL_URL:-http://localhost:${DEFAULT_MCP_PORT}} for debugging${NC}"
         fi
     fi
 
@@ -2608,7 +2737,7 @@ run_conversion_only() {
     if [[ "${MCP_AUTO_LAUNCH:-1}" != "1" ]]; then
         echo ""
         echo -e "${BLUE}ℹ️  MCP web UI launch skipped (MCP_AUTO_LAUNCH set to ${MCP_AUTO_LAUNCH}).${NC}"
-        echo -e "Use ${BOLD}MIGRATION_DB_PATH=$db_path ASPNETCORE_URLS=http://$DEFAULT_MCP_HOST:$DEFAULT_MCP_PORT $DOTNET_CMD run --project \"$REPO_ROOT/McpChatWeb\"${NC} to start manually."
+        echo -e "Use ${BOLD}MIGRATION_DB_PATH=$db_path MCP_WEB_PORT=$DEFAULT_MCP_PORT $DOTNET_CMD run --project \"$REPO_ROOT/McpChatWeb\"${NC} to start manually."
         return 0
     fi
 
@@ -2628,27 +2757,15 @@ resolve_runtime_setting() {
 NEO4J_CONTAINER="$(resolve_runtime_setting NEO4J_CONTAINER cobol-migration-neo4j)"
 NEO4J_HTTP_PORT="$(resolve_runtime_setting NEO4J_HTTP_PORT 7474)"
 NEO4J_BOLT_PORT="$(resolve_runtime_setting NEO4J_BOLT_PORT 7687)"
-REKT_CONTAINER="$(resolve_runtime_setting REKT_CONTAINER cobol-rekt)"
 PORTAL_CONTAINER="$(resolve_runtime_setting PORTAL_CONTAINER cobol-migration-portal)"
 REKT_GENERATED_COPYBOOK_DIRS="$(resolve_runtime_setting REKT_GENERATED_COPYBOOK_DIRS copy-generated)"
-# The parser image tag is a digest of everything the Dockerfile builds from, so adding or
-# changing a patch selects a new image instead of reusing a stale parser.
-rekt_image_digest() {
-    local dir="$REPO_ROOT/tools/cobol-rekt" hasher=(sha256sum)
-    # Evaluated at startup for every command; only parser commands need the build context.
-    [[ -d "$dir" ]] || { printf 'no-build-context'; return 0; }
-    command -v sha256sum >/dev/null 2>&1 || hasher=(shasum -a 256)
-    (cd "$dir" && for file in Dockerfile LICENSE LICENSE.cobol-rekt NOTICE README.md patches/*.patch; do
-        [[ -f "$file" ]] || continue
-        printf '%s\n' "$file"
-        tr -d '\r' < "$file" | "${hasher[@]}"
-    done) | "${hasher[@]}" | cut -c1-16
-}
-REKT_IMAGE="$(resolve_runtime_setting REKT_IMAGE "rekt-oss-mma:$(rekt_image_digest)")"
-# Contract profiles are bound into evidence by host path, so the parser sees them at that path.
-REKT_CONTRACTS_DIR="$REPO_ROOT/tools/cobol-rekt/contracts"
-export NEO4J_CONTAINER NEO4J_HTTP_PORT NEO4J_BOLT_PORT REKT_CONTAINER PORTAL_CONTAINER \
-    REKT_GENERATED_COPYBOOK_DIRS REKT_IMAGE REKT_CONTRACTS_DIR
+# rekt-parse runs Starforge, the in-process .NET parser. The Java REKT parser was removed;
+# PARSER_ENGINE=rekt or both is still accepted and parses with Starforge.
+PARSER_ENGINE="$(resolve_runtime_setting PARSER_ENGINE starforge)"
+# Platform contracts and dependency profiles shipped with the repository.
+REKT_CONTRACTS_DIR="$REPO_ROOT/contracts"
+export NEO4J_CONTAINER NEO4J_HTTP_PORT NEO4J_BOLT_PORT PORTAL_CONTAINER \
+    REKT_GENERATED_COPYBOOK_DIRS REKT_CONTRACTS_DIR PARSER_ENGINE
 # Optional dependency inputs preserve an explicitly empty shell override.
 if [[ "${REKT_CICS_RESOURCE_DEFINITIONS+x}" != x ]]; then
     configured_resources="$(read_local_config_value REKT_CICS_RESOURCE_DEFINITIONS)"
@@ -2656,16 +2773,26 @@ if [[ "${REKT_CICS_RESOURCE_DEFINITIONS+x}" != x ]]; then
 fi
 if [[ "${REKT_DEPENDENCY_PROFILE+x}" != x ]]; then
     configured_profile="$(read_local_config_value REKT_DEPENDENCY_PROFILE)"
+    # The documented IBM runtime services (Language Environment, IMS, Db2) are on by default.
+    [[ -n "$configured_profile" || ! -f "$REKT_CONTRACTS_DIR/ibm-platform-services-v1.json" ]] \
+        || configured_profile="$REKT_CONTRACTS_DIR/ibm-platform-services-v1.json"
     [[ -z "$configured_profile" ]] || export REKT_DEPENDENCY_PROFILE="$configured_profile"
 fi
+[[ "${REKT_DEPENDENCY_PROFILE:-}" != none ]] || export REKT_DEPENDENCY_PROFILE=""
 if [[ "${REKT_PLATFORM_CONTRACTS+x}" != x ]]; then
     configured_platform="$(read_local_config_value REKT_PLATFORM_CONTRACTS)"
+    # IBM screen-key (DFHAID) and BMS attribute (DFHBMSCA) meanings are on by default.
+    [[ -n "$configured_platform" || ! -f "$REKT_CONTRACTS_DIR/cics-terminal-and-bms-v1.json" ]] \
+        || configured_platform="$REKT_CONTRACTS_DIR/cics-terminal-and-bms-v1.json"
     [[ -z "$configured_platform" ]] || export REKT_PLATFORM_CONTRACTS="$configured_platform"
 fi
+# "none" switches the built-in platform contracts off.
+[[ "${REKT_PLATFORM_CONTRACTS:-}" != none ]] || export REKT_PLATFORM_CONTRACTS=""
 if [[ "${REKT_SQL_DECLARATIONS+x}" != x ]]; then
     configured_sql="$(read_local_config_value REKT_SQL_DECLARATIONS)"
     [[ -z "$configured_sql" ]] || export REKT_SQL_DECLARATIONS="$configured_sql"
 fi
+# Unset means: find each estate's own Db2 declarations (rekt_sql_declarations_for).
 # A moved port is passed on to the CLI and portal; otherwise their own settings apply unchanged.
 if [[ "$NEO4J_BOLT_PORT" != "7687" && -z "${ApplicationSettings__Neo4j__Uri:-}" ]]; then
     export ApplicationSettings__Neo4j__Uri="bolt://localhost:$NEO4J_BOLT_PORT"
@@ -2761,7 +2888,6 @@ check_single_graph_migration() {
 
 # Compose commands take service names, which stay fixed while container names vary.
 NEO4J_SERVICE="neo4j"
-REKT_SERVICE="cobol-rekt"
 
 # Current Docker ships Compose as a plugin; older installs only have the standalone binary.
 # docker exec with container-side paths (/app, /source, /output). Git Bash rewrites any
@@ -2859,6 +2985,72 @@ lma_cli() {
     lma_cli_run "$_LMA_CLI_ASSEMBLY" "$@"
 }
 
+validate_parser_engine() {
+    case "$PARSER_ENGINE" in
+        starforge) return 0 ;;
+        rekt|both)
+            echo -e "${YELLOW}ℹ️  PARSER_ENGINE=$PARSER_ENGINE: the Java REKT parser was removed; parsing with Starforge.${NC}"
+            PARSER_ENGINE=starforge
+            return 0 ;;
+    esac
+    echo -e "${RED}❌ PARSER_ENGINE must be starforge (got '$PARSER_ENGINE').${NC}" >&2
+    return 1
+}
+
+# Like ensure_lma_cli; STARFORGE_CLI_ASSEMBLY selects a prebuilt parser instead of a Release build.
+ensure_starforge_cli() {
+    [[ -n "${_STARFORGE_CLI_ASSEMBLY:-}" ]] && return 0
+    local assembly="${STARFORGE_CLI_ASSEMBLY:-}"
+    local project="$REPO_ROOT/Parser/Starforge.Cobol.Cli/Starforge.Cobol.Cli.csproj"
+    if [[ -z "$assembly" ]]; then
+        if ! "$DOTNET_CMD" build "$project" -c Release -v q -nologo >/dev/null 2>&1; then
+            echo -e "${RED}❌ Build failed. Run: dotnet build Parser/Starforge.Cobol.Cli -c Release${NC}" >&2
+            return 1
+        fi
+        assembly="$("$DOTNET_CMD" build "$project" -c Release -nologo -getProperty:TargetPath 2>/dev/null | tr -d '\r')"
+    fi
+    if [[ ! -f "$assembly" ]]; then
+        echo -e "${RED}❌ Starforge parser assembly not found: ${assembly:-unresolved}${NC}" >&2
+        return 1
+    fi
+    export _STARFORGE_CLI_ASSEMBLY="$assembly"
+}
+
+starforge_cli() {
+    [[ -n "${_STARFORGE_CLI_ASSEMBLY:-}" ]] || ensure_starforge_cli || return 1
+    lma_cli_run "$_STARFORGE_CLI_ASSEMBLY" "$@"
+}
+
+# Site rules taught with ./doctor.sh teach-parser. The local file stays git-ignored; shared generic
+# rules live in contracts/starforge-dialect.json. STARFORGE_RULES / STARFORGE_SHARED_RULES override paths.
+starforge_rules_file() {
+    printf '%s\n' "${STARFORGE_RULES:-$REPO_ROOT/Config/starforge-dialect.local.json}"
+}
+
+starforge_shared_rules_file() {
+    if [[ -n "${STARFORGE_SHARED_RULES:-}" ]]; then
+        [[ "$STARFORGE_SHARED_RULES" == none ]] || printf '%s\n' "$STARFORGE_SHARED_RULES"
+        return 0
+    fi
+    [[ -z "${STARFORGE_RULES:-}" ]] && printf '%s\n' "$REPO_ROOT/contracts/starforge-dialect.json"
+    return 0
+}
+
+# Sets _STARFORGE_RULES_ARGS to repeatable "--rules <file>" flags (shared first, local overriding).
+# Skips an unmodified empty shared rules file so zero-rule estates do not report active taught rules.
+starforge_rules_args() {
+    local shared rules compact
+    shared="$(starforge_shared_rules_file)"
+    rules="$(starforge_rules_file)"
+    _STARFORGE_RULES_ARGS=()
+    if [[ -n "$shared" && -f "$shared" ]]; then
+        compact="$(tr -d '[:space:]' < "$shared" 2>/dev/null || true)"
+        [[ "$compact" == '{"version":1,"rules":[]}' ]] || _STARFORGE_RULES_ARGS+=(--rules "$shared")
+    fi
+    [[ -n "$rules" && -f "$rules" ]] && _STARFORGE_RULES_ARGS+=(--rules "$rules")
+    return 0
+}
+
 # Random version-4 UUID as 32 lowercase hex digits. Git Bash for Windows may lack
 # both /proc/sys/kernel/random/uuid and uuidgen, so /dev/urandom is the fallback.
 new_run_identity() {
@@ -2877,9 +3069,10 @@ new_run_identity() {
     printf '%s\n' "$id"
 }
 
-ensure_rekt_containers() {
+# Starts the Neo4j graph container (graph ingest); a running one is reused.
+ensure_neo4j_container() {
     detect_docker_api_version
-    echo -e "${BLUE}🔧 Ensuring rekt containers are running...${NC}"
+    echo -e "${BLUE}🔧 Ensuring the Neo4j container is running...${NC}"
 
     if [[ -z "${NEO4J_PASSWORD:-}" ]]; then
         load_configuration >/dev/null 2>&1 || true
@@ -2908,62 +3101,23 @@ ensure_rekt_containers() {
 
     ensure_neo4j_image || return 1
 
-    # Docker creates missing bind sources as root, even when the container uses the host UID.
-    if ! mkdir -p "$REPO_ROOT/source" "$REPO_ROOT/output/rekt"; then
-        echo -e "${RED}❌ Cannot prepare the REKT bind-mount directories.${NC}"
-        return 1
-    fi
-    if [[ ! -w "$REPO_ROOT/output/rekt" ]]; then
-        echo -e "${RED}❌ REKT output directory is not writable by the host user.${NC}"
-        ls -ldn "$REPO_ROOT/output/rekt"
-        echo "Repair ownership, then retry:"
-        printf '  sudo chown -R %s:%s %q\n' "$(id -u)" "$(id -g)" "$REPO_ROOT/output/rekt"
-        return 1
-    fi
-
-    # Start only the rekt services (leave existing neo4j untouched).
-    local compose_output
-    local services=("$NEO4J_SERVICE" "$REKT_SERVICE")
-    local containers=("$NEO4J_CONTAINER" "$REKT_CONTAINER")
-    [[ "${1:-}" == "neo4j-only" ]] && services=("$NEO4J_SERVICE")
-    [[ "${1:-}" == "neo4j-only" ]] && containers=("$NEO4J_CONTAINER")
-    local already_running=true container
-    for container in "${containers[@]}"; do
-        if [[ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null)" != "true" ]]; then
-            already_running=false
-        fi
-    done
-    local rekt_image=""
-    [[ "${1:-}" == "neo4j-only" ]] || rekt_image="$(docker inspect --format '{{.Config.Image}}' "$REKT_CONTAINER" 2>/dev/null || true)"
-    if [[ "$already_running" == true && -n "$rekt_image" && "$rekt_image" != "$REKT_IMAGE" ]]; then
-        # Only the parser is recreated; a running Neo4j is left untouched.
-        echo "  Parser container $REKT_CONTAINER runs $rekt_image; switching to $REKT_IMAGE (built from tools/cobol-rekt patches, first build takes several minutes)."
-        services=("$REKT_SERVICE")
+    local compose_output already_running=true
+    if [[ "$(docker inspect --format '{{.State.Running}}' "$NEO4J_CONTAINER" 2>/dev/null)" != "true" ]]; then
         already_running=false
     fi
-    if [[ "$already_running" == true && "${1:-}" != "neo4j-only" ]]; then
-        local expected_user rekt_user
-        expected_user="${REKT_UID:-$(id -u)}:${REKT_GID:-$(id -g)}"
-        rekt_user="$(docker inspect --format '{{.Config.User}}' "$REKT_CONTAINER")" || return 1
-        if [[ "$rekt_user" != "$expected_user" ]]; then
-            echo "  Parser container $REKT_CONTAINER uses '${rekt_user:-root}'; switching to host user $expected_user."
-            services=("$REKT_SERVICE")
-            already_running=false
-        fi
-    fi
     if [[ "$already_running" == true ]]; then
-        echo "  Reusing running named services; checking health, credentials and output access."
-    elif ! compose_output=$(run_compose up -d "${services[@]}" 2>&1); then
-        echo -e "${RED}❌ Failed to start Cobol-REKT containers:${NC}"
+        echo "  Reusing the running Neo4j container; checking health and credentials."
+    elif ! compose_output=$(run_compose up -d "$NEO4J_SERVICE" 2>&1); then
+        echo -e "${RED}❌ Failed to start the Neo4j container:${NC}"
         printf '%s\n' "$compose_output" | sed 's/^/  /'
         echo ""
         echo -e "${YELLOW}Debug with:${NC}"
         echo "  docker compose ps"
-        echo "  docker compose logs --tail=100 $NEO4J_SERVICE $REKT_SERVICE"
+        echo "  docker compose logs --tail=100 $NEO4J_SERVICE"
         return 1
     fi
 
-    # Wait for rekt Neo4j to be healthy
+    # Wait for Neo4j to be healthy
     local max_wait=60
     local waited=0
     echo -ne "  Waiting for $NEO4J_CONTAINER"
@@ -3009,53 +3163,7 @@ ensure_rekt_containers() {
         echo "  docker volume rm $(compose_project_name)_graph_data"
         return 1
     fi
-    echo -e "  ${GREEN}✅ REKT graph credentials accepted${NC}"
-    [[ "${1:-}" == "neo4j-only" ]] && return 0
-
-    # Verify rekt CLI is available
-    if container_exec "$REKT_CONTAINER" java -jar /app/smojol-cli.jar --version >/dev/null 2>&1; then
-        echo -e "  ${GREEN}✅ Cobol-REKT CLI available${NC}"
-    else
-        echo -e "  ${YELLOW}⚠️  Cobol-REKT CLI not responding (container may still be building)${NC}"
-    fi
-
-    # Replacing a bind source on the host leaves the container attached to the old inode.
-    if ! container_exec "$REKT_CONTAINER" bash -c \
-        "touch /output/.write_probe && rm -f /output/.write_probe" >/dev/null 2>&1; then
-        echo -e "  ${YELLOW}⚠️  /output write failed — restarting $REKT_CONTAINER to refresh the mount...${NC}"
-        docker restart "$REKT_CONTAINER" >/dev/null || return 1
-        sleep 3
-        if ! container_exec "$REKT_CONTAINER" bash -c \
-            "touch /output/.write_probe && rm -f /output/.write_probe" >/dev/null 2>&1; then
-            echo -e "  ${RED}❌ /output still not writable; check mount ownership and container UID/GID.${NC}"
-            ls -ldn "$REPO_ROOT/output/rekt"
-            container_exec "$REKT_CONTAINER" sh -c 'id; ls -ldn /output' >&2
-            return 1
-        fi
-        echo -e "  ${GREEN}✅ Bind mount restored${NC}"
-    fi
-}
-
-run_rekt_logged() {
-    local log="$1"
-    shift
-    if ! : >> "$log"; then
-        echo "Native parser log could not be persisted: $log" >&2
-        return 1
-    fi
-    # The parser logs every flow node (~40k lines per large program), so the terminal
-    # shows outcomes only; REKT_VERBOSE=true streams it as well.
-    if [[ "${REKT_VERBOSE:-false}" != "true" ]]; then
-        "$@" >> "$log" 2>&1
-        return
-    fi
-    "$@" 2>&1 | tee -a "$log"
-    local statuses=("${PIPESTATUS[@]}")
-    if [[ "${statuses[1]}" -ne 0 ]]; then
-        echo "Native parser log could not be persisted: $log" >&2
-        return 1
-    fi
-    return "${statuses[0]}"
+    echo -e "  ${GREEN}✅ Graph credentials accepted${NC}"
 }
 
 rekt_log_excerpt() {
@@ -3217,23 +3325,39 @@ rekt_platform_contracts_for() {
     fi
 }
 
-# An estate-specific target profile (tools/cobol-rekt/contracts/estates/<estate>.json) replaces
+# An estate-specific target profile (contracts/estates/<estate>.json) replaces
 # the configured REKT_DEPENDENCY_PROFILE for that estate only, so estates never share contracts.
 rekt_dependency_profile_for() {
-    local estate_profile="$REPO_ROOT/tools/cobol-rekt/contracts/estates/$1.json"
-    if [[ "$1" != .* && -f "$estate_profile" ]]; then
+    local name
+    name="$(rekt_estate_name "$1")"
+    local estate_profile="$REKT_CONTRACTS_DIR/estates/$name.json"
+    if [[ "$name" != .* && -f "$estate_profile" ]]; then
         printf '%s\n' "$estate_profile"
     else
         printf '%s\n' "${REKT_DEPENDENCY_PROFILE:-}"
     fi
 }
 
+# Files kept per estate name (contracts/estates/<name>.json, output/rekt/<name>/.commarea-closure.json) name a
+# single estate (.all) after the one folder its programs sit in, e.g. source/carddemo.
+rekt_estate_name() {
+    if [[ "$1" == .all && -n "${_REKT_SINGLE_ESTATE_NAME:-}" ]]; then
+        printf '%s\n' "$_REKT_SINGLE_ESTATE_NAME"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
 # CICS resource definitions follow the estate: a configured catalog under the estate wins,
-# otherwise the estate's own supplied DFHCSDUP files (*.csd) are used, so estates never
-# resolve transactions or programs from another estate's CSD.
+# otherwise the estate's own supplied DFHCSDUP files (*.csd) and resourceDefinitions YAML catalogs
+# (*.yaml|*.yml starting a top-level resourceDefinitions: key) are used, so estates never
+# resolve transactions or programs from another estate's definitions.
 rekt_cics_resources_for() {
     local estate="$1" configured="${REKT_CICS_RESOURCE_DEFINITIONS:-}" item
-    if [[ "$estate" == .* || ! -d "$REPO_ROOT/source/$estate" ]]; then
+    local dir="$estate" prefix="/source/$estate/"
+    # A single estate (.all) is the whole source/ folder.
+    [[ "$estate" != .all ]] || { dir=""; prefix="/source/"; }
+    if [[ ( "$estate" == .* && "$estate" != .all ) || ! -d "$REPO_ROOT/source/$dir" ]]; then
         printf '%s\n' "$configured"
         return 0
     fi
@@ -3241,7 +3365,7 @@ rekt_cics_resources_for() {
         local inside=true; local -a items=()
         IFS=':' read -r -a items <<< "$configured"
         for item in "${items[@]}"; do
-            [[ "$item" == "/source/$estate/"* ]] || inside=false
+            [[ "$item" == "$prefix"* ]] || inside=false
         done
         if [[ "$inside" == true ]]; then
             printf '%s\n' "$configured"
@@ -3249,17 +3373,67 @@ rekt_cics_resources_for() {
         fi
     fi
     local csd
-    csd="$(cd "$REPO_ROOT/source/$estate" && find . -path '*/.*' -prune -o -type f -iname '*.csd' -print \
-        | LC_ALL=C sort | sed "s|^\./|/source/$estate/|" | paste -sd: -)"
+    csd="$(cd "$REPO_ROOT/source/$dir" && {
+        find . -path '*/.*' -prune -o -type f -iname '*.csd' -print
+        find . -path '*/.*' -prune -o -type f \( -iname '*.yaml' -o -iname '*.yml' \) \
+            -exec grep -l '^resourceDefinitions:' {} +
+    } | LC_ALL=C sort | sed "s|^\./|$prefix|" | paste -sd: -)"
     printf '%s\n' "${csd:-$configured}"
+}
+
+# Db2 table declarations follow the estate: an explicit REKT_SQL_DECLARATIONS wins ("none" turns them
+# off); otherwise the estate's non-program members holding EXEC SQL DECLARE ... TABLE or CREATE TABLE DDL
+# (.sql/.ddl files, SPUFI input, JCL instream data) are used. A DECLARE TABLE wins over DDL for the same table.
+rekt_sql_declarations_for() {
+    local estate="$1" dir="$1" prefix="/source/$1/"
+    if [[ "${REKT_SQL_DECLARATIONS+x}" == x ]]; then
+        if [[ "$REKT_SQL_DECLARATIONS" == none ]]; then printf '\n'; else printf '%s\n' "$REKT_SQL_DECLARATIONS"; fi
+        return 0
+    fi
+    [[ "$estate" != .all ]] || { dir=""; prefix="/source/"; }
+    if [[ ( "$estate" == .* && "$estate" != .all ) || ! -d "$REPO_ROOT/source/$dir" ]]; then
+        printf '\n'
+        return 0
+    fi
+    (cd "$REPO_ROOT/source/$dir" && find . -path '*/.*' -prune -o -type f -print0 \
+        | xargs -0 grep -liE 'EXEC[[:space:]]+SQL[[:space:]]+DECLARE[[:space:]]+[^[:space:]]+[[:space:]]+TABLE|CREATE[[:space:]]+(GLOBAL[[:space:]]+TEMPORARY[[:space:]]+)?TABLE([[:space:]]|$)' 2>/dev/null \
+        | while IFS= read -r file; do
+            grep -qiE 'PROCEDURE[[:space:]]+DIVISION' "$file" || printf '%s\n' "$file"
+        done | LC_ALL=C sort | sed "s|^\./|$prefix|" | paste -sd: -)
 }
 
 # Estate JCL with IDCAMS steps: the parser reads DEFINE CLUSTER/ALTERNATEINDEX/PATH for CSD file lengths.
 rekt_vsam_definitions_for() {
-    local estate="$1"
-    [[ "$estate" == .* || ! -d "$REPO_ROOT/source/$estate" ]] && return 0
-    (cd "$REPO_ROOT/source/$estate" && find . -path '*/.*' -prune -o -type f \( -iname '*.jcl' -o -iname '*.prc' \) -print0 \
-        | xargs -0 grep -lis 'PGM=IDCAMS' | LC_ALL=C sort | sed "s|^\./|/source/$estate/|" | paste -sd: -)
+    local estate="$1" dir="$1" prefix="/source/$1/"
+    [[ "$estate" != .all ]] || { dir=""; prefix="/source/"; }
+    [[ ( "$estate" == .* && "$estate" != .all ) || ! -d "$REPO_ROOT/source/$dir" ]] && return 0
+    (cd "$REPO_ROOT/source/$dir" && find . -path '*/.*' -prune -o -type f \( -iname '*.jcl' -o -iname '*.prc' \) -print0 \
+        | xargs -0 grep -lis 'PGM=IDCAMS' | LC_ALL=C sort | sed "s|^\./|$prefix|" | paste -sd: -)
+}
+
+# One line per estate: which dependency inputs were found or configured, so a gap is visible up front.
+rekt_print_estate_inputs() {
+    local estate="$1" contracts_dir="$REPO_ROOT/contracts" list profile platform
+    _rekt_input_files() { [[ -z "$1" ]] && printf 'none' || printf '%s file(s)' "$(tr ':' '\n' <<<"$1" | grep -c .)"; }
+    list="CICS definitions: $(_rekt_input_files "$(rekt_cics_resources_for "$estate")")"
+    [[ -z "${REKT_CICS_RESOURCE_DEFINITIONS:-}" ]] || list+=" (setting)"
+    list+=" · Db2 declarations: $(_rekt_input_files "$(rekt_sql_declarations_for "$estate")")"
+    [[ "${REKT_SQL_DECLARATIONS+x}" != x ]] || list+=" (setting)"
+    list+=" · VSAM (IDCAMS JCL): $(_rekt_input_files "$(rekt_vsam_definitions_for "$estate")")"
+    profile="$(rekt_dependency_profile_for "$estate")"
+    case "$profile" in
+        "") profile="off" ;;
+        "$contracts_dir/ibm-platform-services-v1.json") profile="built-in" ;;
+        "$contracts_dir/estates/"*) profile="estate (${profile##*/})" ;;
+        *) profile="setting (${profile##*/})" ;;
+    esac
+    platform="${REKT_PLATFORM_CONTRACTS:-}"
+    case "$platform" in
+        "") platform="off" ;;
+        "$contracts_dir/cics-terminal-and-bms-v1.json") platform="built-in" ;;
+        *) platform="setting (${platform##*/})" ;;
+    esac
+    echo -e "  ${BLUE}[$estate] Found: $list · IBM services: $profile · DFHAID/DFHBMSCA: $platform${NC}"
 }
 
 rekt_source_programs() {
@@ -3275,58 +3449,288 @@ rekt_programs_in_estate() {
     return 0
 }
 
-export_rekt_dependencies() {
-    local rel_program="$1" err_log="$2" work_dir="$3"
-    local export_status=0
-    local estate
+# One emit per estate, so each keeps its own copybooks, CICS definitions and platform contract.
+# Starforge reads source/ in place (no staging, no container); the tree is copied out per program.
+run_starforge_emit() {
+    local tree="$1" estate status=0
+    shift
+    rm -rf "$tree"
+    starforge_rules_args
+    if (( ${#_STARFORGE_RULES_ARGS[@]} > 0 )); then
+        local -a rule_labels=()
+        local rule_idx
+        for (( rule_idx = 1; rule_idx < ${#_STARFORGE_RULES_ARGS[@]}; rule_idx += 2 )); do
+            rule_labels+=("${_STARFORGE_RULES_ARGS[$rule_idx]#"$REPO_ROOT"/}")
+        done
+        echo -e "  ${BLUE}Starforge: using taught rules from $(IFS=', '; printf '%s' "${rule_labels[*]}")${NC}"
+    fi
+    for estate in "$@"; do
+        echo -e "  ${BLUE}[$estate] Starforge: parsing in-process (no container)${NC}"
+        local -a scope_args=()
+        # .root is source/ itself; its estate is the loose files, not the estate folders beside them.
+        [[ "$estate" != .root ]] || scope_args=(--scope top-level)
+        starforge_cli emit --source "$(rekt_estate_dir "$estate")" --out "$tree/$estate" ${scope_args[@]+"${scope_args[@]}"} \
+            ${_STARFORGE_RULES_ARGS[@]+"${_STARFORGE_RULES_ARGS[@]}"} || status=$?
+        # Exit 1 lists programs that threw; they fail on their own below, the rest still parse.
+        if (( status > 1 )); then
+            echo -e "${RED}❌ [$estate] Starforge emit failed (exit $status).${NC}" >&2
+            return 1
+        fi
+        status=0
+    done
+}
+
+# Starforge and taught rules name a program <estate folder>/<path in estate>; doctor names it by its path in source/.
+starforge_display_path() {
+    local estate_dir source_file
+    estate_dir="$(rekt_estate_dir "$(rekt_estate_of "$1")")"
+    source_file="$REPO_ROOT/source/$1"
+    printf '%s/%s\n' "$(basename "$estate_dir")" "${source_file#"$estate_dir"/}"
+}
+
+# Programs a taught notProgram rule excluded from the emit in <tree>, as Starforge names them.
+starforge_not_programs() {
+    local tree="$1" estate
+    shift
+    for estate in "$@"; do
+        [[ -f "$tree/$estate/not-programs.txt" ]] && cat "$tree/$estate/not-programs.txt"
+    done
+    return 0
+}
+
+# The folders a Starforge parse reads, decided as in run_rekt_parse_impl (one group of programs
+# means one estate, source/). teach-parser must read the same folders: taught notProgram paths
+# start with the folder name.
+starforge_estate_dirs() {
+    local programs groups estate
+    programs="$(rekt_source_programs)" || return 1
+    [[ -n "$programs" ]] || return 0
+    groups="$(while IFS= read -r rel; do [[ -n "$rel" ]] && rekt_estate_of "$rel"; done <<< "$programs" | sort -u)"
+    if (( $(grep -c . <<< "$groups") <= 1 )); then
+        rekt_estate_dir .all
+    else
+        while IFS= read -r estate; do rekt_estate_dir "$estate"; done <<< "$groups"
+    fi
+}
+
+# STARFORGE_TEACH: auto (default) teaches after a Starforge parse once you have agreed for the estate,
+# review decides group by group, off only lists what could not be read.
+starforge_teach_mode() {
+    local mode
+    mode="$(resolve_runtime_setting STARFORGE_TEACH auto)"
+    case "$mode" in
+        auto|review|off) printf '%s' "$mode" ;;
+        *)
+            echo -e "${YELLOW}⚠️  STARFORGE_TEACH='$mode' is not auto, review or off; using review.${NC}" >&2
+            printf 'review' ;;
+    esac
+}
+
+# ./doctor.sh teach-parser [run|report|list|remove <id>|promote <id>|share <id>|forget]. See docs/teach-the-parser.md.
+run_teach_parser() {
+    local sub="${1:-run}"
+    (( $# == 0 )) || shift
+    case "$sub" in
+        run|report|list|remove|promote|share|forget) ;;
+        *)
+            echo -e "${RED}❌ Usage: ./doctor.sh teach-parser [run [--review]|report|list|remove <id>|promote <id>|share <id> [--github]|forget]${NC}" >&2
+            return 2 ;;
+    esac
+    ensure_lma_cli || return 1
+    local -a args=("$sub")
+    if [[ "$sub" == forget ]]; then
+        (cd "$REPO_ROOT" && lma_cli teach-parser forget)
+        return
+    fi
+    if [[ "$sub" == run && "$(starforge_teach_mode)" == review && " $* " != *" --review "* ]]; then
+        args+=(--review)
+    fi
+    if [[ "$sub" == run || "$sub" == report || "$sub" == share || "$sub" == promote ]]; then
+        local dirs dir
+        dirs="$(starforge_estate_dirs)" || return 1
+        if [[ -z "$dirs" && "$sub" != share && "$sub" != promote ]]; then
+            echo -e "${RED}❌ No COBOL programs in source/.${NC}" >&2
+            return 1
+        fi
+        while IFS= read -r dir; do [[ -n "$dir" ]] && args+=(--source "$dir"); done <<< "$dirs"
+    fi
+    if [[ "$sub" == run ]] && ! { load_configuration >/dev/null && load_ai_config >/dev/null 2>&1; }; then
+        echo -e "${RED}❌ No AI configuration. Run ./doctor.sh setup first.${NC}" >&2
+        return 1
+    fi
+    local shared
+    shared="$(starforge_shared_rules_file)"
+    (cd "$REPO_ROOT" && lma_cli teach-parser "${args[@]}" "$@" --rules "$(starforge_rules_file)" --shared-rules "${shared:-none}")
+}
+
+starforge_rules_checksum() {
+    local shared rules
+    shared="$(starforge_shared_rules_file)"
+    rules="$(starforge_rules_file)"
+    [[ -n "$shared" && -f "$shared" ]] && cksum < "$shared"
+    [[ -n "$rules" && -f "$rules" ]] && cksum < "$rules"
+    return 0
+}
+
+# After a Starforge parse: list the code it could not read and teach it (STARFORGE_TEACH). <rerun> is
+# the command to repeat when new rules are saved; "hint" prints the command instead of teaching.
+starforge_offer_teach() {
+    local rerun="$1" mode="${2:-teach}" next_cmd="${3:-${1//_/-}}" report before choice teach rc=0
+    [[ "$PARSER_ENGINE" == starforge ]] || return 0
+    if [[ -f "$REPO_ROOT/output/rekt/.work/teach-report.txt" ]]; then
+        report="$(cat "$REPO_ROOT/output/rekt/.work/teach-report.txt")"
+    else
+        report="$(run_teach_parser report 2>/dev/null)" || return 0
+    fi
+    grep -q '^Places it could not read' <<< "$report" || return 0
+    echo ""
+    echo -e "${CYAN}Starforge could not read some code. Programs with these places are Partial:${NC}"
+    grep -v '^Teach Starforge these' <<< "$report" | grep -v '^$' | sed 's/^/  /'
+    teach="$(starforge_teach_mode)"
+    if [[ "$mode" != teach || "$teach" == off ]]; then
+        [[ "$teach" == off ]] && echo -e "  ${BLUE}Teaching is off (STARFORGE_TEACH=off).${NC}"
+        echo -e "  ${BLUE}To teach Starforge with your own AI endpoint: ./doctor.sh teach-parser${NC}"
+        return 0
+    fi
+    if ! (load_configuration >/dev/null && load_ai_config >/dev/null 2>&1); then
+        echo -e "  ${BLUE}No AI endpoint configured yet. Run ./doctor.sh setup, then: ./doctor.sh teach-parser${NC}"
+        return 0
+    fi
+    before="$(starforge_rules_checksum)"
+    if [[ "$teach" == auto ]]; then
+        echo ""
+        run_teach_parser run || rc=$?
+    else
+        if [[ ! -t 0 ]]; then
+            echo -e "  ${BLUE}To teach Starforge with your own AI endpoint: ./doctor.sh teach-parser${NC}"
+            return 0
+        fi
+        echo ""
+        echo -e "  ${GREEN}1)${NC} Teach Starforge with my AI endpoint (shows what would be sent and asks first)"
+        echo -e "  ${GREEN}2)${NC} Skip (default)"
+        printf '  Choice [2]: '
+        read -r choice || choice=""
+        if [[ "$choice" != 1 ]]; then
+            echo -e "  ${BLUE}Whenever you are ready: ./doctor.sh teach-parser${NC}"
+            return 0
+        fi
+        run_teach_parser run || rc=$?
+    fi
+    if [[ "$(starforge_rules_checksum)" == "$before" ]]; then
+        (( rc != 0 )) || echo -e "  ${BLUE}Whenever you are ready: ./doctor.sh teach-parser${NC}"
+        return 0
+    fi
+    echo ""
+    if [[ "$teach" == review ]]; then
+        printf '  Parse again with the new rules now? [Y/n]: '
+        read -r choice || choice=""
+        if [[ "$choice" =~ ^[Nn] ]]; then
+            echo -e "  ${BLUE}The next parse uses them: ./doctor.sh ${next_cmd}${NC}"
+            return 0
+        fi
+    else
+        echo -e "  ${BLUE}New rules saved; parsing again with them.${NC}"
+    fi
+    # Cached results were made without the new rules.
+    _REKT_INCREMENTAL=false "run_$rerun" || return $?
+    starforge_offer_teach "$rerun" hint
+}
+
+starforge_place_report() {
+    local tree="$1" rel_program="$2" err_log="$3"
+    local from to
+    from="$tree/$(rekt_estate_of "$rel_program")/$(starforge_display_path "$rel_program")"
+    to="$REPO_ROOT/output/rekt/$rel_program"
+    if [[ ! -f "$from-deps.json" ]]; then
+        echo "starforge: no output for $rel_program; see the emit errors above" >> "$err_log"
+        return 1
+    fi
+    if [[ -d "$to.report" ]]; then
+        echo -e "${RED}Refusing to replace unpreserved report: $to.report${NC}" >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$to")"
+    # Copied, not moved: the COMMAREA closure pass may place the same program again.
+    cp "$from-deps.json" "$to-deps.json" || return 1
+    [[ ! -d "$from.report" ]] || cp -R "$from.report" "$to.report" || return 1
+}
+
+# Resource lists name container paths (/source/...); Starforge reads the same files from the host checkout.
+starforge_host_paths() {
+    local list="$1"
+    if [[ "$list" == /source/* ]]; then
+        printf '%s\n' "$REPO_ROOT${list//:\/source\//:$REPO_ROOT/source/}"
+    else
+        printf '%s\n' "$list"
+    fi
+}
+
+# Appends <option> <file> to the caller's profile_args once per file of a ':'-joined list. On Git Bash
+# each path must reach cygpath alone; a joined list comes out as one broken path.
+starforge_add_list_args() {
+    local option="$1" item
+    local -a items=()
+    [[ -z "$2" ]] || IFS=':' read -r -a items <<< "$2"
+    for item in ${items[@]+"${items[@]}"}; do
+        [[ -z "$item" ]] || profile_args+=("$option" "$item")
+    done
+    return 0
+}
+
+# Dependency export: the same search view, staging and
+# contracts, but the native export comes from Starforge's own parse (host paths, no container).
+starforge_export_dependencies() {
+    local rel_program="$1" err_log="$2"
+    local export_status=0 estate dependency_profile
     estate="$(rekt_estate_of "$rel_program")"
     local estate_staging="$REPO_ROOT/source/.rekt-staging/$estate"
-    local dependency_src_dir="/source/.rekt-staging/$estate/.dependency-input/$rel_program"
-    local -a resource_environment=()
-    local cics_resources
-    cics_resources="$(rekt_cics_resources_for "$estate")"
-    if [[ "${REKT_CICS_RESOURCE_DEFINITIONS+x}" == x || -n "$cics_resources" ]]; then
-        resource_environment=(-e "REKT_CICS_RESOURCE_DEFINITIONS=$cics_resources")
-    fi
-    if [[ "${rekt_commarea_pass:-false}" == true && -f "$REPO_ROOT/output/rekt/$estate/.commarea-closure.json" ]]; then
-        resource_environment+=(-e "REKT_COMMAREA_CLOSURE=/output/$estate/.commarea-closure.json")
-    fi
-    local vsam_definitions
-    vsam_definitions="$(rekt_vsam_definitions_for "$estate")"
-    [[ -z "$vsam_definitions" ]] || resource_environment+=(-e "REKT_VSAM_DEFINITIONS=$vsam_definitions")
-    local dependency_profile
+    local -a profile_args=()
     dependency_profile="$(rekt_dependency_profile_for "$estate")"
-    if [[ -n "$dependency_profile" ]]; then
-        resource_environment+=(-e "REKT_DEPENDENCY_PROFILE=$dependency_profile")
-    fi
-    if [[ "${REKT_PLATFORM_CONTRACTS+x}" == x ]]; then
-        resource_environment+=(-e "REKT_PLATFORM_CONTRACTS=$(rekt_platform_contracts_for "$estate" container)")
-    fi
-    if [[ "${REKT_SQL_DECLARATIONS+x}" == x ]]; then
-        resource_environment+=(-e "REKT_SQL_DECLARATIONS=$REKT_SQL_DECLARATIONS")
+    [[ -z "$dependency_profile" ]] || profile_args=(--profile "$dependency_profile")
+    local cics_definitions vsam_definitions
+    cics_definitions="$(starforge_host_paths "$(rekt_cics_resources_for "$estate")")"
+    vsam_definitions="$(starforge_host_paths "$(rekt_vsam_definitions_for "$estate")")"
+    starforge_add_list_args --cics-definitions "$cics_definitions"
+    starforge_add_list_args --vsam-definitions "$vsam_definitions"
+    local sql_declarations sql_host_paths=""
+    sql_declarations="$(rekt_sql_declarations_for "$estate")"
+    [[ -z "$sql_declarations" ]] || sql_host_paths="$(starforge_host_paths "$sql_declarations")"
+    starforge_add_list_args --sql-declarations "$sql_host_paths"
+    [[ -z "${REKT_PLATFORM_CONTRACTS:-}" ]] || profile_args+=(--platform-contracts "$(rekt_platform_contracts_for "$estate" host)")
+    local closure
+    closure="$REPO_ROOT/output/rekt/$(rekt_estate_name "$estate")/.commarea-closure.json"
+    if [[ "${rekt_commarea_pass:-false}" == true && -f "$closure" ]]; then
+        profile_args+=(--commarea-closure "$closure")
     fi
     if lma_cli rekt-evidence dependency-search-view \
         --staging-root "$estate_staging" --relative-path "$rel_program" 2>>"$err_log"; then
-        [[ "${REKT_VERBOSE:-false}" != "true" ]] || echo "  Exporting dependencies: $rel_program"
-        run_rekt_logged "$err_log" container_exec "${resource_environment[@]}" -w "$work_dir" "$REKT_CONTAINER" java -jar /app/smojol-cli.jar dependency "$(basename "$rel_program")" \
-            --srcDir="$dependency_src_dir" --copyBooksDir="/source/.rekt-staging/$estate" \
-            --dialectJarPath=/app/dialect-idms.jar \
-            --export="/output/${rel_program}-deps.json" || export_status=$?
+        [[ "${REKT_VERBOSE:-false}" != "true" ]] || echo "  Exporting dependencies (Starforge): $rel_program"
+        starforge_rules_args
+        starforge_cli native-export \
+            --program "$estate_staging/.dependency-input/$rel_program/$(basename "$rel_program")" \
+            --copybooks "$estate_staging" "${profile_args[@]}" \
+            ${_STARFORGE_RULES_ARGS[@]+"${_STARFORGE_RULES_ARGS[@]}"} \
+            --out "$REPO_ROOT/output/rekt/${rel_program}-deps.json" 2>>"$err_log" || export_status=$?
     else
         export_status=24
     fi
-    # The subshell scopes the host-side contract and profile to this one helper call.
     (
+        local -a evidence_args=()
         if [[ "${REKT_PLATFORM_CONTRACTS+x}" == x ]]; then
             export REKT_PLATFORM_CONTRACTS="$(rekt_platform_contracts_for "$estate" host)"
         fi
         if [[ -n "$dependency_profile" ]]; then
             export REKT_DEPENDENCY_PROFILE="$dependency_profile"
         fi
+        if [[ -n "$sql_host_paths" ]]; then
+            evidence_args+=(--sql-declarations "$(lma_cli_native_path_list "$sql_host_paths")")
+        fi
+        unset REKT_SQL_DECLARATIONS
         lma_cli_run "$_LMA_CLI_ASSEMBLY" rekt-evidence write \
             --source-root "$REPO_ROOT/source" --relative-path "$rel_program" \
-            --staging-root "$estate_staging" --output-root "$REPO_ROOT/output/rekt" \
-            --export-exit-code "$export_status"
+            --staging-root "$estate_staging" --parser-source-root "$REPO_ROOT/source" \
+            --output-root "$REPO_ROOT/output/rekt" --engine starforge \
+            --export-exit-code "$export_status" ${evidence_args[@]+"${evidence_args[@]}"}
     ) || return 1
     return "$export_status"
 }
@@ -3343,6 +3747,20 @@ native_activity_stage() {
     [[ -n "${_REKT_ACTIVITY_PATH:-}" ]] || return 0
     ensure_lma_cli || return 1
     lma_cli rekt-activity stage "$_REKT_ACTIVITY_PATH" --stage "$1"
+}
+
+# Records the parser engine, estates and taught rules file of this parse for the portal's AI Loop.
+native_activity_parser() {
+    [[ -n "${_REKT_ACTIVITY_PATH:-}" ]] || return 0
+    ensure_lma_cli || return 1
+    starforge_rules_args
+    local -a parser_args=(--engine starforge)
+    local estate
+    for estate in "$@"; do
+        parser_args+=(--estate "$estate")
+    done
+    lma_cli rekt-activity parser "$_REKT_ACTIVITY_PATH" "${parser_args[@]}" \
+        ${_STARFORGE_RULES_ARGS[@]+"${_STARFORGE_RULES_ARGS[@]}"} || echo "Warning: native parser journal update failed" >&2
 }
 
 run_native_activity() (
@@ -3408,16 +3826,18 @@ run_rekt_parse_impl() {
         2>/dev/null | wc -l | tr -d ' ')
     local copy_count
     copy_count=$(find "$REPO_ROOT/source" \
-        \( -name "*.cpy" -o -name "*.CPY" \) \
+        \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) \
         ! -path "*/.rekt-staging/*" \
         ! -path "*/.preprocessed/*" \
         2>/dev/null | wc -l | tr -d ' ')
 
     echo -e "${BLUE}  Found: ${cobol_count} programs, ${copy_count} copybooks${NC}"
+    echo -e "${BLUE}  Parser engine: ${PARSER_ENGINE} (PARSER_ENGINE)${NC}"
     if [[ -n "${_REKT_ACTIVITY_PATH:-}" && -z "${_REKT_PROGRAM_FILTER:-}" ]]; then
         lma_cli rekt-activity stage "$_REKT_ACTIVITY_PATH" \
             --stage "Native parsing" --expected-programs "$cobol_count" || return 1
     fi
+    rm -f "$REPO_ROOT/output/rekt/.work/teach-report.txt" "$REPO_ROOT/output/rekt/.work/degraded-count.txt"
 
     if [[ "$cobol_count" -eq 0 ]]; then
         local jcl_dir
@@ -3438,9 +3858,7 @@ run_rekt_parse_impl() {
     fi
 
     validate_rekt_jcl_source || return 1
-    rekt_stage "Prepare sources (containers, preprocessing, staging)"
-    detect_docker_api_version
-    ensure_rekt_containers || return 1
+    rekt_stage "Prepare sources (preprocessing, staging)"
     ensure_lma_cli || return 1
 
     # Use the same exclusion policy for preprocessing, identity checks and staging.
@@ -3462,18 +3880,18 @@ run_rekt_parse_impl() {
     rekt_source_programs > "$rekt_programs_file" || return 1
 
     # Decided from every program, not the filter, so a filtered scan stages the same estates.
-    local _REKT_SINGLE_ESTATE=false
+    local _REKT_SINGLE_ESTATE=false _REKT_SINGLE_ESTATE_NAME=""
     local program_groups
-    program_groups=$(while IFS= read -r _rel; do rekt_estate_of "$_rel"; done < "$rekt_programs_file" \
-        | sort -u | wc -l | tr -d ' ')
-    if [[ "$program_groups" -le 1 ]]; then
+    program_groups=$(while IFS= read -r _rel; do rekt_estate_of "$_rel"; done < "$rekt_programs_file" | sort -u)
+    if [[ "$(grep -c . <<< "$program_groups")" -le 1 ]]; then
         _REKT_SINGLE_ESTATE=true
+        _REKT_SINGLE_ESTATE_NAME="$program_groups"
     else
         local _folder
         for _folder in "$REPO_ROOT"/source/*/; do
             _folder="$(basename "$_folder")"
             grep -q "^$_folder/" "$rekt_programs_file" && continue
-            if [[ -n "$(find "$REPO_ROOT/source/$_folder" -type f \( -iname '*.cpy' -o -iname '*.bms' \) \
+            if [[ -n "$(find "$REPO_ROOT/source/$_folder" -type f \( -iname '*.cpy' -o -iname '*.dcl' -o -iname '*.bms' \) \
                 ! -path '*/.preprocessed/*' -print -quit 2>/dev/null)" ]]; then
                 echo -e "  ${YELLOW}⚠️  source/$_folder has copybooks or maps but no programs, and source/ holds several estates,${NC}"
                 echo -e "     ${YELLOW}so no estate reads it. Move it into the estate folder that uses it.${NC}"
@@ -3525,6 +3943,7 @@ run_rekt_parse_impl() {
         [[ -n "$_estate_key" ]] && rekt_estates+=("$_estate_key")
     done <<< "$rekt_estates_list"
     echo -e "  ${BLUE}Estates (parsed independently): ${rekt_estates[*]}${NC}"
+    native_activity_parser ${rekt_estates[@]+"${rekt_estates[@]}"}
 
     # The scan cache is keyed by basename, so duplicates are checked across all estates.
     local program_duplicates_output
@@ -3604,7 +4023,7 @@ run_rekt_parse_impl() {
             if [[ -d "$preprocessed_dir" ]]; then
                 local preproc_count=0
                 local pp_p
-                for pp_p in cbl cob cpy; do
+                for pp_p in cbl cob cpy dcl; do
                     local hits
                     hits=$(find "$preprocessed_dir" \
                         \( -name .previous -o -name aliases \) -prune -o -type f \
@@ -3617,17 +4036,18 @@ run_rekt_parse_impl() {
             fi
         fi
 
+        rekt_print_estate_inputs "$estate"
         local estate_identity=""
         if ! estate_identity=$(REKT_SOURCE_TOP_LEVEL_ONLY="$estate_top_only" lma_cli rekt-source-identity \
             "$estate_dir" "$preprocessed_dir" "$shadowed_copybooks_file"); then
-            echo -e "${RED}❌ Source identity collisions in estate '$estate' prevent safe REKT staging.${NC}"
+            echo -e "${RED}❌ Source identity collisions in estate '$estate' prevent safe staging.${NC}"
             local -a _fields
             while IFS=$'\t' read -r -a _fields; do
                 [[ ${#_fields[@]} -lt 2 ]] && continue
                 case "${_fields[0]}" in
                     copybook-collision)
                         echo -e "  ${RED}copybook basename collision:${NC} ${_fields[1]}"
-                        echo -e "    ${YELLOW}REKT resolves COPY by name from one folder, and these copies differ.${NC}"
+                        echo -e "    ${YELLOW}The parser resolves COPY by name from one folder, and these copies differ.${NC}"
                         ;;
                     copybook-collision-users)
                         if [[ ${#_fields[@]} -gt 2 ]]; then
@@ -3659,7 +4079,7 @@ run_rekt_parse_impl() {
         while IFS= read -r cpyfile; do
             grep -qxF "$cpyfile" "$shadowed_copybooks_file" && continue
             stage_copybook_file "$cpyfile"
-        done < <(find "$estate_dir" ${estate_find[@]+"${estate_find[@]}"} \( -name "*.cpy" -o -name "*.CPY" \) \
+        done < <(find "$estate_dir" ${estate_find[@]+"${estate_find[@]}"} \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) \
             ! -path "*/.rekt-staging/*" \
             ! -path "*/.preprocessed/*" \
             ! -path "*/.convert-*")
@@ -3678,7 +4098,7 @@ run_rekt_parse_impl() {
                     lma_cli rekt-evidence stage --derived \
                         --source "$alias_cpy" --target "$alias_target" || true
                 fi
-            done < <(find "$preprocessed_dir/aliases" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" \) -type f 2>/dev/null)
+            done < <(find "$preprocessed_dir/aliases" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) -type f 2>/dev/null)
         fi
 
         # Stage the remaining preprocessed copybooks after real copybooks without overwriting them.
@@ -3698,7 +4118,7 @@ run_rekt_parse_impl() {
                     lma_cli rekt-evidence stage --derived \
                         --source "$stub_cpy" --target "$stub_target" || true
                 fi
-            done < <(find "$preprocessed_dir" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" \) -type f 2>/dev/null)
+            done < <(find "$preprocessed_dir" -maxdepth 1 \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) -type f 2>/dev/null)
         fi
 
         # Collect the estate's COBOL programs while preserving their source-relative path.
@@ -3723,34 +4143,8 @@ run_rekt_parse_impl() {
 
     local staged_cbl staged_cpy
     staged_cbl=$(find "$staging_base" -type f \( -name "*.cbl" -o -name "*.CBL" -o -name "*.cob" -o -name "*.COB" \) | wc -l | tr -d ' ')
-    staged_cpy=$(find "$staging_base" -type f \( -name "*.cpy" -o -name "*.CPY" \) | wc -l | tr -d ' ')
+    staged_cpy=$(find "$staging_base" -type f \( -name "*.cpy" -o -name "*.CPY" -o -name "*.dcl" -o -name "*.DCL" \) | wc -l | tr -d ' ')
     echo -e "  ${BLUE}Staged: ${staged_cbl} program(s), ${staged_cpy} copybook(s) → source/.rekt-staging/<estate>/${NC}"
-
-    # Restart stale Docker Desktop bind mounts before they produce empty parser output.
-    if [[ "$staged_cbl" -gt 0 ]]; then
-        local staged_files staging_check
-        staged_files=$(cd "$staging_base" && find . -type f -print) || return 1
-        staging_check='while IFS= read -r path; do
-            if [ ! -f "/source/.rekt-staging/$path" ] || [ ! -r "/source/.rekt-staging/$path" ]; then
-                printf "Cannot read expected staged file: %s\n" "$path" >&2
-                exit 1
-            fi
-        done'
-        if ! container_exec -i "$REKT_CONTAINER" sh -c "$staging_check" <<< "$staged_files"; then
-            echo -e "  ${YELLOW}⚠️  Container can't read expected staging files — bind mount may be stale. Restarting $REKT_CONTAINER…${NC}"
-            if ! run_compose restart "$REKT_SERVICE"; then
-                echo -e "  ${RED}❌ Could not restart $REKT_CONTAINER.${NC}" >&2
-                return 1
-            fi
-            sleep 3
-            if ! container_exec -i "$REKT_CONTAINER" sh -c "$staging_check" <<< "$staged_files"; then
-                echo -e "  ${RED}❌ Container still can't see staging files after restart.${NC}"
-                echo -e "     Try: ${BLUE}docker compose down && docker compose up -d${NC} from the repo root."
-                return 1
-            fi
-            echo -e "  ${GREEN}✅ Container can read all expected staging files.${NC}"
-        fi
-    fi
 
     # Old evidence is preserved per source immediately before reparsing, never wiped
     # estate-wide. In particular, a failed run must not destroy unrelated artifacts.
@@ -3789,7 +4183,7 @@ run_rekt_parse_impl() {
     # Fall back through parser modes for dialect and source-format incompatibilities.
     local succeeded=0
     local failed=0
-    local skipped=0
+    local skipped=0 not_program_count=0
     local filtered_out=0
     local failed_files=""
     local degraded=0
@@ -3798,6 +4192,14 @@ run_rekt_parse_impl() {
     # Incremental scanning is opt-in to preserve full-scan behavior by default.
     local rekt_inc=false
     [[ "${_REKT_INCREMENTAL:-false}" == "true" ]] && rekt_inc=true
+    # The scan cache does not know which parser wrote a cached program, so switching engines rescans.
+    local output_engine=rekt engine_marker="$REPO_ROOT/output/rekt/.work/parser-engine" previous_engine
+    [[ "$PARSER_ENGINE" == starforge ]] && output_engine=starforge
+    previous_engine="$(cat "$engine_marker" 2>/dev/null || echo rekt)"
+    if [[ "$rekt_inc" == "true" && "$previous_engine" != "$output_engine" ]]; then
+        echo -e "  ${YELLOW}⚠️  output/rekt was parsed by $previous_engine; full scan with $output_engine.${NC}"
+        rekt_inc=false
+    fi
     if [[ "$rekt_inc" == "true" && -n "$duplicate_program_basenames" ]]; then
         echo -e "${RED}❌ _REKT_INCREMENTAL requires unique program basenames.${NC}"
         while IFS=$'\t' read -r issue basename path1 rest; do
@@ -3877,28 +4279,7 @@ run_rekt_parse_impl() {
         fi
     fi
 
-    # smojol resolves a program by filename and searches --srcDir recursively, so a
-    # source-relative path never matches and every nested program is reported missing.
-    # It is invoked by basename and its output is moved back to the nested layout, which
-    # the artifact locators and the v2-source-relative identity scheme depend on.
-    relocate_rekt_report() {
-        local flat_name="$1" nested_rel="$2" work_rel="$3"
-
-        local out_root="$REPO_ROOT/output/rekt"
-        local flat_path="$out_root/$work_rel/${flat_name}.report"
-        local nested_path="$out_root/${nested_rel}.report"
-        [[ -d "$flat_path" ]] || return 0
-
-        mkdir -p "$(dirname "$nested_path")"
-        if [[ -d "$nested_path" ]]; then
-            echo -e "${RED}Refusing to replace unpreserved report: $nested_path${NC}" >&2
-            return 1
-        fi
-        mv "$flat_path" "$nested_path"
-    }
-
-    # smojol can exit 0 without writing the AST or control flow, so its exit code alone
-    # would report a program as fully parsed when consumers will find no structure for it.
+    # A program counts as fully parsed only when its AST and control flow were written.
     rekt_structure_written() {
         local report="$REPO_ROOT/output/rekt/${1}.report"
         lma_cli rekt-diagnostics structure "$report"
@@ -3925,69 +4306,23 @@ run_rekt_parse_impl() {
         mkdir -p "$rel_output_dir"
         lma_cli rekt-evidence quarantine \
             --output-root "$REPO_ROOT/output/rekt" --relative-path "$rel_program" || return 1
-        local report_work_rel=".work/reports/$parser_run_identity/$rel_program"
-        mkdir -p "$REPO_ROOT/output/rekt/$report_work_rel"
         : > "$err_log"
         local parse_outcome="Failed"
-        # The CLI resolves program names recursively by basename. Give it exactly one
-        # program rather than allowing a same-named source in another estate to win.
-        local parser_program_dir="$estate_staging/.parser-input/$rel_program"
-        mkdir -p "$parser_program_dir"
-        cp "$cbl_file" "$parser_program_dir/$fname" || return 1
-        local parser_src_dir="/source/.rekt-staging/$estate/.parser-input/$rel_program"
-        local parser_copybooks_dir="/source/.rekt-staging/$estate"
-        local -a platform_environment=()
-        if [[ "${REKT_PLATFORM_CONTRACTS+x}" == x ]]; then
-            platform_environment=(-e "REKT_PLATFORM_CONTRACTS=$(rekt_platform_contracts_for "$estate" container)")
-        fi
         local stub_warnings=""
         if [[ -s "$generated_stubs_file" ]]; then
             stub_warnings=$(lma_cli doctor-report stub-warnings "$cbl_file" "$generated_stubs_file")
         fi
 
-        # Attempt 1: Standard dialect (handles CICS, SQL, standard COBOL)
-        if run_rekt_logged "$err_log" container_exec "${platform_environment[@]}" "$REKT_CONTAINER" env REKT_ALLOW_MISSING_COPYBOOKS=true java -jar /app/smojol-cli.jar run "$fname" \
-            --commands="BUILD_BASE_ANALYSIS WRITE_FLOW_AST WRITE_CFG WRITE_DATA_STRUCTURES" \
-            --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-            --dialectJarPath=/app/dialect-idms.jar \
-            --reportDir="/output/$report_work_rel" \
-            --generation=PROGRAM && rekt_structure_written "$report_work_rel/$fname"; then
+        # Starforge has no fallback modes: it parsed the whole estate up front, recovering per statement.
+        if starforge_place_report "$starforge_tree" "$rel_program" "$err_log" \
+            && rekt_structure_written "$rel_program"; then
             parse_outcome="Full"
-        else
-            # Attempt 2: Retry without dialect JAR (for IMS/DL/I and other dialects)
-            if run_rekt_logged "$err_log" container_exec "${platform_environment[@]}" "$REKT_CONTAINER" env REKT_ALLOW_MISSING_COPYBOOKS=true java -jar /app/smojol-cli.jar run "$fname" \
-                --commands="BUILD_BASE_ANALYSIS WRITE_FLOW_AST WRITE_CFG WRITE_DATA_STRUCTURES" \
-                --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-                --reportDir="/output/$report_work_rel" \
-                --generation=PROGRAM && rekt_structure_written "$report_work_rel/$fname"; then
-                parse_outcome="NoDialect"
-            else
-                # Attempt 3: Raw AST only (tolerates more parse errors)
-                if run_rekt_logged "$err_log" container_exec "${platform_environment[@]}" "$REKT_CONTAINER" env REKT_ALLOW_MISSING_COPYBOOKS=true java -jar /app/smojol-cli.jar run "$fname" \
-                    --commands="WRITE_RAW_AST" \
-                    --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-                    --reportDir="/output/$report_work_rel" \
-                    --generation=PROGRAM; then
-                    parse_outcome="RawAst"
-                else
-                    # Also try validate (may report warnings but still useful)
-                    run_rekt_logged "$err_log" container_exec "$REKT_CONTAINER" java -jar /app/smojol-cli.jar validate "$fname" \
-                        --srcDir="$parser_src_dir" --copyBooksDir="$parser_copybooks_dir" \
-                        --dialectJarPath=/app/dialect-idms.jar || true
-                fi
-            fi
         fi
-
-        # Relocated per program rather than after the loop, so two programs sharing a
-        # basename cannot overwrite each other's flat report.
-        relocate_rekt_report "$fname" "$rel_program" "$report_work_rel" || return 1
 
         # Dependency evidence is independent of structural success. Always export,
         # including recovered/raw/failed parses, and preserve the exporter diagnostics.
         local dep_ok=false
-        if export_rekt_dependencies "$rel_program" "$err_log" "/output/$report_work_rel"; then
-            dep_ok=true
-        fi
+        starforge_export_dependencies "$rel_program" "$err_log" && dep_ok=true
         if [[ "$parse_outcome" == "Failed" ]]; then
             if [[ "$dep_ok" == true ]]; then
                 parse_outcome="DepsOnly"
@@ -4012,6 +4347,13 @@ run_rekt_parse_impl() {
                 fi
                 echo -e "    ${YELLOW}↳ unresolved copybooks; recovered nodes are partial evidence${NC}"
             fi
+        fi
+        # Parser warnings do not change the outcome; they are shown so the source can be fixed.
+        local warnings_path="$REPO_ROOT/output/rekt/${rel_program}.report/parse-warnings.json"
+        if [[ -f "$warnings_path" ]]; then
+            local parser_warnings
+            parser_warnings=$(lma_cli rekt-diagnostics parser-warnings "$warnings_path") || return 1
+            [[ -z "$parser_warnings" ]] || echo -e "    ${YELLOW}↳ parser warning: $parser_warnings${NC}"
         fi
         if [[ -n "$stub_warnings" ]]; then
             if [[ "$parse_outcome" == "Full" || "$parse_outcome" == "NoDialect" ]]; then
@@ -4080,6 +4422,32 @@ run_rekt_parse_impl() {
 
     local parse_total=${#parse_queue[@]} parse_progress="$parse_results/progress-parse"
     mkdir -p "$parse_progress"
+    local starforge_tree="$REPO_ROOT/output/rekt/.work/starforge-$parser_run_identity"
+    if (( parse_total > 0 )); then
+        rekt_stage "Starforge parse (${#rekt_estates[@]} estate(s), in-process)"
+        ensure_starforge_cli && run_starforge_emit "$starforge_tree" "${rekt_estates[@]}" || {
+            rm -rf "$parse_results" "$starforge_tree"
+            return 1
+        }
+        local not_programs
+        not_programs="$(starforge_not_programs "$starforge_tree" "${rekt_estates[@]}")"
+        if [[ -n "$not_programs" ]]; then
+            local -a still_programs=()
+            for cbl_file in "${parse_queue[@]}"; do
+                local estate_rel="${cbl_file#"$staging_base"/}"
+                local rel_program="${estate_rel#*/}"
+                if grep -Fxq -- "$(starforge_display_path "$rel_program")" <<< "$not_programs"; then
+                    echo -e "  ${BLUE}⏭  not a program (taught rule)${NC}  $rel_program"
+                    native_activity_program "$rel_program" NotProgram
+                    not_program_count=$((not_program_count + 1))
+                else
+                    still_programs+=("$cbl_file")
+                fi
+            done
+            parse_queue=(${still_programs[@]+"${still_programs[@]}"})
+            parse_total=${#parse_queue[@]}
+        fi
+    fi
     if (( parse_jobs > 1 )); then
         rekt_stage "Parse programs ($parse_total, up to $parse_jobs at once — REKT_PARSE_JOBS)"
     else
@@ -4118,7 +4486,7 @@ run_rekt_parse_impl() {
     local -a closure_pids=()
     for estate in "${rekt_estates[@]}"; do
         lma_cli rekt-evidence commarea-closure \
-            --source-root "$REPO_ROOT/source" --output-root "$REPO_ROOT/output/rekt" --estate "$estate" || {
+            --source-root "$REPO_ROOT/source" --output-root "$REPO_ROOT/output/rekt" --estate "$(rekt_estate_name "$estate")" || {
             echo -e "${RED}❌ COMMAREA closure failed for estate '$estate'.${NC}" >&2
             return 1
         }
@@ -4185,6 +4553,8 @@ run_rekt_parse_impl() {
     for estate in "${rekt_estates[@]}"; do
         rm -rf "$staging_base/$estate/.parser-input" "$staging_base/$estate/.dependency-input"
     done
+    rm -rf "$starforge_tree"
+    mkdir -p "$(dirname "$engine_marker")" && printf '%s\n' "$output_engine" > "$engine_marker"
 
     # Persist outcomes with one dotnet invocation per estate, against that estate's staging.
     if [[ -n "$rekt_manifest" ]]; then
@@ -4259,31 +4629,65 @@ run_rekt_parse_impl() {
 
     # Clean up staging dir — it lives inside source/ which is gitignored
     rm -rf "$staging_base"
-    rm -f "$shadowed_copybooks_file" "$rekt_programs_file" ${rekt_filter_file:+"$rekt_filter_file"}
+    rm -f "$shadowed_copybooks_file" ${rekt_filter_file:+"$rekt_filter_file"}
+
+    if (( succeeded > 0 )); then
+        lma_cli rekt-evidence readiness-snapshot \
+            --repo-root "$REPO_ROOT" \
+            --source-root "$REPO_ROOT/source" \
+            --output-root "$REPO_ROOT/output/rekt" || true
+    fi
 
     rekt_stage "JCL scan"
-    scan_rekt_jcl || return 1
+    scan_rekt_jcl || { rm -f "$rekt_programs_file"; return 1; }
     rekt_stage_end
 
+    rm -f "$rekt_programs_file"
+
     echo -e "\n${GREEN}  Parsed: $succeeded succeeded ($skipped from cache), $failed failed${NC}"
+    if (( not_program_count > 0 )); then
+        echo -e "  ${BLUE}Not programs (taught rule, not parsed): $not_program_count${NC}"
+    fi
     if [[ "$rekt_filter_active" == "true" && "$filtered_out" -gt 0 ]]; then
         echo -e "  ${BLUE}Filter active: $filtered_out program(s) outside _REKT_PROGRAM_FILTER were skipped.${NC}"
+    fi
+    local miss_count=0
+    if [[ -s "$missing_report" ]]; then
+        miss_count=$(grep -v '^#' "$missing_report" | grep -c . || true)
+    fi
+    local teach_report=""
+    mkdir -p "$REPO_ROOT/output/rekt/.work"
+    printf '%s\n' "$degraded" > "$REPO_ROOT/output/rekt/.work/degraded-count.txt"
+    if [[ "$PARSER_ENGINE" == starforge ]]; then
+        if (( degraded > 0 || failed > 0 || filtered_out > 0 )); then
+            teach_report="$(run_teach_parser report 2>/dev/null || true)"
+        else
+            teach_report="It read every place in every program."
+        fi
+        [[ -z "$teach_report" ]] || printf '%s\n' "$teach_report" > "$REPO_ROOT/output/rekt/.work/teach-report.txt"
     fi
     # Every program writes a parse log, so count this run's outcomes rather than log files.
     if [[ "$degraded" -gt 0 ]]; then
         echo -e "${YELLOW}  ⚠️  ${degraded} program(s) parsed with reduced fidelity (partial / dependencies-only / raw AST):${NC}"
         echo -e "${YELLOW}     ${degraded_files}${NC}"
-        echo -e "${YELLOW}      These usually mean missing copybooks or smojol parser limitations.${NC}"
+        if grep -q '^Places it could not read' <<< "$teach_report"; then
+            echo -e "${YELLOW}      Starforge could not read some COBOL syntax — teach it with: ./doctor.sh teach-parser${NC}"
+        elif grep -q '^It read every place in every program\.' <<< "$teach_report"; then
+            echo -e "${YELLOW}      Starforge read all COBOL syntax (./doctor.sh teach-parser has nothing to teach).${NC}"
+            if (( miss_count > 0 )); then
+                echo -e "${YELLOW}      Add missing copybooks in output/rekt/missing-copybooks.txt to source/ and rerun ./doctor.sh rekt-full,${NC}"
+                echo -e "${YELLOW}      or inspect dependency follow-ups in ./doctor.sh portal (./doctor.sh convert-only --dry-run).${NC}"
+            else
+                echo -e "${YELLOW}      Reduced fidelity comes from unmapped runtime/platform dependencies — inspect in ./doctor.sh portal${NC}"
+                echo -e "${YELLOW}      or ./doctor.sh convert-only --dry-run (assisted mode wraps known platform gaps as explicit assumptions).${NC}"
+            fi
+        else
+            echo -e "${YELLOW}      These usually mean missing copybooks, unmapped runtime dependencies, or unread syntax (./doctor.sh teach-parser).${NC}"
+        fi
         echo -e "${YELLOW}      Inspect: output/rekt/<program>.parse.log${NC}"
     fi
-    if [[ -s "$missing_report" ]]; then
-        local miss_count
-        miss_count=$(grep -cv '^#' "$missing_report" 2>/dev/null | tr -d ' ')
-        # grep -cv may count blank lines; recompute strictly
-        miss_count=$(grep -v '^#' "$missing_report" | grep -c .)
-        if [[ "$miss_count" -gt 0 ]]; then
-            echo -e "${YELLOW}  ⚠️  ${miss_count} missing copybook(s) — see output/rekt/missing-copybooks.txt${NC}"
-        fi
+    if (( miss_count > 0 )); then
+        echo -e "${YELLOW}  ⚠️  ${miss_count} missing copybook(s) — see output/rekt/missing-copybooks.txt${NC}"
     fi
     if [[ -n "$failed_files" ]]; then
         echo -e "${YELLOW}  Failed files:${failed_files}${NC}"
@@ -4352,7 +4756,7 @@ run_rekt_ingest_impl() {
     fi
     rekt_stage "Graph ingest"
     detect_docker_api_version
-    ensure_rekt_containers neo4j-only || return 1
+    ensure_neo4j_container || return 1
 
     local db_path
     db_path="$(get_migration_db_path)"
@@ -4404,6 +4808,9 @@ run_rekt_ingest_impl() {
             2>/dev/null | tail -1 | tr -d '[:space:]')
         if [[ -z "$ast_files" || "$ast_files" == "0" ]]; then
             echo -e "\n${RED}❌ ${report_dirs} report director(ies) on disk but no AST reached the graph.${NC}"
+            if grep -q '^Places it could not read' "$REPO_ROOT/output/rekt/.work/teach-report.txt" 2>/dev/null; then
+                echo -e "${YELLOW}  Starforge could not read some files — teach it first:${NC}  ./doctor.sh teach-parser && ./doctor.sh rekt-full"
+            fi
             echo -e "${YELLOW}  Clear stale staging and re-parse:${NC}  rm -rf source/.rekt-staging && ./doctor.sh rekt-full"
             return 1
         fi
@@ -4417,6 +4824,33 @@ run_rekt_ingest_impl() {
     echo -e "${GREEN}  Scan Run ID: ${run_id}${NC}"
 }
 
+rekt_full_next_steps() {
+    local teach_file="$REPO_ROOT/output/rekt/.work/teach-report.txt"
+    local degraded_file="$REPO_ROOT/output/rekt/.work/degraded-count.txt"
+    local missing_report="$REPO_ROOT/output/rekt/missing-copybooks.txt"
+    local unread_line="" degraded_count=0 miss_count=0
+    [[ ! -f "$teach_file" ]] || unread_line="$(grep '^Places it could not read:' "$teach_file" 2>/dev/null || true)"
+    [[ ! -f "$degraded_file" ]] || degraded_count="$(tr -d '[:space:]' < "$degraded_file")"
+    degraded_count="${degraded_count:-0}"
+    [[ ! -s "$missing_report" ]] || miss_count="$(grep -v '^#' "$missing_report" | grep -c . || true)"
+    if [[ -n "$unread_line" ]]; then
+        echo -e "${YELLOW}  Next: Starforge still has unread code (${unread_line%.}).${NC}"
+        echo -e "${YELLOW}    1) Teach your site dialect and refresh the graph: ./doctor.sh teach-parser && ./doctor.sh rekt-full${NC}"
+        echo -e "${YELLOW}    2) Then run ./doctor.sh reverse-eng (business logic only) or ./doctor.sh run (full migration)${NC}"
+    elif (( miss_count > 0 )); then
+        echo -e "${YELLOW}  Next: ${miss_count} missing copybook(s) in output/rekt/missing-copybooks.txt (all COBOL syntax was read).${NC}"
+        echo -e "${YELLOW}    1) Add them under source/ and rerun ./doctor.sh rekt-full, or preview assisted conversion: ./doctor.sh convert-only --dry-run${NC}"
+        echo -e "${YELLOW}    2) Create a run with ./doctor.sh reverse-eng (business logic only) or ./doctor.sh run (full migration)${NC}"
+    elif (( degraded_count > 0 )) && grep -q '^It read every place in every program\.' "$teach_file" 2>/dev/null; then
+        echo -e "${YELLOW}  Next: ${degraded_count} program(s) have unmapped runtime/platform dependencies (all COBOL syntax was read).${NC}"
+        echo -e "${YELLOW}    Preview assisted conversion with ./doctor.sh convert-only --dry-run, or create a run with${NC}"
+        echo -e "${YELLOW}      ./doctor.sh reverse-eng   (business logic only)  or  ./doctor.sh run   (full migration)${NC}"
+    else
+        echo -e "${YELLOW}  Next: the portal needs a migration run. Create one with${NC}"
+        echo -e "${YELLOW}    ./doctor.sh reverse-eng   (business logic only)  or  ./doctor.sh run   (full migration)${NC}"
+    fi
+}
+
 run_rekt_full() {
     run_native_activity rekt-full "Native parsing" run_rekt_full_impl
 }
@@ -4427,23 +4861,22 @@ run_rekt_full_impl() {
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
 
     run_rekt_parse || return 1
+    starforge_offer_teach rekt_parse teach rekt-full || return $?
     run_rekt_ingest || return 1
 
     echo -e "\n${GREEN}✅ rekt pipeline complete.${NC}"
     echo -e "${BLUE}  Neo4j Browser: http://localhost:$NEO4J_HTTP_PORT${NC}"
     echo -e "${BLUE}  Connection URL: neo4j://localhost:$NEO4J_BOLT_PORT${NC}"
-    echo -e "${YELLOW}  Next: the portal needs a migration run. Create one with${NC}"
-    echo -e "${YELLOW}    ./doctor.sh reverse-eng   (business logic only)  or  ./doctor.sh run   (full migration)${NC}"
-
+    rekt_full_next_steps
 }
 
 run_rekt_status() {
     echo -e "${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║   Cobol-REKT Status                                         ║${NC}"
+    echo -e "${CYAN}║   Parse and graph status                                    ║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
 
     # Check containers
-    local containers=("$NEO4J_CONTAINER" "$REKT_CONTAINER")
+    local containers=("$NEO4J_CONTAINER")
     for c in "${containers[@]}"; do
         local state
         state=$(docker inspect --format='{{.State.Status}}' "$c" 2>/dev/null || echo "not found")
@@ -4472,7 +4905,7 @@ run_rekt_status() {
     # rekt output files
     local json_count
     json_count=$(find "$REPO_ROOT/output/rekt" -name "*.json" 2>/dev/null | wc -l | tr -d ' ')
-    echo -e "  ${BLUE}Rekt JSON exports: ${json_count} files in output/rekt/${NC}"
+    echo -e "  ${BLUE}Parse output: ${json_count} JSON files in output/rekt/${NC}"
 
     echo -e "\n  ${BLUE}Ports:${NC}"
     echo -e "    Neo4j: http://localhost:$NEO4J_HTTP_PORT (bolt://localhost:$NEO4J_BOLT_PORT)"
@@ -4882,19 +5315,111 @@ validate_rekt_parse_jobs() {
 }
 
 # Two runs writing to one output directory interleave their files, and the result
-# looks like a single successful conversion.
+# looks like a single successful conversion. Each checkout (git worktree) has its own
+# output folder, so only a run in this checkout is refused; runs elsewhere are left alone.
+conversion_lock_file() {
+    echo "$REPO_ROOT/output/.migration.lock"
+}
+
+# Prints the PID recorded in the lock when it is a live doctor.sh other than this one.
+# A PID that has exited, or that now belongs to another program, is a stale lock.
+conversion_lock_holder() {
+    local lock="$1" pid command
+    [[ -f "$lock" ]] || return 0
+    pid="$(head -1 "$lock" 2>/dev/null | tr -cd '0-9')"
+    [[ -n "$pid" && "$pid" != "$$" ]] || return 0
+    kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1 || return 0
+    # Git Bash's ps has no -o; an unreadable command line counts as a live holder.
+    command="$(ps -o args= -p "$pid" 2>/dev/null)"
+    [[ -z "$command" || "$command" == *doctor.sh* ]] || return 0
+    echo "$pid"
+}
+
+release_conversion_lock() {
+    local lock
+    lock="$(conversion_lock_file)"
+    if [[ "$(head -1 "$lock" 2>/dev/null)" == "$$" ]]; then
+        rm -f "$lock"
+    fi
+}
+
+# Prints the checkout a running conversion belongs to, or nothing when it cannot be
+# told. doctor.sh and the portal both start the CLI in the checkout root, so the
+# working directory decides; otherwise the checkout of the CobolToQuarkusMigration.dll
+# on its command line (<checkout>/bin/<config>/<tfm>/).
+conversion_process_checkout() {
+    local pid="$1" dir="" args dll
+    if [[ -e "/proc/$pid/cwd" ]]; then
+        dir="$(cd "/proc/$pid/cwd" 2>/dev/null && pwd -P)"
+    fi
+    if [[ -z "$dir" ]] && command -v lsof >/dev/null 2>&1; then
+        dir="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+    fi
+    if [[ -z "$dir" ]]; then
+        args="$(ps -o args= -p "$pid" 2>/dev/null)"
+        dll="${args%%CobolToQuarkusMigration.dll*}"
+        if [[ "$dll" != "$args" && "$dll" == *" /"* ]]; then
+            dll="/${dll#* /}"
+            [[ "$dll" == */bin/* ]] && dir="${dll%/bin/*}"
+        fi
+    fi
+    [[ -n "$dir" ]] || return 0
+    (cd "$dir" 2>/dev/null && pwd -P) || echo "$dir"
+}
+
+# Refuses to start beside a conversion in this checkout, then takes the checkout's lock
+# until doctor.sh exits. The lock covers doctor.sh runs from their first step (the build
+# comes before the CLI starts); the process check covers runs started by the portal.
 guard_concurrent_run() {
+    local lock holder pid checkout blocking="" unknown=""
+    lock="$(conversion_lock_file)"
+
+    holder="$(conversion_lock_holder "$lock")"
+    if [[ -n "$holder" ]]; then
+        echo -e "${RED}❌ A migration is already running in this checkout (doctor.sh PID $holder).${NC}"
+        echo -e "   Checkout: $REPO_ROOT (lock: $lock)"
+        echo -e "   Two runs share one output folder and overwrite each other's files."
+        echo -e "   Wait for it to finish, or stop it, then retry. Runs in other checkouts are not affected."
+        return 1
+    fi
+    [[ -f "$lock" ]] && rm -f "$lock"
+
     # Matches a conversion, which always carries --source. The same assembly also runs
     # persistently as the MCP server and for short-lived subcommands; neither writes to
     # the output folder, and treating them as a run would block every conversion.
-    local running
-    running=$(pgrep -f "CobolToQuarkusMigration.dll .*--source" 2>/dev/null | wc -l | tr -d ' ')
-    if [[ "${running:-0}" -gt 0 ]]; then
-        echo -e "${RED}❌ A migration is already running ($running process(es)).${NC}"
+    for pid in $(pgrep -f "CobolToQuarkusMigration.dll .*--source" 2>/dev/null); do
+        checkout="$(conversion_process_checkout "$pid")"
+        if [[ -z "$checkout" ]]; then
+            # A process that exited between pgrep and the lookup is not a running conversion.
+            ps -p "$pid" >/dev/null 2>&1 || continue
+            unknown="$unknown $pid"
+        elif [[ "$checkout" == "$REPO_ROOT" ]]; then
+            blocking="$blocking $pid"
+        fi
+    done
+    if [[ -n "$blocking$unknown" ]]; then
+        if [[ -n "$blocking" ]]; then
+            echo -e "${RED}❌ A migration is already running in this checkout (PID${blocking}).${NC}"
+            echo -e "   Checkout: $REPO_ROOT"
+        else
+            echo -e "${RED}❌ A migration is already running (PID${unknown}), and its checkout could not be read.${NC}"
+            echo -e "   It may be writing to this checkout's output folder: $REPO_ROOT/output"
+        fi
         echo -e "   Two runs share one output folder and overwrite each other's files."
-        echo -e "   Wait for it to finish, or stop it, then retry."
+        echo -e "   Wait for it to finish, or stop it, then retry. Runs in other checkouts are not affected."
         return 1
     fi
+
+    mkdir -p "$(dirname "$lock")" 2>/dev/null
+    if ! (set -o noclobber; printf '%s\n' "$$" >"$lock") 2>/dev/null; then
+        holder="$(conversion_lock_holder "$lock")"
+        if [[ -n "$holder" ]]; then
+            echo -e "${RED}❌ A migration started in this checkout at the same moment (doctor.sh PID $holder).${NC}"
+            echo -e "   Checkout: $REPO_ROOT (lock: $lock)"
+            return 1
+        fi
+    fi
+    trap release_conversion_lock EXIT
     return 0
 }
 
@@ -4921,11 +5446,48 @@ show_dry_run() {
     if [[ "${TARGET_LANGUAGE:-Java}" == "Java" ]]; then
         echo -e "  Java framework: ${GREEN}${JAVA_FRAMEWORK:-Quarkus}${NC}"
     fi
-    echo -e "  Programs (${#SELECTED_PROGRAMS[@]}):"
-    printf '    %s\n' "${SELECTED_PROGRAMS[@]}"
+    if [[ ${#SELECTED_PROGRAMS[@]} -eq 0 ]]; then
+        echo -e "  Programs: every program in the source folder (no --program or --job given)"
+    else
+        echo -e "  Programs (${#SELECTED_PROGRAMS[@]}):"
+        printf '    %s\n' "${SELECTED_PROGRAMS[@]}"
+    fi
     echo ""
     echo -e "  ${BLUE}All copybooks are included regardless of selection.${NC}"
+    show_dry_run_plan
     echo -e "  Remove ${GREEN}--dry-run${NC} to convert."
+    echo ""
+}
+
+# The assisted labels this run would give, from the parser evidence on disk, and which programs
+# are unchanged since an earlier run of the same target. No model, no files written.
+show_dry_run_plan() {
+    local mode="${CONVERSION_DEPENDENCY_MODE:-$(resolve_runtime_setting CONVERSION_DEPENDENCY_MODE assisted)}"
+    if [[ "$mode" != "assisted" ]]; then
+        echo -e "  Dependency mode: ${GREEN}$mode${NC} (labels are shown for the default assisted mode only)"
+        return 0
+    fi
+    local facts="$REPO_ROOT/output/rekt"
+    if [[ ! -d "$facts" ]]; then
+        echo -e "  ${YELLOW}No parser evidence yet: run ${GREEN}./doctor.sh rekt-parse${YELLOW} to see the labels.${NC}"
+        return 0
+    fi
+    local lang_dir="java" target="Java/${JAVA_FRAMEWORK:-Quarkus}"
+    if [[ "${TARGET_LANGUAGE:-Java}" == "CSharp" ]]; then lang_dir="csharp"; target="C#"; fi
+    local args=(dependency-plan --source "$(conversion_source_dir)" --facts "$facts" --target "$target")
+    [[ -d "$REPO_ROOT/output/$lang_dir" ]] && args+=(--record "$REPO_ROOT/output/$lang_dir")
+    [[ -n "${PROGRAM_SELECTION:-}" ]] && args+=(--programs "$PROGRAM_SELECTION")
+    [[ "${CONVERSION_RECONVERT_ALL:-}" == "true" ]] && args+=(--reconvert-all)
+    echo ""
+    echo -e "  ${BOLD}Assisted labels (from parser evidence):${NC}"
+    local listing
+    # The CLI logs start-up lines; the plan lines are the ones worth showing.
+    if listing=$(cd "$REPO_ROOT" && "$DOTNET_CMD" run --project CobolToQuarkusMigration.csproj -- "${args[@]}" 2>&1); then
+        printf '%s\n' "$listing" | grep -E '^(Assisted conversion|  [^ ]|Strict mode|No model)' | sed 's/^/  /'
+    else
+        echo -e "  ${YELLOW}Could not plan the labels:${NC}"
+        printf '%s\n' "$listing" | grep -v '^\s*$' | tail -3 | sed 's/^/    /'
+    fi
     echo ""
 }
 
@@ -4982,6 +5544,8 @@ main() {
                 INCLUDE_CALLEES=true; shift ;;
             --dry-run)
                 DRY_RUN=true; shift ;;
+            --reconvert-all)
+                export CONVERSION_RECONVERT_ALL=true; shift ;;
             --clean-output)
                 CLEAN_OUTPUT=true; shift ;;
             --language|--target-language)
@@ -5110,17 +5674,23 @@ main() {
             ;;
         "rekt"|"rekt-parse")
             validate_rekt_parse_jobs || exit 1
-            run_rekt_parse
+            validate_parser_engine || exit 1
+            run_rekt_parse || exit $?
+            starforge_offer_teach rekt_parse
             ;;
         "rekt-ingest")
             run_rekt_ingest
             ;;
         "rekt-full")
             validate_rekt_parse_jobs || exit 1
-            run_rekt_full
+            validate_parser_engine || exit 1
+            run_rekt_full || exit $?
             ;;
         "rekt-status")
             run_rekt_status
+            ;;
+        "teach-parser")
+            run_teach_parser "${@:2}"
             ;;
         "verify-ai-loop")
             run_verify_ai_loop "${@:2}"
@@ -5298,7 +5868,7 @@ check_chunking_health() {
     echo "   • SmartMigrationOrchestrator routes files to appropriate process"
     echo "   • Full migration uses ChunkedMigrationProcess for conversion"
     echo "   • RE-only mode uses ChunkedReverseEngineeringProcess for analysis"
-    echo "   • Monitor progress in portal: http://localhost:5028"
+    echo "   • Monitor progress in portal: http://localhost:${DEFAULT_MCP_PORT}"
     echo "   • Adjust MaxLinesPerChunk in appsettings.json for tuning"
     echo ""
     echo -e "${GREEN}📊 Output Validation:${NC}"

@@ -209,10 +209,15 @@ REFERENCE these and do NOT declare them — another file owns them:
         flat, no nested classes for group items, no shortened or re-prefixed names.
       – A group item's member holds its fixed-width image (get composes its children,
         set distributes it). Items under an OCCURS are arrays; 88-levels are booleans.
+      – Every type has a public no-argument constructor that gives each member its initial
+        value (its VALUE clause, otherwise spaces or zeros); a program's working storage
+        creates its copy with `new <Type>()`. The declaring file must keep it public even
+        when the type also has other constructors or factories.
       – Every type also has `public string ToImage()` and
         `public static <Type> FromImage(string image)` (Java: toImage / fromImage): the
         record's fixed-width image, used wherever code holds the record as a string. No
         other constructors or conversion methods are part of the contract.
+      – {{MemberAccess}}
       – Code that uses the type uses exactly these names. A `COPY … REPLACING` is another
         instance of the same type, named after its replacement text; members never
         carry the replaced placeholder.
@@ -263,9 +268,84 @@ REFERENCE these and do NOT declare them (another program declares them):
     it is given and the caller reads them afterwards. When the caller holds an area as a
     string image, convert around the call:
       var area = T.FromImage(image); await x.ExecuteAsync(area, …); image = area.ToImage();
-  • Inject the interface (Java: @Inject; C#: constructor injection) and call its method at
-    the point where the COBOL CALL appears.
+  • A StringBuilder parameter is a LINKAGE record written out in the called program itself
+    (no copybook type). It carries the record's character image: the caller fills it, the
+    called program reads and updates it in place, and the caller reads it back after the call.
+  • Inject the interface by constructor injection and call its method at
+    the point where the COBOL CALL or EXEC CICS LINK appears.
   • Do NOT inline the called program's logic.
+
+## SECTION: AssistedAssumptions
+
+
+---
+ASSUMPTIONS (assisted conversion — this program is converted with assumptions):
+
+The parser could not confirm everything this program depends on. Each item below is an
+explicit assumption. Convert everything else normally and exactly.
+
+{{Boundary}}
+{{Callees}}
+{{Tables}}
+{{Other}}
+
+Rules:
+  • Never invent the behaviour of a platform operation listed above. Call the boundary method
+    at the point where the COBOL command appears, pass the command's data items as operands,
+    and treat the return value as the CICS response code (0 = NORMAL). Keep the program's
+    own handling of that response.
+  • Put a comment `{{Tag}}` on the line before every boundary call, every call to a program
+    that is not converted yet, and every use of an inferred Db2 column, in this exact form:
+      {{Tag}} <what is assumed>
+    Use `//` comments in both Java and C#. Do not use the tag anywhere else.
+  • Inject the boundary interface like a call-target interface. It is already generated in
+    the shared namespace: do NOT declare it, and do not add methods to it.
+  • Keep the SQL for inferred tables as written; do not add columns that the program does
+    not use.
+
+## SECTION: CicsRuntimeServices
+
+
+---
+CICS RUNTIME SERVICES (generated — use these, do not write your own):
+
+This program uses the CICS commands below. Their service types are already generated in the
+shared namespace {{SharedNamespace}}; each comes with a thread-safe in-memory default.
+
+{{Services}}
+
+Rules:
+  • Inject the service interface ({{Inject}}) and call it at the point where the EXEC CICS
+    command appears. Do NOT declare, copy or change these types, or the default class.
+  • Do NOT use Redis, a message broker, a database or any other client library for these
+    commands, and do not write your own store. The project does not include them and the build fails.
+  • Pass the queue, counter and pool names as the program holds them (a literal or the field's
+    value). A record is the character image of the FROM area, cut to LENGTH when LENGTH is given.
+  • A CICS condition (QIDERR, ITEMERR, LENGERR, INVREQ, SUPPRESSED) is thrown as {{Condition}}.
+    With RESP: catch it and store its {{Resp}} in the RESP field, and store 0 (NORMAL) on
+    success. With NOHANDLE: catch it and continue. Otherwise let it propagate.
+  • MAIN, AUXILIARY and NOSUSPEND do not change the call.
+
+## SECTION: ConversionRefusalRetry
+
+
+---
+YOUR PREVIOUS REPLY DECLINED TO CONVERT {{Subject}}:
+
+{{Reply}}
+
+That is not an accepted answer. Return {{Deliverable}} now, with every
+paragraph converted.
+  • Standard IBM platform behavior is known, not missing: CICS commands, EIB fields, DFHRESP and
+    DFHAID values, SQLCA and SQLCODE, Language Environment services and file status codes follow
+    their documented semantics. Implement them with those semantics and the documented defaults.
+  • A program listed under CALL TARGET CONTRACTS is reached through its interface; its
+    implementation is not needed to convert this program.
+  • A copybook listed with its members is supplied: use the members, conditions and accessors as
+    listed.
+  • Anything still truly absent: reference it by name, never invent its fields, and list it with
+    your assumptions in one /* OPEN QUESTIONS: ... */ comment {{OpenQuestionsPlacement}}.
+  • Do not answer with comments, an explanation or a refusal.
 
 ## SECTION: NamespacePolicy
 

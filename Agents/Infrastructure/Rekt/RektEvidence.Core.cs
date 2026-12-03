@@ -88,7 +88,7 @@ public static partial class RektEvidence
         if (Stub.IsMatch(PyCompat.ReadText(path, PyCompat.Latin1))) return "placeholder-definition";
         var generatedDirs = (Environment.GetEnvironmentVariable("REKT_GENERATED_COPYBOOK_DIRS") ?? "copy-generated").Split(',')
             .Select(name => name.Trim().ToLowerInvariant()).Where(name => name.Length > 0).ToHashSet();
-        if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".copy"
+        if (PyCompat.Suffix(path).ToLowerInvariant() is ".cpy" or ".cpb" or ".copy" or ".dcl"
             && Parts(path).Any(part => generatedDirs.Contains(part.ToLowerInvariant())))
         {
             // A generated-folder name establishes neither authenticity nor that a file is a stub.
@@ -209,7 +209,7 @@ public static partial class RektEvidence
         else
         {
             original = source;
-            var copybook = PyCompat.Suffix(source).ToLowerInvariant() is ".cpy" or ".cpb";
+            var copybook = PyCompat.Suffix(source).ToLowerInvariant() is ".cpy" or ".cpb" or ".dcl";
             if (copybook && DefinitionProblem(source) is { } problem) throw PyError.Value($"{problem}: {Norm(source)}");
             selected = !string.IsNullOrEmpty(transformed) && CurrentTransform(transformed, source) is not null ? transformed : source;
             if (copybook && CurrentTransform(source) is { } grounding && PyCompat.Suffix(grounding).ToLowerInvariant() == ".bms")
@@ -380,7 +380,7 @@ public static partial class RektEvidence
                 || PyCompat.Suffix(name).ToLowerInvariant() is ".cpy" or ".cpb")
                 copies.Add(PyCompat.Stem(name).ToUpperInvariant());
             else if (!StrEquals(Get(target, "programReferenceType"), "DYNAMIC")
-                && PyJson.Str(kind) is "CALL" or "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN")
+                && PyJson.Str(kind) is "CALL" or "EXTERNAL_RUNTIME" or "CICS_LINK" or "CICS_RUN" or "IDMS_TRANSFER")
                 calls.Add(name.ToUpperInvariant());
         }
         return (copies, calls);

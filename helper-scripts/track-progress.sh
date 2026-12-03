@@ -119,14 +119,14 @@ get_run_id() {
     if [[ -n "$SPECIFIC_RUN_ID" ]]; then
         echo "$SPECIFIC_RUN_ID"
     else
-        sqlite3 "$DB_PATH" "SELECT MAX(id) FROM migration_runs;" 2>/dev/null || echo "0"
+        sqlite3 "$DB_PATH" "SELECT MAX(id) FROM runs;" 2>/dev/null || echo "0"
     fi
 }
 
 # Get run status
 get_run_status() {
     local run_id=$1
-    sqlite3 "$DB_PATH" "SELECT status, created_at, completed_at FROM migration_runs WHERE id=$run_id;" 2>/dev/null
+    sqlite3 "$DB_PATH" "SELECT status, started_at, completed_at FROM runs WHERE id=$run_id;" 2>/dev/null
 }
 
 # Get file statistics

@@ -16,6 +16,10 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
         RektEvidence.CicsProgramAttributesValid(J("""{"language": "COBOL", "dynamic": "NO"}""")).Should().BeTrue();
         RektEvidence.CicsProgramAttributesValid(
             J("""{"language": "COBOL", "dynamic": "NO", "dynamicProvenance": "cics-default"}""")).Should().BeTrue();
+        RektEvidence.CicsProgramAttributesValid(J("""
+            {"language": "COBOL", "dynamic": "NO", "dynamicProvenance": "cics-default",
+             "languageProvenance": "cics-blank-language-environment"}
+            """)).Should().BeTrue();
         foreach (var attributes in new[]
                  {
                      """{"language": "COBOL", "dynamic": "YES"}""",
@@ -26,6 +30,26 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
                      """{"language": "COBOL", "dynamic": "NO", "dynamicProvenance": "cics-default", "extra": 1}""",
                  })
             RektEvidence.CicsProgramAttributesValid(J(attributes)).Should().BeFalse(attributes);
+    }
+
+    [Fact]
+    public void CicsTransactionAttributes_AcceptExplicitOrDefaultedIbmDefaultsOnly()
+    {
+        RektEvidence.CicsTransactionAttributesValid(
+            J("""{"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED"}""")).Should().BeTrue();
+        RektEvidence.CicsTransactionAttributesValid(J("""
+            {"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED",
+             "dynamicProvenance": "cics-default", "statusProvenance": "cics-default"}
+            """)).Should().BeTrue();
+        foreach (var attributes in new[]
+                 {
+                     """{"program": "P", "dynamic": "YES", "routable": "NO", "status": "ENABLED"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO", "status": "DISABLED", "statusProvenance": "cics-default"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED", "routableProvenance": "guessed"}""",
+                     """{"program": "P", "dynamic": "NO", "routable": "NO", "status": "ENABLED", "extra": 1}""",
+                 })
+            RektEvidence.CicsTransactionAttributesValid(J(attributes)).Should().BeFalse(attributes);
     }
 
     [Fact]
@@ -187,7 +211,7 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
         Strings(result["unresolvedDiagnostics"]).Should().BeEmpty();
         PyJson.PyEquals(result["coverage"], AllKinds("complete")).Should().BeTrue();
         Objects(result["definitions"]).Should().Contain(item =>
-            (string?)item["kind"] == "CICS_FILE" && (string?)item["path"] == catalog);
+            (string?)item["kind"] == "CICS_FILE" && (string?)item["path"] == PyCompat.RelPosix(catalog, Source));
         WriteReport(result);
         Current().Should().BeTrue();
         result["definitions"] = new JsonArray(Objects(result["definitions"])
@@ -300,8 +324,9 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
     {
         var result = Build();
         ((string?)result["originalSourceSha256"]).Should().Be(Digest(ProgramPath));
-        ((string?)result["originalSourcePath"]).Should().Be(PyCompat.Resolve(ProgramPath));
+        ((string?)result["originalSourcePath"]).Should().Be(Relative);
         ((string?)result["relativePath"]).Should().Be(Relative);
+        ((string?)result["exportPath"]).Should().Be(Relative + "-deps.json");
         ((string?)result["exportSha256"]).Should().Be(Digest(ExportPath));
         result["definitions"]!.AsArray().Should().BeEmpty();
         var issues = Strings(result["unresolvedDiagnostics"]);
@@ -435,6 +460,16 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
     }
 
     [Fact]
+    public void SameNamedCopybookInAnotherEstate_DoesNotReplaceTheStagedDefinition()
+    {
+        var staging = Path.Join(Work, "staging", "estate");
+        Stage(ProgramPath, Path.Join(staging, Relative));
+        Stage(DefinitionPath, Path.Join(staging, "REAL.cpy"));
+        Write("another/copy/REAL.cpy", "       01 REAL-FIELD PIC X.\n");
+        Strings(Build(staging: staging)["unresolvedDiagnostics"]).Should().NotContain("unverified-staged-copybook:REAL");
+    }
+
+    [Fact]
     public void OldCompleteClaim_CannotHideChangedDefinitionOrEmptyCopyExport()
     {
         NativeExport();
@@ -546,7 +581,7 @@ public sealed class RektEvidenceTests : RektEvidenceFixture
         var result = Build();
         Strings(result["unresolvedDiagnostics"]).Should().Contain("partial-derived-bms-layout:REAL.cpy");
         ((string?)result["coverage"]!["COPY"]).Should().Be("partial");
-        Objects(result["definitions"]).Should().Contain(item => (string?)item["kind"] == "BMS" && (string?)item["path"] == bms);
+        Objects(result["definitions"]).Should().Contain(item => (string?)item["kind"] == "BMS" && (string?)item["path"] == "bms/REAL.bms");
     }
 
     [Fact]

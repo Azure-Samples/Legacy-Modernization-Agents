@@ -127,24 +127,26 @@ public static class GeneratedProjectScaffold
     private static void WriteCallTargetContracts(string runFolder, CallTargetRegistry callTargets, string sharedNamespace)
     {
         var path = Path.Join(runFolder, CallTargetContractsFile);
-        var names = callTargets.GeneratedInterfaces("C#").Select(c => c.InterfaceName).ToList();
+        var converted = Directory.EnumerateFiles(runFolder, "*.cs", SearchOption.AllDirectories)
+            .Where(file => !Path.GetFileName(file).Equals(CallTargetContractsFile, StringComparison.OrdinalIgnoreCase)
+                && !Path.GetFileName(file).Equals(GlobalUsingsFile, StringComparison.OrdinalIgnoreCase)
+                && !IsBuildOutput(runFolder, file))
+            .ToDictionary(file => file, File.ReadAllText);
+        // The CICS runtime types are written only when the converted code uses them.
+        var cicsRuntime = CicsRuntimeServices.Detect(converted.Values);
+        var names = callTargets.GeneratedInterfaceNames("C#", cicsRuntime);
         if (names.Count == 0)
         {
             File.Delete(path);
             return;
         }
 
-        foreach (var file in Directory.EnumerateFiles(runFolder, "*.cs", SearchOption.AllDirectories))
+        foreach (var (file, text) in converted)
         {
-            var name = Path.GetFileName(file);
-            if (name.Equals(CallTargetContractsFile, StringComparison.OrdinalIgnoreCase)
-                || name.Equals(GlobalUsingsFile, StringComparison.OrdinalIgnoreCase)
-                || IsBuildOutput(runFolder, file)) continue;
-            var text = File.ReadAllText(file);
             var stripped = GeneratedInterfaceDeclarations.RemoveFrom(text, names);
             if (!ReferenceEquals(text, stripped) && text != stripped) File.WriteAllText(file, stripped);
         }
-        File.WriteAllText(path, callTargets.RenderCSharpInterfaces(sharedNamespace));
+        File.WriteAllText(path, callTargets.RenderCSharpInterfaces(sharedNamespace, cicsRuntime));
     }
 
     private static void StripDeclarations(string runFolder, IReadOnlyCollection<string> names)

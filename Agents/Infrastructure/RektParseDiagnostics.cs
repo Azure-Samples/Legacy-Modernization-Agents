@@ -51,6 +51,26 @@ public static class RektParseDiagnostics
         return [.. warnings];
     }
 
+    // Source Starforge read by an assumption IBM's compiler also makes, such as a missing period after PROGRAM-ID.
+    // These never make evidence incomplete; they are shown so a person can fix the source.
+    public static IReadOnlyList<string> ParserWarnings(string warningsPath)
+    {
+        using var stream = File.OpenRead(warningsPath);
+        using var document = JsonDocument.Parse(stream);
+        if (document.RootElement.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException($"{warningsPath}: parser warnings must be a JSON array.");
+
+        var warnings = new List<string>();
+        foreach (var warning in document.RootElement.EnumerateArray())
+        {
+            if (warning.ValueKind != JsonValueKind.Object || !warning.TryGetProperty("message", out var message)
+                || message.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException($"{warningsPath}: each parser warning needs a message.");
+            warnings.Add(message.GetString()!.Replace('|', '/'));
+        }
+        return warnings;
+    }
+
     private static bool IsNonEmptyContainer(JsonElement value) => value.ValueKind switch
     {
         JsonValueKind.Object => value.EnumerateObject().Any(),

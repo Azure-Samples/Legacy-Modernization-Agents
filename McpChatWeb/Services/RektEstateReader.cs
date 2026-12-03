@@ -18,7 +18,7 @@ public sealed class RektEstateReader
     public RektEstateReader(ILogger<RektEstateReader> logger, string? repoRoot = null)
     {
         _logger = logger;
-        RepoRoot = repoRoot ?? ResolveRepoRoot();
+        RepoRoot = repoRoot ?? RepositoryRoot.Resolve();
     }
 
     public string RepoRoot { get; }
@@ -38,17 +38,6 @@ public sealed class RektEstateReader
         Environment.GetEnvironmentVariable("REKT_SCAN_DB") is { Length: > 0 } db
             ? db
             : Path.Join(RepoRoot, RektScanCacheCommand.DefaultDbPath);
-
-    private static string ResolveRepoRoot()
-    {
-        var envRoot = Environment.GetEnvironmentVariable("REPO_ROOT");
-        if (!string.IsNullOrEmpty(envRoot) && Directory.Exists(envRoot)) return envRoot;
-
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null && !File.Exists(Path.Join(dir.FullName, "doctor.sh")))
-            dir = dir.Parent;
-        return dir?.FullName ?? Directory.GetCurrentDirectory();
-    }
 
     // One dashboard load calls four endpoints, and each one walked the whole estate: without
     // facts every program was re-read to count lines and re-scanned for COPY statements.
@@ -244,7 +233,8 @@ public sealed class RektEstateReader
         else if (scanEntries.Count == 0 && !File.Exists(ScanCacheDbPath))
             note = $"Scan cache not found: {ScanCacheDbPath}. Parse fidelity falls back to artifacts on disk.";
 
-        return new RektEstate(RepoRoot, sourceRoot, rektDir, programs, ReadMissingCopybooks(), note);
+        return new RektEstate(RepoRoot, sourceRoot, rektDir, programs, ReadMissingCopybooks(), note,
+            EnumerateBmsMapsetStems(sourceRoot));
     }
 
     private async Task<Dictionary<string, RektScanEntry>> LoadScanEntriesAsync(
@@ -507,6 +497,13 @@ public sealed class RektEstateReader
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return new List<string>(); }
     }
 
+    private static HashSet<string> EnumerateBmsMapsetStems(string root) =>
+        Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Where(path => Path.GetExtension(path).Equals(".bms", StringComparison.OrdinalIgnoreCase)
+                && !SourceTypeRegistry.IsScratchPath(Path.GetRelativePath(root, path)))
+            .Select(path => Path.GetFileNameWithoutExtension(path))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
     private static IEnumerable<string> EnumerateCopybookRelativePaths(string root) =>
         SourceTypeRegistry.EnumerateCopybookFiles(root)
             .Select(path => SourcePathHelper.NormalizeRelativePath(Path.GetRelativePath(root, path)));
@@ -539,7 +536,7 @@ public sealed class RektEstateReader
     }
 
     internal static readonly System.Text.RegularExpressions.Regex CopyStatementRegex = new(
-        @"^\s*COPY\s+([A-Z0-9$@#\-_]+)",
+        @"^\s*COPY\s+" + CobolToQuarkusMigration.Helpers.CopyStatementSyntax.IdmsPrefix + @"([A-Z0-9$@#\-_]+)",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase
         | System.Text.RegularExpressions.RegexOptions.Multiline
         | System.Text.RegularExpressions.RegexOptions.Compiled);

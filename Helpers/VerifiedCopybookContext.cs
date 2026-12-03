@@ -24,7 +24,7 @@ public static class VerifiedCopybookContext
         var sourcePath = Path.Combine(sourceRoot, SourcePathHelper.ToOsRelativePath(program));
         var source = new CobolFile { FileName = Path.GetFileName(sourcePath), FilePath = sourcePath };
         new DependencyEvidenceGate(factsDirectory).RequireVerified([source], sourceRoot);
-        var evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, program)!;
+        var evidence = DependencyEvidenceGate.LoadEvidence(factsDirectory, program, sourceRoot)!;
         var definitions = evidence.Definitions.Where(d => d.Kind == "COPY")
             .Where(d => !unconvertedOnly || !ConversionSourceScope.Contains(d.Path))
             .DistinctBy(d => d.Path).OrderBy(d => d.Path, StringComparer.Ordinal).ToList();

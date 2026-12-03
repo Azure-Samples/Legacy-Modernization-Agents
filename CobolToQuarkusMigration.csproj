@@ -14,7 +14,7 @@
   <ItemGroup>
     <PackageReference Include="Azure.AI.OpenAI" Version="2.1.0" />
     <PackageReference Include="Azure.Identity" Version="1.17.1" />
-    <PackageReference Include="GitHub.Copilot.SDK" Version="1.0.17" />
+    <PackageReference Include="Microsoft.Copilot.SDK" Version="2.0.1" />
     <PackageReference Include="Microsoft.Extensions.AI" Version="10.0.1" />
     <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="10.3.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.0" />
@@ -27,17 +27,21 @@
     <Compile Remove="McpChatWeb\**\*.cs" />
     <Compile Remove="McpChatWeb.Tests\**\*.cs" />
     <Compile Remove="CobolToQuarkusMigration.Tests\**\*.cs" />
+    <Compile Remove="Parser\**\*.cs" />
     <EmbeddedResource Include="Jcl\Generation\Templates\*.txt" LogicalName="Jcl.Templates.%(Filename)%(Extension)" WithCulture="false" />
     <EmbeddedResource Include="Persistence\GraphIngest\schema.cypher" LogicalName="GraphIngest.schema.cypher" WithCulture="false" />
     <EmbeddedResource Remove="McpChatWeb\**\*" />
     <EmbeddedResource Remove="McpChatWeb.Tests\**\*" />
     <EmbeddedResource Remove="CobolToQuarkusMigration.Tests\**\*" />
+    <EmbeddedResource Remove="Parser\**\*" />
     <None Remove="McpChatWeb\**\*" />
     <None Remove="McpChatWeb.Tests\**\*" />
     <None Remove="CobolToQuarkusMigration.Tests\**\*" />
+    <None Remove="Parser\**\*" />
     <Content Remove="McpChatWeb\**\*" />
     <Content Remove="McpChatWeb.Tests\**\*" />
     <Content Remove="CobolToQuarkusMigration.Tests\**\*" />
+    <Content Remove="Parser\**\*" />
   </ItemGroup>
 
 <ItemGroup>
@@ -51,6 +55,10 @@
 
   <ItemGroup>
     <Compile Remove="output\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="Parser\Starforge.Cobol\Starforge.Cobol.csproj" />
   </ItemGroup>
 
   <!-- Record the Copilot CLI version this SDK package expects so the running app can compare

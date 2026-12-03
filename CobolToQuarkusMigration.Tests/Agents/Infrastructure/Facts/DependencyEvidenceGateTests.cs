@@ -507,6 +507,57 @@ public sealed class DependencyEvidenceGateTests : IDisposable
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData("changed-profile")]
+    [InlineData("mismatched-definition")]
+    [InlineData("undocumented-queue")]
+    public void CicsSuppliedTdQueueRequiresTheUnchangedProfileEntryInsteadOfACsdDefinition(string damage)
+    {
+        var file = Source("MAIN.cbl", "           EXEC CICS WRITEQ TD QUEUE('CSMT') FROM(WS-MSG) END-EXEC.");
+        var queue = damage == "undocumented-queue" ? "CSSN" : "CSMT";
+        var profile = JsonSerializer.SerializeToNode(new
+        {
+            schemaVersion = 1, profileKind = "target-port", profileName = "test-target", runtimeContracts = new { },
+            cicsSuppliedTdQueues = new Dictionary<string, object>
+            {
+                [queue] = new
+                {
+                    kind = "cics-supplied-td-queue", platform = "IBM CICS Transaction Server for z/OS",
+                    documentation = new[] { "https://www.ibm.com/docs/en/cics-ts/6.x?topic=resources-required-tdqueue-definitions" },
+                    supplyingGroup = "DFHDCTG", purpose = "Terminal error and abend messages", targetSemantics = "Write to the message log."
+                }
+            }
+        })!;
+        var catalog = Source("profile.json", profile.ToJsonString());
+        var hash = DependencyEvidenceFixture.Hash(catalog.FilePath);
+        var statement = JsonSerializer.SerializeToNode(DependencyEvidenceFixture.DialectStatement("EXEC_CICS", "WRITEQ"))!;
+        statement["grammarRule"] = "Cics_writeqContext";
+        statement["syntax"]!["rule"] = "Cics_writeqContext";
+        statement["resourceBindings"] = new JsonArray(JsonSerializer.SerializeToNode(new
+        {
+            kind = "CICS_TDQUEUE", name = queue, definitionScope = "cics-supplied", profileKind = "target-port",
+            profileName = "test-target", sourcePath = catalog.FilePath, sourceSha256 = hash,
+            definition = profile["cicsSuppliedTdQueues"]![queue]!.DeepClone(), targetResolution = new { kind = "literal" }
+        }));
+        if (damage == "mismatched-definition") statement["resourceBindings"]![0]!["definition"]!["supplyingGroup"] = "USERGRP";
+        var evidence = DependencyEvidenceFixture.Write(_root, SourceRoot, "MAIN.cbl", new DependencyDefinition
+        {
+            Kind = "CICS_TDQUEUE", Name = queue, Path = catalog.FilePath, Sha256 = hash
+        });
+        DependencyEvidenceFixture.BindExport(_root, evidence, JsonSerializer.Serialize(new
+        {
+            callTarget = new { name = "MAIN.cbl" }, dependencies = Array.Empty<object>(),
+            dependencyDialectStatements = new[] { statement }
+        }));
+        if (damage == "changed-profile") File.AppendAllText(catalog.FilePath, " ");
+        var verify = () => Gate.RequireVerified([file], SourceRoot);
+        if (damage.Length > 0)
+            verify.Should().Throw<InvalidDataException>();
+        else
+            verify().RuntimeRequirements.Should().ContainSingle().Which.Operation.Should().Be("WRITEQ");
+    }
+
+    [Theory]
     [InlineData("SQLCA", true)]
     [InlineData("MISSING", false)]
     public void SqlIncludeRequiresItsActualBoundCopyDefinitionNotAnExecutableSqlStatement(string include, bool accepted)
@@ -648,6 +699,9 @@ public sealed class DependencyEvidenceGateTests : IDisposable
     [InlineData("program-dynamic-yes")]
     [InlineData("program-dynamic-missing")]
     [InlineData("program-dynamic-guessed-provenance")]
+    [InlineData("program-all-defaults")]
+    [InlineData("transaction-defaults")]
+    [InlineData("transaction-guessed-default")]
     public void AsyncRunRequiresCatalogBindingsAndTheActualParsedChild(string damage)
     {
         object programAttributes = damage switch
@@ -656,7 +710,25 @@ public sealed class DependencyEvidenceGateTests : IDisposable
             "program-dynamic-yes" => new { language = "COBOL", dynamic = "YES" },
             "program-dynamic-missing" => new { language = "COBOL" },
             "program-dynamic-guessed-provenance" => new { language = "COBOL", dynamic = "NO", dynamicProvenance = "guessed" },
+            "program-all-defaults" => new
+            {
+                language = "COBOL", dynamic = "NO", dynamicProvenance = "cics-default",
+                languageProvenance = "cics-blank-language-environment"
+            },
             _ => new { language = "COBOL", dynamic = "NO" }
+        };
+        object transactionAttributes = damage switch
+        {
+            "transaction-defaults" => new
+            {
+                program = "SUB", dynamic = "NO", routable = "NO", status = "ENABLED",
+                dynamicProvenance = "cics-default", routableProvenance = "cics-default", statusProvenance = "cics-default"
+            },
+            "transaction-guessed-default" => new
+            {
+                program = "SUB", dynamic = "NO", routable = "NO", status = "ENABLED", statusProvenance = "guessed"
+            },
+            _ => new { program = "SUB", dynamic = "NO", routable = damage == "remote" ? "YES" : "NO", status = "ENABLED" }
         };
         var file = Source("MAIN.cbl", "           EXEC CICS RUN TRANSID('TST1') CHILD(TOKEN) END-EXEC.");
         var child = Source("SUB.cbl", "           GOBACK.");
@@ -683,7 +755,7 @@ public sealed class DependencyEvidenceGateTests : IDisposable
                 name = "TST1",
                 sourcePath = "/source/resources.yaml",
                 sourceSha256 = catalogHash,
-                attributes = new { program = "SUB", dynamic = "NO", routable = damage == "remote" ? "YES" : "NO", status = "ENABLED" },
+                attributes = transactionAttributes,
                 targetResolution = new { kind = damage == "unproven-target" ? "dynamic" : "literal" },
                 programBinding = new
                 {
@@ -712,7 +784,7 @@ public sealed class DependencyEvidenceGateTests : IDisposable
             }
         }));
         var verify = () => Gate.RequireVerified([file], SourceRoot);
-        if (damage is "" or "program-dynamic-default")
+        if (damage is "" or "program-dynamic-default" or "program-all-defaults" or "transaction-defaults")
             verify().Dependencies.Should().ContainSingle().Which.DependencyType.Should().Be("CALL");
         else
             verify.Should().Throw<InvalidDataException>();
