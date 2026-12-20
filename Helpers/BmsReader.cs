@@ -67,7 +67,8 @@ public static class BmsReader
             switch (macro.ToUpperInvariant())
             {
                 case "DFHMSD":
-                    mapset.Name = label;
+                    // The closing DFHMSD TYPE=FINAL carries no label and must not erase the name.
+                    if (!string.IsNullOrEmpty(label)) mapset.Name = label;
                     break;
 
                 case "DFHMDI":
